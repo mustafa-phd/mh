@@ -258,3 +258,45 @@ w92_f8_w92_goaway_bytes_spec used cap = leb used cap
 
 abbrev pub w92_f8_w92_goaway_streams_spec : ℕ → ℕ → Bool
 w92_f8_w92_goaway_streams_spec cnt cap = leb cnt cap
+
+abbrev pub w92_f9_h2cp_bytes_spec : ℕ → ℕ → Bool
+w92_f9_h2cp_bytes_spec used cap = leb used cap
+
+abbrev pub w92_f9_h2cp_flags_spec : ℕ → ℕ → Bool
+w92_f9_h2cp_flags_spec cnt cap = leb cnt cap
+
+abbrev pub w92_f9_h2lnk_bytes_spec : ℕ → ℕ → Bool
+w92_f9_h2lnk_bytes_spec used cap = leb used cap
+
+abbrev pub w92_f9_h2lnk_nodes_spec : ℕ → ℕ → Bool
+w92_f9_h2lnk_nodes_spec cnt cap = leb cnt cap
+
+abbrev pub w92_f9_h2flg_bytes_spec : ℕ → ℕ → Bool
+w92_f9_h2flg_bytes_spec used cap = leb used cap
+
+abbrev pub w92_f9_h2flg_specs_spec : ℕ → ℕ → Bool
+w92_f9_h2flg_specs_spec cnt cap = leb cnt cap
+
+abbrev pub w92_f9_h3go_bytes_spec : ℕ → ℕ → Bool
+w92_f9_h3go_bytes_spec used cap = leb used cap
+
+abbrev pub w92_f9_h3go_streams_spec : ℕ → ℕ → Bool
+w92_f9_h3go_streams_spec cnt cap = leb cnt cap
+
+abbrev pub w92_f9_h3cap_bytes_spec : ℕ → ℕ → Bool
+w92_f9_h3cap_bytes_spec used cap = leb used cap
+
+abbrev pub w92_f9_h3cap_items_spec : ℕ → ℕ → Bool
+w92_f9_h3cap_items_spec cnt cap = leb cnt cap
+
+abbrev pub w92_f9_h3ext_bytes_spec : ℕ → ℕ → Bool
+w92_f9_h3ext_bytes_spec used cap = leb used cap
+
+abbrev pub w92_f9_h3ext_insts_spec : ℕ → ℕ → Bool
+w92_f9_h3ext_insts_spec cnt cap = leb cnt cap
+
+abbrev pub w92_f9_h2prf_bytes_spec : ℕ → ℕ → Bool
+w92_f9_h2prf_bytes_spec used cap = leb used cap
+
+abbrev pub w92_f9_h2prf_modes_spec : ℕ → ℕ → Bool
+w92_f9_h2prf_modes_spec cnt cap = leb cnt cap

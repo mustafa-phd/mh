@@ -379,3 +379,45 @@ h3t_f8_qlog_esc_bytes_spec used cap = leb used cap
 
 abbrev pub h3t_f8_qlog_esc_events_spec : ℕ → ℕ → Bool
 h3t_f8_qlog_esc_events_spec cnt cap = leb cnt cap
+
+abbrev pub h3t_f9_trfg_bytes_spec : ℕ → ℕ → Bool
+h3t_f9_trfg_bytes_spec used cap = leb used cap
+
+abbrev pub h3t_f9_trfg_strms_spec : ℕ → ℕ → Bool
+h3t_f9_trfg_strms_spec cnt cap = leb cnt cap
+
+abbrev pub h3t_f9_trmd_bytes_spec : ℕ → ℕ → Bool
+h3t_f9_trmd_bytes_spec used cap = leb used cap
+
+abbrev pub h3t_f9_trmd_steps_spec : ℕ → ℕ → Bool
+h3t_f9_trmd_steps_spec cnt cap = leb cnt cap
+
+abbrev pub h3t_f9_msqd_bytes_spec : ℕ → ℕ → Bool
+h3t_f9_msqd_bytes_spec used cap = leb used cap
+
+abbrev pub h3t_f9_msqd_dgms_spec : ℕ → ℕ → Bool
+h3t_f9_msqd_dgms_spec cnt cap = leb cnt cap
+
+abbrev pub h3t_f9_msqa_bytes_spec : ℕ → ℕ → Bool
+h3t_f9_msqa_bytes_spec used cap = leb used cap
+
+abbrev pub h3t_f9_msqa_addrs_spec : ℕ → ℕ → Bool
+h3t_f9_msqa_addrs_spec cnt cap = leb cnt cap
+
+abbrev pub h3t_f9_trpm_bytes_spec : ℕ → ℕ → Bool
+h3t_f9_trpm_bytes_spec used cap = leb used cap
+
+abbrev pub h3t_f9_trpm_errs_spec : ℕ → ℕ → Bool
+h3t_f9_trpm_errs_spec cnt cap = leb cnt cap
+
+abbrev pub h3t_f9_qela_bytes_spec : ℕ → ℕ → Bool
+h3t_f9_qela_bytes_spec used cap = leb used cap
+
+abbrev pub h3t_f9_qela_lvls_spec : ℕ → ℕ → Bool
+h3t_f9_qela_lvls_spec cnt cap = leb cnt cap
+
+abbrev pub h3t_f9_wtem_bytes_spec : ℕ → ℕ → Bool
+h3t_f9_wtem_bytes_spec used cap = leb used cap
+
+abbrev pub h3t_f9_wtem_protos_spec : ℕ → ℕ → Bool
+h3t_f9_wtem_protos_spec cnt cap = leb cnt cap

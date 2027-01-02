@@ -2,6 +2,13 @@ from RattleGenerated.Prelude use ThisTarget
 mod invariants ⦃this_target : ThisTarget⦄ where
 
 from Rattle.h3_transport_quic_contracts.crate.given use
+    h3t_f9_transport_restore_guard_flush_bidi_fsm_loop-given,
+    h3t_f9_transport_max_data_payload_accum_fsm_loop-given,
+    h3t_f9_masque_datagram_inner_ctx_zero_fsm_loop-given,
+    h3t_f9_masque_requested_address_capsule_fsm_loop-given,
+    h3t_f9_transport_parts_mut_map_tx_err_fsm_loop-given,
+    h3t_f9_quic_encryption_level_accessor_fsm_loop-given,
+    h3t_f9_h3_wt_encode_protocol_map_err_fsm_loop-given,
     h3t_f8_masque_udp_datagram_ctx_zero_fsm_loop-given,
     h3t_f8_masque_ip_capsule_prefix_valid_fsm_loop-given,
     h3t_f8_transport_flush_bidi_prio_guard_fsm_loop-given,
@@ -775,5 +782,47 @@ h3t_f8_webtransport_proto_origin_neg_fsm_loop = record {
 abbrev pub h3t_f8_qlog_event_json_escape_budget_fsm_loop {𝓁} : h3t_f8_qlog_event_json_escape_budget_fsm_loop-given {𝓁, _}
 h3t_f8_qlog_event_json_escape_budget_fsm_loop = record {
   loop-i = λ now. (now.n ≡ length now.ops.now) × (now.i ≤ now.n) × (now.bytes ≤ now.max_bytes) × (now.entries ≤ now.max_entries);
+  loop-i-measure = λ now. length now.ops - now.i;
+}
+
+abbrev pub h3t_f9_transport_restore_guard_flush_bidi_fsm_loop {𝓁} : h3t_f9_transport_restore_guard_flush_bidi_fsm_loop-given {𝓁, _}
+h3t_f9_transport_restore_guard_flush_bidi_fsm_loop = record {
+  loop-i = λ now. (now.n ≡ length now.ops.now) × (now.i ≤ now.n) × (now.used ≤ now.max_bytes) × (now.items ≤ now.max_items);
+  loop-i-measure = λ now. length now.ops - now.i;
+}
+
+abbrev pub h3t_f9_transport_max_data_payload_accum_fsm_loop {𝓁} : h3t_f9_transport_max_data_payload_accum_fsm_loop-given {𝓁, _}
+h3t_f9_transport_max_data_payload_accum_fsm_loop = record {
+  loop-i = λ now. (now.n ≡ length now.ops.now) × (now.i ≤ now.n) × (now.win ≤ now.max_window) × (now.items ≤ now.max_items);
+  loop-i-measure = λ now. length now.ops - now.i;
+}
+
+abbrev pub h3t_f9_masque_datagram_inner_ctx_zero_fsm_loop {𝓁} : h3t_f9_masque_datagram_inner_ctx_zero_fsm_loop-given {𝓁, _}
+h3t_f9_masque_datagram_inner_ctx_zero_fsm_loop = record {
+  loop-i = λ now. (now.n ≡ length now.ops.now) × (now.i ≤ now.n) × (now.bytes ≤ now.max_bytes) × (now.entries ≤ now.max_entries);
+  loop-i-measure = λ now. length now.ops - now.i;
+}
+
+abbrev pub h3t_f9_masque_requested_address_capsule_fsm_loop {𝓁} : h3t_f9_masque_requested_address_capsule_fsm_loop-given {𝓁, _}
+h3t_f9_masque_requested_address_capsule_fsm_loop = record {
+  loop-i = λ now. (now.n ≡ length now.ops.now) × (now.i ≤ now.n) × (now.used ≤ now.max_bytes) × (now.items ≤ now.max_items);
+  loop-i-measure = λ now. length now.ops - now.i;
+}
+
+abbrev pub h3t_f9_transport_parts_mut_map_tx_err_fsm_loop {𝓁} : h3t_f9_transport_parts_mut_map_tx_err_fsm_loop-given {𝓁, _}
+h3t_f9_transport_parts_mut_map_tx_err_fsm_loop = record {
+  loop-i = λ now. (now.n ≡ length now.ops.now) × (now.i ≤ now.n) × (now.win ≤ now.max_window) × (now.items ≤ now.max_items);
+  loop-i-measure = λ now. length now.ops - now.i;
+}
+
+abbrev pub h3t_f9_quic_encryption_level_accessor_fsm_loop {𝓁} : h3t_f9_quic_encryption_level_accessor_fsm_loop-given {𝓁, _}
+h3t_f9_quic_encryption_level_accessor_fsm_loop = record {
+  loop-i = λ now. (now.n ≡ length now.ops.now) × (now.i ≤ now.n) × (now.bytes ≤ now.max_bytes) × (now.entries ≤ now.max_entries);
+  loop-i-measure = λ now. length now.ops - now.i;
+}
+
+abbrev pub h3t_f9_h3_wt_encode_protocol_map_err_fsm_loop {𝓁} : h3t_f9_h3_wt_encode_protocol_map_err_fsm_loop-given {𝓁, _}
+h3t_f9_h3_wt_encode_protocol_map_err_fsm_loop = record {
+  loop-i = λ now. (now.n ≡ length now.ops.now) × (now.i ≤ now.n) × (now.used ≤ now.max_bytes) × (now.items ≤ now.max_items);
   loop-i-measure = λ now. length now.ops - now.i;
 }

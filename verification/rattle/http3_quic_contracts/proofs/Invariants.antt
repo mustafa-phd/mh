@@ -2,6 +2,13 @@ from RattleGenerated.Prelude use ThisTarget
 mod invariants ⦃this_target : ThisTarget⦄ where
 
 from Rattle.http3_quic_contracts.crate.given use
+    h3_f9_quic_encryption_level_zero_rtt_policy_fsm_loop-given,
+    h3_f9_quic_conn_close_version_list_iter_fsm_loop-given,
+    h3_f9_h3_conn_role_clamp_varint_u64_fsm_loop-given,
+    h3_f9_h3_conn_wt_bidi_fin_custom_setting_fsm_loop-given,
+    h3_f9_h3_wt_available_protocols_negotiate_fsm_loop-given,
+    h3_f9_h3_wt_origin_policy_extract_parts_fsm_loop-given,
+    h3_f9_h3_conn_outbound_checked_encoder_box_fsm_loop-given,
     h3_f8_zero_rtt_early_data_replay_fsm_loop-given,
     h3_f8_quic_long_short_hdr_enc_level_fsm_loop-given,
     h3_f8_h3_goaway_push_stream_state_fsm_loop-given,
@@ -909,5 +916,47 @@ h3_f8_h3_ohttp_hpke_encap_len_fsm_loop = record {
 abbrev pub h3_f8_h3_varint_clamp_conn_close_fsm_loop {𝓁} : h3_f8_h3_varint_clamp_conn_close_fsm_loop-given {𝓁, _}
 h3_f8_h3_varint_clamp_conn_close_fsm_loop = record {
   loop-i = λ now. (now.n ≡ length now.ops.now) × (now.i ≤ now.n) × (now.bytes ≤ now.max_bytes) × (now.entries ≤ now.max_entries);
+  loop-i-measure = λ now. length now.ops - now.i;
+}
+
+abbrev pub h3_f9_quic_encryption_level_zero_rtt_policy_fsm_loop {𝓁} : h3_f9_quic_encryption_level_zero_rtt_policy_fsm_loop-given {𝓁, _}
+h3_f9_quic_encryption_level_zero_rtt_policy_fsm_loop = record {
+  loop-i = λ now. (now.n ≡ length now.ops.now) × (now.i ≤ now.n) × (now.used ≤ now.max_bytes) × (now.items ≤ now.max_items);
+  loop-i-measure = λ now. length now.ops - now.i;
+}
+
+abbrev pub h3_f9_quic_conn_close_version_list_iter_fsm_loop {𝓁} : h3_f9_quic_conn_close_version_list_iter_fsm_loop-given {𝓁, _}
+h3_f9_quic_conn_close_version_list_iter_fsm_loop = record {
+  loop-i = λ now. (now.n ≡ length now.ops.now) × (now.i ≤ now.n) × (now.win ≤ now.max_window) × (now.items ≤ now.max_items);
+  loop-i-measure = λ now. length now.ops - now.i;
+}
+
+abbrev pub h3_f9_h3_conn_role_clamp_varint_u64_fsm_loop {𝓁} : h3_f9_h3_conn_role_clamp_varint_u64_fsm_loop-given {𝓁, _}
+h3_f9_h3_conn_role_clamp_varint_u64_fsm_loop = record {
+  loop-i = λ now. (now.n ≡ length now.ops.now) × (now.i ≤ now.n) × (now.bytes ≤ now.max_bytes) × (now.entries ≤ now.max_entries);
+  loop-i-measure = λ now. length now.ops - now.i;
+}
+
+abbrev pub h3_f9_h3_conn_wt_bidi_fin_custom_setting_fsm_loop {𝓁} : h3_f9_h3_conn_wt_bidi_fin_custom_setting_fsm_loop-given {𝓁, _}
+h3_f9_h3_conn_wt_bidi_fin_custom_setting_fsm_loop = record {
+  loop-i = λ now. (now.n ≡ length now.ops.now) × (now.i ≤ now.n) × (now.used ≤ now.max_bytes) × (now.items ≤ now.max_items);
+  loop-i-measure = λ now. length now.ops - now.i;
+}
+
+abbrev pub h3_f9_h3_wt_available_protocols_negotiate_fsm_loop {𝓁} : h3_f9_h3_wt_available_protocols_negotiate_fsm_loop-given {𝓁, _}
+h3_f9_h3_wt_available_protocols_negotiate_fsm_loop = record {
+  loop-i = λ now. (now.n ≡ length now.ops.now) × (now.i ≤ now.n) × (now.win ≤ now.max_window) × (now.items ≤ now.max_items);
+  loop-i-measure = λ now. length now.ops - now.i;
+}
+
+abbrev pub h3_f9_h3_wt_origin_policy_extract_parts_fsm_loop {𝓁} : h3_f9_h3_wt_origin_policy_extract_parts_fsm_loop-given {𝓁, _}
+h3_f9_h3_wt_origin_policy_extract_parts_fsm_loop = record {
+  loop-i = λ now. (now.n ≡ length now.ops.now) × (now.i ≤ now.n) × (now.bytes ≤ now.max_bytes) × (now.entries ≤ now.max_entries);
+  loop-i-measure = λ now. length now.ops - now.i;
+}
+
+abbrev pub h3_f9_h3_conn_outbound_checked_encoder_box_fsm_loop {𝓁} : h3_f9_h3_conn_outbound_checked_encoder_box_fsm_loop-given {𝓁, _}
+h3_f9_h3_conn_outbound_checked_encoder_box_fsm_loop = record {
+  loop-i = λ now. (now.n ≡ length now.ops.now) × (now.i ≤ now.n) × (now.used ≤ now.max_bytes) × (now.items ≤ now.max_items);
   loop-i-measure = λ now. length now.ops - now.i;
 }

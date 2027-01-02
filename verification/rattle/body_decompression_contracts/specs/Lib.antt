@@ -318,3 +318,51 @@ dec_f8_bomb_guard_out_spec used cap = leb used cap
 
 abbrev pub dec_f8_bomb_guard_blks_spec : ℕ → ℕ → Bool
 dec_f8_bomb_guard_blks_spec cnt cap = leb cnt cap
+
+abbrev pub dec_f9_br_web8k_bytes_spec : ℕ → ℕ → Bool
+dec_f9_br_web8k_bytes_spec used cap = leb used cap
+
+abbrev pub dec_f9_br_web8k_cmds_spec : ℕ → ℕ → Bool
+dec_f9_br_web8k_cmds_spec cnt cap = leb cnt cap
+
+abbrev pub dec_f9_zstd_hdec_bytes_spec : ℕ → ℕ → Bool
+dec_f9_zstd_hdec_bytes_spec used cap = leb used cap
+
+abbrev pub dec_f9_zstd_hdec_syms_spec : ℕ → ℕ → Bool
+dec_f9_zstd_hdec_syms_spec cnt cap = leb cnt cap
+
+abbrev pub dec_f9_outer_grd_bytes_spec : ℕ → ℕ → Bool
+dec_f9_outer_grd_bytes_spec used cap = leb used cap
+
+abbrev pub dec_f9_outer_grd_depth_spec : ℕ → ℕ → Bool
+dec_f9_outer_grd_depth_spec cnt cap = leb cnt cap
+
+abbrev pub dec_f9_zstd_xxh_bytes_spec : ℕ → ℕ → Bool
+dec_f9_zstd_xxh_bytes_spec used cap = leb used cap
+
+abbrev pub dec_f9_zstd_xxh_stripes_spec : ℕ → ℕ → Bool
+dec_f9_zstd_xxh_stripes_spec cnt cap = leb cnt cap
+
+abbrev pub dec_f9_zstd_fhdr_bytes_spec : ℕ → ℕ → Bool
+dec_f9_zstd_fhdr_bytes_spec used cap = leb used cap
+
+abbrev pub dec_f9_zstd_fhdr_blks_spec : ℕ → ℕ → Bool
+dec_f9_zstd_fhdr_blks_spec cnt cap = leb cnt cap
+
+abbrev pub dec_f9_cfl_hist_bytes_spec : ℕ → ℕ → Bool
+dec_f9_cfl_hist_bytes_spec used cap = leb used cap
+
+abbrev pub dec_f9_cfl_hist_blks_spec : ℕ → ℕ → Bool
+dec_f9_cfl_hist_blks_spec cnt cap = leb cnt cap
+
+abbrev pub dec_f9_tr_ae_bytes_spec : ℕ → ℕ → Bool
+dec_f9_tr_ae_bytes_spec used cap = leb used cap
+
+abbrev pub dec_f9_tr_ae_cands_spec : ℕ → ℕ → Bool
+dec_f9_tr_ae_cands_spec cnt cap = leb cnt cap
+
+abbrev pub dec_f9_cdict_bytes_spec : ℕ → ℕ → Bool
+dec_f9_cdict_bytes_spec used cap = leb used cap
+
+abbrev pub dec_f9_cdict_entries_spec : ℕ → ℕ → Bool
+dec_f9_cdict_entries_spec cnt cap = leb cnt cap

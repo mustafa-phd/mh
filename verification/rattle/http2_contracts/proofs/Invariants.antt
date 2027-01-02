@@ -2,6 +2,13 @@ from RattleGenerated.Prelude use ThisTarget
 mod invariants ⦃this_target : ThisTarget⦄ where
 
 from Rattle.http2_contracts.crate.given use
+    h2_f9_h2_frame_header_raw_write_9_fsm_loop-given,
+    h2_f9_h2_inbound_feed_preface_frame_fsm_loop-given,
+    h2_f9_h2_inbound_slow_incomplete_err_fsm_loop-given,
+    h2_f9_h2_outbound_send_request_head_fsm_loop-given,
+    h2_f9_h2_outbound_ext_connect_push_fsm_loop-given,
+    h2_f9_h2_settings_remote_apply_ack_fsm_loop-given,
+    h2_f9_h2_sched_prio_buckets16_rotate_fsm_loop-given,
     h2_f8_tokio_read_buf_bounded_drain_fsm_loop-given,
     h2_f8_tokio_per_poll_frame_budget_fsm_loop-given,
     h2_f8_prio_buckets16_rotate_fair_fsm_loop-given,
@@ -860,5 +867,47 @@ h2_f8_remote_settings_immutable_ack_fsm_loop = record {
 abbrev pub h2_f8_outbound_precond_push_promise_fsm_loop {𝓁} : h2_f8_outbound_precond_push_promise_fsm_loop-given {𝓁, _}
 h2_f8_outbound_precond_push_promise_fsm_loop = record {
   loop-i = λ now. (now.n ≡ length now.ops.now) × (now.i ≤ now.n) × (now.bytes ≤ now.max_bytes) × (now.entries ≤ now.max_entries);
+  loop-i-measure = λ now. length now.ops - now.i;
+}
+
+abbrev pub h2_f9_h2_frame_header_raw_write_9_fsm_loop {𝓁} : h2_f9_h2_frame_header_raw_write_9_fsm_loop-given {𝓁, _}
+h2_f9_h2_frame_header_raw_write_9_fsm_loop = record {
+  loop-i = λ now. (now.n ≡ length now.ops.now) × (now.i ≤ now.n) × (now.used ≤ now.max_bytes) × (now.items ≤ now.max_items);
+  loop-i-measure = λ now. length now.ops - now.i;
+}
+
+abbrev pub h2_f9_h2_inbound_feed_preface_frame_fsm_loop {𝓁} : h2_f9_h2_inbound_feed_preface_frame_fsm_loop-given {𝓁, _}
+h2_f9_h2_inbound_feed_preface_frame_fsm_loop = record {
+  loop-i = λ now. (now.n ≡ length now.ops.now) × (now.i ≤ now.n) × (now.win ≤ now.max_window) × (now.items ≤ now.max_items);
+  loop-i-measure = λ now. length now.ops - now.i;
+}
+
+abbrev pub h2_f9_h2_inbound_slow_incomplete_err_fsm_loop {𝓁} : h2_f9_h2_inbound_slow_incomplete_err_fsm_loop-given {𝓁, _}
+h2_f9_h2_inbound_slow_incomplete_err_fsm_loop = record {
+  loop-i = λ now. (now.n ≡ length now.ops.now) × (now.i ≤ now.n) × (now.bytes ≤ now.max_bytes) × (now.entries ≤ now.max_entries);
+  loop-i-measure = λ now. length now.ops - now.i;
+}
+
+abbrev pub h2_f9_h2_outbound_send_request_head_fsm_loop {𝓁} : h2_f9_h2_outbound_send_request_head_fsm_loop-given {𝓁, _}
+h2_f9_h2_outbound_send_request_head_fsm_loop = record {
+  loop-i = λ now. (now.n ≡ length now.ops.now) × (now.i ≤ now.n) × (now.used ≤ now.max_bytes) × (now.items ≤ now.max_items);
+  loop-i-measure = λ now. length now.ops - now.i;
+}
+
+abbrev pub h2_f9_h2_outbound_ext_connect_push_fsm_loop {𝓁} : h2_f9_h2_outbound_ext_connect_push_fsm_loop-given {𝓁, _}
+h2_f9_h2_outbound_ext_connect_push_fsm_loop = record {
+  loop-i = λ now. (now.n ≡ length now.ops.now) × (now.i ≤ now.n) × (now.win ≤ now.max_window) × (now.items ≤ now.max_items);
+  loop-i-measure = λ now. length now.ops - now.i;
+}
+
+abbrev pub h2_f9_h2_settings_remote_apply_ack_fsm_loop {𝓁} : h2_f9_h2_settings_remote_apply_ack_fsm_loop-given {𝓁, _}
+h2_f9_h2_settings_remote_apply_ack_fsm_loop = record {
+  loop-i = λ now. (now.n ≡ length now.ops.now) × (now.i ≤ now.n) × (now.bytes ≤ now.max_bytes) × (now.entries ≤ now.max_entries);
+  loop-i-measure = λ now. length now.ops - now.i;
+}
+
+abbrev pub h2_f9_h2_sched_prio_buckets16_rotate_fsm_loop {𝓁} : h2_f9_h2_sched_prio_buckets16_rotate_fsm_loop-given {𝓁, _}
+h2_f9_h2_sched_prio_buckets16_rotate_fsm_loop = record {
+  loop-i = λ now. (now.n ≡ length now.ops.now) × (now.i ≤ now.n) × (now.used ≤ now.max_bytes) × (now.items ≤ now.max_items);
   loop-i-measure = λ now. length now.ops - now.i;
 }

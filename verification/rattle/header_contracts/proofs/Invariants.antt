@@ -2,6 +2,13 @@ from RattleGenerated.Prelude use ThisTarget
 mod invariants ⦃this_target : ThisTarget⦄ where
 
 from Rattle.header_contracts.crate.given use
+    hdr_f9_lazy_head_batch_with_offsets_fsm_loop-given,
+    hdr_f9_lazy_head_get_header_checked_iter_fsm_loop-given,
+    hdr_f9_scalar_pack_unpack_fused_res_fsm_loop-given,
+    hdr_f9_header_map_hash_name_ci_chain_fsm_loop-given,
+    hdr_f9_header_map_sensitive_known_id_fsm_loop-given,
+    hdr_f9_scalar_unpack_parse_res_ascii_fsm_loop-given,
+    hdr_f9_lazy_scan_checked_lookup_folded_eq_fsm_loop-given,
     hdr_f8_batch_slot_as_slot_mut_bounds_fsm_loop-given,
     hdr_f8_parse_default_fallback_restore_fsm_loop-given,
     hdr_f8_span_header_slice_cursor_resume_fsm_loop-given,
@@ -328,5 +335,47 @@ hdr_f8_lazy_head_batch_drain_progress_fsm_loop = record {
 abbrev pub hdr_f8_header_map_spill_capacity_guard_fsm_loop {𝓁} : hdr_f8_header_map_spill_capacity_guard_fsm_loop-given {𝓁, _}
 hdr_f8_header_map_spill_capacity_guard_fsm_loop = record {
   loop-i = λ now. (now.n ≡ length now.ops.now) × (now.i ≤ now.n) × (now.bytes ≤ now.max_bytes) × (now.entries ≤ now.max_entries);
+  loop-i-measure = λ now. length now.ops - now.i;
+}
+
+abbrev pub hdr_f9_lazy_head_batch_with_offsets_fsm_loop {𝓁} : hdr_f9_lazy_head_batch_with_offsets_fsm_loop-given {𝓁, _}
+hdr_f9_lazy_head_batch_with_offsets_fsm_loop = record {
+  loop-i = λ now. (now.n ≡ length now.ops.now) × (now.i ≤ now.n) × (now.used ≤ now.max_bytes) × (now.items ≤ now.max_items);
+  loop-i-measure = λ now. length now.ops - now.i;
+}
+
+abbrev pub hdr_f9_lazy_head_get_header_checked_iter_fsm_loop {𝓁} : hdr_f9_lazy_head_get_header_checked_iter_fsm_loop-given {𝓁, _}
+hdr_f9_lazy_head_get_header_checked_iter_fsm_loop = record {
+  loop-i = λ now. (now.n ≡ length now.ops.now) × (now.i ≤ now.n) × (now.win ≤ now.max_window) × (now.items ≤ now.max_items);
+  loop-i-measure = λ now. length now.ops - now.i;
+}
+
+abbrev pub hdr_f9_scalar_pack_unpack_fused_res_fsm_loop {𝓁} : hdr_f9_scalar_pack_unpack_fused_res_fsm_loop-given {𝓁, _}
+hdr_f9_scalar_pack_unpack_fused_res_fsm_loop = record {
+  loop-i = λ now. (now.n ≡ length now.ops.now) × (now.i ≤ now.n) × (now.bytes ≤ now.max_bytes) × (now.entries ≤ now.max_entries);
+  loop-i-measure = λ now. length now.ops - now.i;
+}
+
+abbrev pub hdr_f9_header_map_hash_name_ci_chain_fsm_loop {𝓁} : hdr_f9_header_map_hash_name_ci_chain_fsm_loop-given {𝓁, _}
+hdr_f9_header_map_hash_name_ci_chain_fsm_loop = record {
+  loop-i = λ now. (now.n ≡ length now.ops.now) × (now.i ≤ now.n) × (now.used ≤ now.max_bytes) × (now.items ≤ now.max_items);
+  loop-i-measure = λ now. length now.ops - now.i;
+}
+
+abbrev pub hdr_f9_header_map_sensitive_known_id_fsm_loop {𝓁} : hdr_f9_header_map_sensitive_known_id_fsm_loop-given {𝓁, _}
+hdr_f9_header_map_sensitive_known_id_fsm_loop = record {
+  loop-i = λ now. (now.n ≡ length now.ops.now) × (now.i ≤ now.n) × (now.win ≤ now.max_window) × (now.items ≤ now.max_items);
+  loop-i-measure = λ now. length now.ops - now.i;
+}
+
+abbrev pub hdr_f9_scalar_unpack_parse_res_ascii_fsm_loop {𝓁} : hdr_f9_scalar_unpack_parse_res_ascii_fsm_loop-given {𝓁, _}
+hdr_f9_scalar_unpack_parse_res_ascii_fsm_loop = record {
+  loop-i = λ now. (now.n ≡ length now.ops.now) × (now.i ≤ now.n) × (now.bytes ≤ now.max_bytes) × (now.entries ≤ now.max_entries);
+  loop-i-measure = λ now. length now.ops - now.i;
+}
+
+abbrev pub hdr_f9_lazy_scan_checked_lookup_folded_eq_fsm_loop {𝓁} : hdr_f9_lazy_scan_checked_lookup_folded_eq_fsm_loop-given {𝓁, _}
+hdr_f9_lazy_scan_checked_lookup_folded_eq_fsm_loop = record {
+  loop-i = λ now. (now.n ≡ length now.ops.now) × (now.i ≤ now.n) × (now.used ≤ now.max_bytes) × (now.items ≤ now.max_items);
   loop-i-measure = λ now. length now.ops - now.i;
 }

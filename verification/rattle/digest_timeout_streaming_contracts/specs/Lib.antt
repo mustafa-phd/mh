@@ -211,3 +211,51 @@ dts_f8_body_frame_bytes_spec used cap = leb used cap
 
 abbrev pub dts_f8_body_frame_cnt_spec : ℕ → ℕ → Bool
 dts_f8_body_frame_cnt_spec cnt cap = leb cnt cap
+
+abbrev pub dts_f9_sse_eol_bytes_spec : ℕ → ℕ → Bool
+dts_f9_sse_eol_bytes_spec used cap = leb used cap
+
+abbrev pub dts_f9_sse_eol_fields_spec : ℕ → ℕ → Bool
+dts_f9_sse_eol_fields_spec cnt cap = leb cnt cap
+
+abbrev pub dts_f9_sse_batch_bytes_spec : ℕ → ℕ → Bool
+dts_f9_sse_batch_bytes_spec used cap = leb used cap
+
+abbrev pub dts_f9_sse_batch_iov_spec : ℕ → ℕ → Bool
+dts_f9_sse_batch_iov_spec cnt cap = leb cnt cap
+
+abbrev pub dts_f9_sse_emit_bytes_spec : ℕ → ℕ → Bool
+dts_f9_sse_emit_bytes_spec used cap = leb used cap
+
+abbrev pub dts_f9_sse_emit_lines_spec : ℕ → ℕ → Bool
+dts_f9_sse_emit_lines_spec cnt cap = leb cnt cap
+
+abbrev pub dts_f9_sse_ctrl_bytes_spec : ℕ → ℕ → Bool
+dts_f9_sse_ctrl_bytes_spec used cap = leb used cap
+
+abbrev pub dts_f9_sse_ctrl_ops_spec : ℕ → ℕ → Bool
+dts_f9_sse_ctrl_ops_spec cnt cap = leb cnt cap
+
+abbrev pub dts_f9_ssse_bytes_spec : ℕ → ℕ → Bool
+dts_f9_ssse_bytes_spec used cap = leb used cap
+
+abbrev pub dts_f9_ssse_events_spec : ℕ → ℕ → Bool
+dts_f9_ssse_events_spec cnt cap = leb cnt cap
+
+abbrev pub dts_f9_sdig_bytes_spec : ℕ → ℕ → Bool
+dts_f9_sdig_bytes_spec used cap = leb used cap
+
+abbrev pub dts_f9_sdig_algs_spec : ℕ → ℕ → Bool
+dts_f9_sdig_algs_spec cnt cap = leb cnt cap
+
+abbrev pub dts_f9_tmo_bytes_spec : ℕ → ℕ → Bool
+dts_f9_tmo_bytes_spec used cap = leb used cap
+
+abbrev pub dts_f9_tmo_ticks_spec : ℕ → ℕ → Bool
+dts_f9_tmo_ticks_spec cnt cap = leb cnt cap
+
+abbrev pub dts_f9_ndj_bytes_spec : ℕ → ℕ → Bool
+dts_f9_ndj_bytes_spec used cap = leb used cap
+
+abbrev pub dts_f9_ndj_recs_spec : ℕ → ℕ → Bool
+dts_f9_ndj_recs_spec cnt cap = leb cnt cap

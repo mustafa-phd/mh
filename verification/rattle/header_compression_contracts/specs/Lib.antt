@@ -371,3 +371,27 @@ hc_f8_huff_dec_bytes_spec used cap = leb used cap
 
 abbrev pub hc_f8_huff_dec_syms_spec : ℕ → ℕ → Bool
 hc_f8_huff_dec_syms_spec cnt cap = leb cnt cap
+
+abbrev pub hc_f9_hpdl_bytes_spec : ℕ → ℕ → Bool
+hc_f9_hpdl_bytes_spec used cap = leb used cap
+
+abbrev pub hc_f9_hpdl_slots_spec : ℕ → ℕ → Bool
+hc_f9_hpdl_slots_spec cnt cap = leb cnt cap
+
+abbrev pub hc_f9_hpeb_bytes_spec : ℕ → ℕ → Bool
+hc_f9_hpeb_bytes_spec used cap = leb used cap
+
+abbrev pub hc_f9_hpeb_hdrs_spec : ℕ → ℕ → Bool
+hc_f9_hpeb_hdrs_spec cnt cap = leb cnt cap
+
+abbrev pub hc_f9_qpds_bytes_spec : ℕ → ℕ → Bool
+hc_f9_qpds_bytes_spec used cap = leb used cap
+
+abbrev pub hc_f9_qpds_refs_spec : ℕ → ℕ → Bool
+hc_f9_qpds_refs_spec cnt cap = leb cnt cap
+
+abbrev pub hc_f9_hufp_bytes_spec : ℕ → ℕ → Bool
+hc_f9_hufp_bytes_spec used cap = leb used cap
+
+abbrev pub hc_f9_hufp_bits_spec : ℕ → ℕ → Bool
+hc_f9_hufp_bits_spec cnt cap = leb cnt cap

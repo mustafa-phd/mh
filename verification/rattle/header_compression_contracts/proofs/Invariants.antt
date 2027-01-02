@@ -2,6 +2,10 @@ from RattleGenerated.Prelude use ThisTarget
 mod invariants ⦃this_target : ThisTarget⦄ where
 
 from Rattle.header_compression_contracts.crate.given use
+    hc_f9_hpack_decode_lit_prefix_classify_fsm_loop-given,
+    hc_f9_hpack_encode_bloom_emit_indexed_fsm_loop-given,
+    hc_f9_qpack_static_lookup_dyn_sim_state_fsm_loop-given,
+    hc_f9_huffman_encode_shorter_verify_pad_fsm_loop-given,
     hc_f8_qpack_gt64b_mixed_case_slow_path_fsm_loop-given,
     hc_f8_qpack_dyn_sim_stream_ref_fsm_loop-given,
     hc_f8_qpack_static_exact_prefix_cache_fsm_loop-given,
@@ -1501,5 +1505,29 @@ hc_f8_hpack_enc_cache_bloom_wire_sig_fsm_loop = record {
 abbrev pub hc_f8_huffman_decode_resume_padding_fsm_loop {𝓁} : hc_f8_huffman_decode_resume_padding_fsm_loop-given {𝓁, _}
 hc_f8_huffman_decode_resume_padding_fsm_loop = record {
   loop-i = λ now. (now.n ≡ length now.ops.now) × (now.i ≤ now.n) × (now.bytes ≤ now.max_bytes) × (now.entries ≤ now.max_entries);
+  loop-i-measure = λ now. length now.ops - now.i;
+}
+
+abbrev pub hc_f9_hpack_decode_lit_prefix_classify_fsm_loop {𝓁} : hc_f9_hpack_decode_lit_prefix_classify_fsm_loop-given {𝓁, _}
+hc_f9_hpack_decode_lit_prefix_classify_fsm_loop = record {
+  loop-i = λ now. (now.n ≡ length now.ops.now) × (now.i ≤ now.n) × (now.used ≤ now.max_bytes) × (now.items ≤ now.max_items);
+  loop-i-measure = λ now. length now.ops - now.i;
+}
+
+abbrev pub hc_f9_hpack_encode_bloom_emit_indexed_fsm_loop {𝓁} : hc_f9_hpack_encode_bloom_emit_indexed_fsm_loop-given {𝓁, _}
+hc_f9_hpack_encode_bloom_emit_indexed_fsm_loop = record {
+  loop-i = λ now. (now.n ≡ length now.ops.now) × (now.i ≤ now.n) × (now.win ≤ now.max_window) × (now.items ≤ now.max_items);
+  loop-i-measure = λ now. length now.ops - now.i;
+}
+
+abbrev pub hc_f9_qpack_static_lookup_dyn_sim_state_fsm_loop {𝓁} : hc_f9_qpack_static_lookup_dyn_sim_state_fsm_loop-given {𝓁, _}
+hc_f9_qpack_static_lookup_dyn_sim_state_fsm_loop = record {
+  loop-i = λ now. (now.n ≡ length now.ops.now) × (now.i ≤ now.n) × (now.bytes ≤ now.max_bytes) × (now.entries ≤ now.max_entries);
+  loop-i-measure = λ now. length now.ops - now.i;
+}
+
+abbrev pub hc_f9_huffman_encode_shorter_verify_pad_fsm_loop {𝓁} : hc_f9_huffman_encode_shorter_verify_pad_fsm_loop-given {𝓁, _}
+hc_f9_huffman_encode_shorter_verify_pad_fsm_loop = record {
+  loop-i = λ now. (now.n ≡ length now.ops.now) × (now.i ≤ now.n) × (now.used ≤ now.max_bytes) × (now.items ≤ now.max_items);
   loop-i-measure = λ now. length now.ops - now.i;
 }

@@ -305,3 +305,39 @@ chk_f8_chk_br_bytes_spec used cap = leb used cap
 
 abbrev pub chk_f8_chk_br_recs_spec : ℕ → ℕ → Bool
 chk_f8_chk_br_recs_spec cnt cap = leb cnt cap
+
+abbrev pub chk_f9_bframe_bytes_spec : ℕ → ℕ → Bool
+chk_f9_bframe_bytes_spec used cap = leb used cap
+
+abbrev pub chk_f9_bframe_cnt_spec : ℕ → ℕ → Bool
+chk_f9_bframe_cnt_spec cnt cap = leb cnt cap
+
+abbrev pub chk_f9_blim_bytes_spec : ℕ → ℕ → Bool
+chk_f9_blim_bytes_spec used cap = leb used cap
+
+abbrev pub chk_f9_blim_frames_spec : ℕ → ℕ → Bool
+chk_f9_blim_frames_spec cnt cap = leb cnt cap
+
+abbrev pub chk_f9_bdef_bytes_spec : ℕ → ℕ → Bool
+chk_f9_bdef_bytes_spec used cap = leb used cap
+
+abbrev pub chk_f9_bdef_trls_spec : ℕ → ℕ → Bool
+chk_f9_bdef_trls_spec cnt cap = leb cnt cap
+
+abbrev pub chk_f9_dalg_bytes_spec : ℕ → ℕ → Bool
+chk_f9_dalg_bytes_spec used cap = leb used cap
+
+abbrev pub chk_f9_dalg_keys_spec : ℕ → ℕ → Bool
+chk_f9_dalg_keys_spec cnt cap = leb cnt cap
+
+abbrev pub chk_f9_dalgs_bytes_spec : ℕ → ℕ → Bool
+chk_f9_dalgs_bytes_spec used cap = leb used cap
+
+abbrev pub chk_f9_dalgs_mask_spec : ℕ → ℕ → Bool
+chk_f9_dalgs_mask_spec cnt cap = leb cnt cap
+
+abbrev pub chk_f9_bsdig_bytes_spec : ℕ → ℕ → Bool
+chk_f9_bsdig_bytes_spec used cap = leb used cap
+
+abbrev pub chk_f9_bsdig_hdrs_spec : ℕ → ℕ → Bool
+chk_f9_bsdig_hdrs_spec cnt cap = leb cnt cap
