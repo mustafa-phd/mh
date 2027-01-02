@@ -579,21 +579,14 @@ fn crc32_fold_lut(vec: u32, lut: &[[u32; 16]; 8]) -> u32 {
         ^ ((lut[4][((vec >> 16) & 0xF) as usize] ^ lut[5][((vec >> 20) & 0xF) as usize]) ^ (lut[6][((vec >> 24) & 0xF) as usize] ^ lut[7][(vec >> 28) as usize]))
 }
 #[inline(always)]
-fn crc32_step8_u32(c: u32, lo_raw: u32, hi_raw: u32) -> u32 {
-    let t = &CRC32_TABLES.0;
-    let lo = (lo_raw ^ c).to_le_bytes();
-    let hi = hi_raw.to_le_bytes();
-    t[7][usize::from(lo[0])] ^ t[6][usize::from(lo[1])] ^ t[5][usize::from(lo[2])] ^ t[4][usize::from(lo[3])] ^ t[3][usize::from(hi[0])] ^ t[2][usize::from(hi[1])] ^ t[1][usize::from(hi[2])] ^ t[0][usize::from(hi[3])]
-}
-#[inline(always)]
 fn crc32_step8(c: u32, ch: [u8; 8]) -> u32 {
-    crc32_step8_u32(c, u32::from_le_bytes([ch[0], ch[1], ch[2], ch[3]]), u32::from_le_bytes([ch[4], ch[5], ch[6], ch[7]]))
-}
-#[inline(always)]
-fn crc32_step4(c: u32, ch: [u8; 4]) -> u32 {
     let t = &CRC32_TABLES.0;
-    let v = (c ^ u32::from_le_bytes(ch)).to_le_bytes();
-    (t[3][usize::from(v[0])] ^ t[2][usize::from(v[1])]) ^ (t[1][usize::from(v[2])] ^ t[0][usize::from(v[3])])
+    let lo = u32::from_le_bytes([ch[0], ch[1], ch[2], ch[3]]) ^ c;
+    let hi = u32::from_le_bytes([ch[4], ch[5], ch[6], ch[7]]);
+    let lo_hi = lo >> 16;
+    let hi_hi = hi >> 16;
+    ((t[7][(lo & 0xFF) as usize] ^ t[6][((lo >> 8) & 0xFF) as usize]) ^ (t[5][(lo_hi & 0xFF) as usize] ^ t[4][(lo_hi >> 8) as usize]))
+        ^ ((t[3][(hi & 0xFF) as usize] ^ t[2][((hi >> 8) & 0xFF) as usize]) ^ (t[1][(hi_hi & 0xFF) as usize] ^ t[0][(hi_hi >> 8) as usize]))
 }
 #[inline(always)]
 fn crc32_4lane_block<'a, const BLK: usize, const LANE: usize>(mut c: u32, data: &'a [u8], lut: &[[u32; 16]; 8]) -> (u32, &'a [u8]) {
@@ -601,17 +594,16 @@ fn crc32_4lane_block<'a, const BLK: usize, const LANE: usize>(mut c: u32, data: 
     for blk in blocks {
         let (lanes, _) = blk.as_chunks::<LANE>();
         let [l0, l1, l2, l3] = lanes else { continue };
-        let (w0, _) = l0.as_chunks::<4>();
-        let (w1, _) = l1.as_chunks::<4>();
-        let (w2, _) = l2.as_chunks::<4>();
-        let (w3, _) = l3.as_chunks::<4>();
+        let (q0, _) = l0.as_chunks::<8>();
+        let (q1, _) = l1.as_chunks::<8>();
+        let (q2, _) = l2.as_chunks::<8>();
+        let (q3, _) = l3.as_chunks::<8>();
         let (mut c0, mut c1, mut c2, mut c3) = (c, 0u32, 0u32, 0u32);
-        for i in 0..(LANE / 8) {
-            let j = i * 2;
-            c0 = crc32_step8_u32(c0, u32::from_le_bytes(w0[j]), u32::from_le_bytes(w0[j + 1]));
-            c1 = crc32_step8_u32(c1, u32::from_le_bytes(w1[j]), u32::from_le_bytes(w1[j + 1]));
-            c2 = crc32_step8_u32(c2, u32::from_le_bytes(w2[j]), u32::from_le_bytes(w2[j + 1]));
-            c3 = crc32_step8_u32(c3, u32::from_le_bytes(w3[j]), u32::from_le_bytes(w3[j + 1]));
+        for (((&a, &b), &d), &e) in q0.iter().zip(q1).zip(q2).zip(q3) {
+            c0 = crc32_step8(c0, a);
+            c1 = crc32_step8(c1, b);
+            c2 = crc32_step8(c2, d);
+            c3 = crc32_step8(c3, e);
         }
         c = crc32_fold_lut(crc32_fold_lut(crc32_fold_lut(c0, lut) ^ c1, lut) ^ c2, lut) ^ c3;
     }
@@ -626,13 +618,9 @@ pub fn crc32_update(crc: u32, data: &[u8]) -> u32 {
     }
     let (c, rem) = crc32_4lane_block::<1024, 256>(c, rem, &CRC32_COMBINE_256_NIB.0);
     let (mut c, rem) = crc32_4lane_block::<256, 64>(c, rem, &CRC32_COMBINE_64_NIB.0);
-    let (chunks8, rem) = rem.as_chunks::<8>();
+    let (chunks8, tail) = rem.as_chunks::<8>();
     for &ch in chunks8 {
         c = crc32_step8(c, ch);
-    }
-    let (chunks4, tail) = rem.as_chunks::<4>();
-    for &ch in chunks4 {
-        c = crc32_step4(c, ch);
     }
     let t0 = &CRC32_TABLES.0[0];
     for &b in tail {
@@ -1219,6 +1207,14 @@ mod lz_common {
             let d = self.prev[c & (self.prev.len() - 1)].to_u32();
             (d != 0).then(|| cand.saturating_sub(d))
         }
+        #[inline(always)]
+        fn record_match(best: &mut (usize, usize), mlen: usize, dist: usize) -> bool {
+            if mlen > best.0 {
+                *best = (mlen, dist);
+                return best.0 >= 64;
+            }
+            false
+        }
         pub(super) fn probe_dict(&self, dict: &[u8], win: &[u8], pos: usize, dict_dist_base: usize, mut best: (usize, usize), limits: ProbeLimits) -> (usize, usize) {
             let (max_chain, max_dist) = (limits.max_chain, limits.max_dist);
             if self.head.is_empty() || dict.len() < 4 || pos + 4 > win.len() {
@@ -1232,15 +1228,8 @@ mod lz_common {
                 if c + 4 > dict.len() || dist > max_dist {
                     break;
                 }
-                if le_u32(dict, c) == target {
-                    let dlim = (dict.len() - c).min(max_m);
-                    let mlen = match_len_slices(dict, c, win, pos, 4, dlim);
-                    if mlen > best.0 {
-                        best = (mlen, dist);
-                        if best.0 >= 64 {
-                            break;
-                        }
-                    }
+                if le_u32(dict, c) == target && Self::record_match(&mut best, match_len_slices(dict, c, win, pos, 4, (dict.len() - c).min(max_m)), dist) {
+                    break;
                 }
                 let Some(next) = self.step_prev(c, cand, &mut probes, max_chain, use_prev) else { break };
                 cand = next;
@@ -1270,14 +1259,8 @@ mod lz_common {
             let (use_prev, min_cand, max_m, mut probes) = (max_chain > 1, gpos.saturating_sub(max_dist as u32).max(win_base), (win.len() - pos).min(MAX_MATCH), 0usize);
             while cand >= min_cand && cand < gpos && probes < max_chain {
                 let c = (cand - win_base) as usize;
-                if le_u32(win, c) == le_u32(win, pos) {
-                    let mlen = match_len_u64(win, c, pos, 4, max_m);
-                    if mlen > best.0 {
-                        best = (mlen, pos - c);
-                        if best.0 >= 64 {
-                            break;
-                        }
-                    }
+                if le_u32(win, c) == le_u32(win, pos) && Self::record_match(&mut best, match_len_u64(win, c, pos, 4, max_m), pos - c) {
+                    break;
                 }
                 let Some(next) = self.step_prev(c, cand, &mut probes, max_chain, use_prev) else { break };
                 cand = next;
@@ -2000,6 +1983,12 @@ mod lz_common {
         }
         next_code
     }
+    #[inline(always)]
+    fn next_rev_code(next_code: &mut [u16; 16], l: u8) -> u16 {
+        let c = next_code[usize::from(l)];
+        next_code[usize::from(l)] = c + 1;
+        bit_rev_u16(c, l)
+    }
     /// Scratch-backed Moffat-Katajainen length-limited Huffman code-length (and optional canonical code) builder (`N <= 1024`, `max_bits <= 15`).
     #[inline(never)]
     pub(super) fn build_huff_lengths_opt_codes(freqs: &[u32], max_bits: u8, lens: &mut [u8], codes: Option<&mut [u16]>, a: &mut [u32], sym_ids: &mut [u16]) {
@@ -2031,9 +2020,7 @@ mod lz_common {
             let mut next_code = init_next_codes(&bl_count, max_bits);
             for (s, &l) in lens[..limit].iter().enumerate() {
                 if l > 0 {
-                    let c = next_code[usize::from(l)];
-                    next_code[usize::from(l)] = c + 1;
-                    codes[s] = bit_rev_u16(c, l);
+                    codes[s] = next_rev_code(&mut next_code, l);
                 }
             }
         }
@@ -2060,10 +2047,7 @@ mod lz_common {
         let mut next_code = init_next_codes(&bl_count, max_bits);
         for &sym in active.iter() {
             let s = usize::from(sym);
-            let l = lens[s];
-            let c = next_code[usize::from(l)];
-            next_code[usize::from(l)] = c + 1;
-            codes[s] = bit_rev_u16(c, l);
+            codes[s] = next_rev_code(&mut next_code, lens[s]);
         }
     }
     /// Scratch-backed Moffat-Katajainen length-limited Huffman code-length builder (`N <= 1024`, `max_bits <= 15`).
@@ -2099,18 +2083,13 @@ mod lz_common {
             Ok(())
         });
         let mut next_code = init_next_codes(&bl_count, 15);
-        let mut next_rev = |l: u8| {
-            let c = next_code[usize::from(l)];
-            next_code[usize::from(l)] = c + 1;
-            bit_rev_u16(c, l)
-        };
         if nz_cnt <= 64 {
             for &p in &nz[..nz_cnt] {
-                codes[(p >> 4) as usize] = next_rev((p & 0x0F) as u8);
+                codes[(p >> 4) as usize] = next_rev_code(&mut next_code, (p & 0x0F) as u8);
             }
         } else {
             for (i, &l) in lens.iter().enumerate() {
-                codes[i] = if l > 0 { next_rev(l) } else { 0 };
+                codes[i] = if l > 0 { next_rev_code(&mut next_code, l) } else { 0 };
             }
         }
     }
@@ -2689,6 +2668,11 @@ mod inflate_deflate {
             (*state.0, *state.1, *state.2, *state.3) = (bits, nbits, ip, op);
             res
         }
+        #[inline(always)]
+        fn check_dist_entry(d: u32) -> Result<u32, CE> {
+            bail_if!((d & DIST_INV_FLAG) != 0, CE::InvalidData);
+            Ok(d)
+        }
         #[inline(never)]
         fn inflate_huff_loop<const FIXED: bool>(&mut self, input: &[u8], in_pos: &mut usize, output: &mut [u8], out_pos: &mut usize) -> Result<bool, CE> {
             let (mut bits, mut nbits, mut ip, mut op) = (self.bits, self.nbits, *in_pos, *out_pos);
@@ -2701,15 +2685,7 @@ mod inflate_deflate {
                         output,
                         win_filled,
                         state,
-                        (
-                            |b| Ok(FIXED_LIT_FAST.0[(b & FIXED_LIT_MASK) as usize]),
-                            |b| FIXED_LIT_FAST.0[(b & FIXED_LIT_MASK) as usize],
-                            |b| {
-                                let d = FIXED_DIST_FAST.0[(b & 31) as usize];
-                                bail_if!((d & DIST_INV_FLAG) != 0, CE::InvalidData);
-                                Ok(d)
-                            },
-                        ),
+                        (|b| Ok(FIXED_LIT_FAST.0[(b & FIXED_LIT_MASK) as usize]), |b| FIXED_LIT_FAST.0[(b & FIXED_LIT_MASK) as usize], |b| Self::check_dist_entry(FIXED_DIST_FAST.0[(b & 31) as usize])),
                     )
                 } else {
                     let dt_opt = self.dyn_tables.take();
@@ -2726,15 +2702,7 @@ mod inflate_deflate {
                                     output,
                                     win_filled,
                                     state,
-                                    (
-                                        |b| Ok(t.lit.fast[(b as usize) & lit_m]),
-                                        |b| t.lit.fast[(b as usize) & lit_m],
-                                        |b| {
-                                            let d = t.dist.fast[(b as usize) & dist_m];
-                                            bail_if!((d & DIST_INV_FLAG) != 0, CE::InvalidData);
-                                            Ok(d)
-                                        },
-                                    ),
+                                    (|b| Ok(t.lit.fast[(b as usize) & lit_m]), |b| t.lit.fast[(b as usize) & lit_m], |b| Self::check_dist_entry(t.dist.fast[(b as usize) & dist_m])),
                                 )
                             } else {
                                 self.inflate_huff_fast_loop::<48>(
@@ -2742,15 +2710,7 @@ mod inflate_deflate {
                                     output,
                                     win_filled,
                                     state,
-                                    (
-                                        |b| t.lit.decode_fast_with_mask(b, lit_mask),
-                                        |b| t.lit.fast[(b as usize) & lit_m],
-                                        |b| {
-                                            let d = t.dist.decode_fast_with_mask(b, dist_mask)?;
-                                            bail_if!((d & DIST_INV_FLAG) != 0, CE::InvalidData);
-                                            Ok(d)
-                                        },
-                                    ),
+                                    (|b| t.lit.decode_fast_with_mask(b, lit_mask), |b| t.lit.fast[(b as usize) & lit_m], |b| Self::check_dist_entry(t.dist.decode_fast_with_mask(b, dist_mask)?)),
                                 )
                             }
                         }
@@ -4335,37 +4295,28 @@ mod inflate {
             bail_if!(encoding != ContentEncoding::Identity && max_depth == 0, CE::EncodingDepthExceeded);
             Ok(Self::build(&[encoding], &DecoderPolicy { max_depth, guard_cfg: Some(guard), allowed, max_gzip_header_bytes, max_zstd_window_bytes, max_brotli_window_bytes, outer_guarded: true }))
         }
+        fn parse_and_build(content_encoding: &[u8], policy: &DecoderPolicy) -> Result<(Option<ContentEncoding>, Self), CE> {
+            let allowed = policy.allowed.intersect(AllowedEncodings::supported());
+            if policy.max_depth <= 4 {
+                let (mut inline, mut count) = ([ContentEncoding::Identity; 4], 0usize);
+                parse_content_encoding_with(content_encoding, policy.max_depth, allowed, |enc| (inline[count], count) = (enc, count + 1))?;
+                let outer = count.checked_sub(1).map(|i| inline[i]);
+                inline[..count].reverse();
+                return Ok((outer, Self::build(&inline[..count], policy)));
+            }
+            let mut encodings = Vec::new();
+            parse_content_encoding_with(content_encoding, policy.max_depth, allowed, |enc| encodings.push(enc))?;
+            let outer = encodings.last().copied();
+            encodings.reverse();
+            Ok((outer, Self::build(&encodings, policy)))
+        }
         pub(crate) fn from_header_outer_guarded_with_outer(content_encoding: &[u8], max_depth: usize, guard: DecompressionGuardConfig) -> Result<Option<(ContentEncoding, Self)>, CE> {
             let policy = DecoderPolicy { guard_cfg: Some(guard), outer_guarded: true, ..DecoderPolicy::with_max_depth(max_depth) };
-            let allowed = policy.allowed.intersect(AllowedEncodings::supported());
-            if policy.max_depth <= 4 {
-                let (mut inline, mut count) = ([ContentEncoding::Identity; 4], 0usize);
-                parse_content_encoding_with(content_encoding, policy.max_depth, allowed, |enc| (inline[count], count) = (enc, count + 1))?;
-                if count == 0 {
-                    return Ok(None);
-                }
-                let outer = inline[count - 1];
-                inline[..count].reverse();
-                return Ok(Some((outer, Self::build(&inline[..count], &policy))));
-            }
-            let mut encodings = Vec::new();
-            parse_content_encoding_with(content_encoding, policy.max_depth, allowed, |enc| encodings.push(enc))?;
-            let Some(&outer) = encodings.last() else { return Ok(None) };
-            encodings.reverse();
-            Ok(Some((outer, Self::build(&encodings, &policy))))
+            let (outer, dec) = Self::parse_and_build(content_encoding, &policy)?;
+            Ok(outer.map(|o| (o, dec)))
         }
         fn from_header_inner(content_encoding: &[u8], policy: DecoderPolicy) -> Result<Self, CE> {
-            let allowed = policy.allowed.intersect(AllowedEncodings::supported());
-            if policy.max_depth <= 4 {
-                let (mut inline, mut count) = ([ContentEncoding::Identity; 4], 0usize);
-                parse_content_encoding_with(content_encoding, policy.max_depth, allowed, |enc| (inline[count], count) = (enc, count + 1))?;
-                inline[..count].reverse();
-                return Ok(Self::build(&inline[..count], &policy));
-            }
-            let mut encodings = Vec::new();
-            parse_content_encoding_with(content_encoding, policy.max_depth, allowed, |enc| encodings.push(enc))?;
-            encodings.reverse();
-            Ok(Self::build(&encodings, &policy))
+            Self::parse_and_build(content_encoding, &policy).map(|(_, dec)| dec)
         }
         /// Builds a streaming decoder from an explicit slice of [`ContentEncoding`] values in decode order (outermost first; [`ContentEncoding::Identity`] entries are ignored).
         pub fn from_encodings(encodings: &[ContentEncoding]) -> Self {

@@ -805,3 +805,44 @@ fn transcode_stacked_multi_headers_single_guard_and_streaming_reset() {
     }
     assert!(hit_limit, "expected DecompressedTooLarge");
 }
+
+#[cfg(all(feature = "deflate", feature = "brotli", feature = "zstd"))]
+#[test]
+fn negotiate_transcoding_headers_uses_shared_integrity_digest_predicate() {
+    use marbhttp_body::codec::negotiate_transcoding_headers;
+    use marbhttp_header_secure::transcode::{is_integrity_digest_header, TranscodeGuardReason, INTEGRITY_DIGEST_HEADERS};
+    use marbhttp_header_secure::{HeaderMap, KnownHeader};
+
+    for &hdr in &INTEGRITY_DIGEST_HEADERS {
+        assert!(is_integrity_digest_header(hdr));
+        let mut req = HeaderMap::new();
+        req.insert(KnownHeader::AcceptEncoding, b"zstd").unwrap();
+        let mut resp = HeaderMap::new();
+        resp.insert(KnownHeader::ContentEncoding, b"gzip, br").unwrap();
+        resp.insert(KnownHeader::ContentType, b"application/json").unwrap();
+        resp.insert(hdr, b"sha-256=:AAAA:").unwrap();
+
+        let protected = TranscodePolicy::new().with_allow_stacked_transcode(true);
+        let d_block = negotiate_transcoding_headers(Some(200), Some(&req), &resp, &protected).unwrap();
+        assert!(d_block.plan.is_pass_through());
+        assert_eq!(d_block.guard_reason, Some(TranscodeGuardReason::IntegrityDigestProtected));
+        assert!(!d_block.strip_integrity_digests);
+
+        let allowed = protected.with_allow_strip_integrity_digests(true);
+        let d_strip = negotiate_transcoding_headers(Some(200), Some(&req), &resp, &allowed).unwrap();
+        assert!(!d_strip.plan.is_pass_through());
+        assert_eq!(d_strip.guard_reason, None);
+        assert!(d_strip.strip_integrity_digests);
+    }
+
+    assert!(!is_integrity_digest_header(b"x-custom-digest"));
+    let mut req = HeaderMap::new();
+    req.insert(KnownHeader::AcceptEncoding, b"zstd").unwrap();
+    let mut resp = HeaderMap::new();
+    resp.insert(KnownHeader::ContentEncoding, b"gzip, br").unwrap();
+    resp.insert(b"x-custom-digest".as_slice(), b"sha-256=:BBBB:").unwrap();
+    let policy = TranscodePolicy::new().with_allow_stacked_transcode(true);
+    let d = negotiate_transcoding_headers(Some(200), Some(&req), &resp, &policy).unwrap();
+    assert!(!d.plan.is_pass_through());
+    assert!(!d.strip_integrity_digests);
+}
