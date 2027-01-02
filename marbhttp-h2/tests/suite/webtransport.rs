@@ -1097,3 +1097,42 @@ fn wt_recv_closed_stream_credit_and_late_reset_edge_cases() {
     srv.on_capsule(&WtCapsule::ResetStream { stream_id: local_bidi, error_code: 9 }).unwrap();
     assert_eq!(srv.tracked_stream_count(), 0);
 }
+
+#[test]
+fn wt_send_stream_capsule_enforces_max_capsule_len() {
+    let cfg = WebTransportConfig::new().with_max_capsule_len(8);
+    let mut cli = WebTransportSession::new(H2Role::Client, cfg);
+    let sid = cli.open_stream(WebTransportStreamDir::Bidi).unwrap(); // sid = 0 -> varint_len = 1
+    let mut out = Vec::new();
+    // 1 byte stream_id + 8 bytes data = 9 > max_capsule_len (8) -> CapsuleError, transactional (0 bytes written, 0 send bytes counted).
+    assert_eq!(cli.send_stream_capsule(sid, b"12345678", false, &mut out), Err(H2Error::CapsuleError));
+    assert!(out.is_empty());
+    assert_eq!(cli.session_send_bytes(), 0);
+    // 1 byte stream_id + 7 bytes data = 8 == max_capsule_len (8) -> succeeds.
+    assert!(cli.send_stream_capsule(sid, b"1234567", true, &mut out).is_ok());
+    assert_eq!(cli.session_send_bytes(), 7);
+}
+
+#[test]
+fn h2c_upgrade_large_connection_header_strips_hop_by_hop_o_n() {
+    let mut req = String::from("GET /large-conn HTTP/1.1\r\nHost: example.com\r\nUpgrade: h2c\r\nHTTP2-Settings: AAMAAABkAAQAAgAA\r\nConnection: Upgrade, HTTP2-Settings");
+    for i in 0..120 {
+        req.push_str(&format!(", X-Hop-{i}"));
+    }
+    req.push_str("\r\n");
+    for i in 0..120 {
+        req.push_str(&format!("x-hop-{i}: drop-{i}\r\n"));
+    }
+    req.push_str("X-Keep-Me: alive\r\n\r\n");
+    let sec = marbhttp_header_secure::SecureConfig::new().with_max_headers(256).with_max_head(16_384).with_max_value(4096);
+    let cfg = H2Config::new().with_header_security(sec);
+    let (conn, head, consumed) = H2Connection::from_h2c_upgrade(cfg, req.as_bytes()).unwrap();
+    assert_eq!(consumed, req.len());
+    let mut kept = Vec::new();
+    for (n, v) in conn.header_scratch().iter() {
+        kept.push((n.to_vec(), v.to_vec()));
+    }
+    assert!(kept.iter().any(|(n, v)| n == b"x-keep-me" && v == b"alive"));
+    assert!(!kept.iter().any(|(n, _)| n.starts_with(b"x-hop-")));
+    assert_eq!(head.header_count, 5); // 4 pseudos + x-keep-me
+}

@@ -209,8 +209,7 @@ impl H2Connection {
     }
     #[cold]
     #[inline(never)]
-    pub(crate) fn record_local_goaway(&mut self, last_stream_id: u32) {
-        self.local_goaway_last_stream_id = last_stream_id + 1;
+    pub(crate) fn disarm_goaway_timers(&mut self, last_stream_id: u32) {
         let empty = self.streams.is_empty();
         if let Some(t) = self.timers_mut_existing() {
             (t.idle_deadline_us, t.max_age_deadline_us) = (None, None);
@@ -221,6 +220,12 @@ impl H2Connection {
                 }
             }
         }
+    }
+    #[cold]
+    #[inline(never)]
+    pub(crate) fn record_local_goaway(&mut self, last_stream_id: u32) {
+        self.local_goaway_last_stream_id = last_stream_id + 1;
+        self.disarm_goaway_timers(last_stream_id);
     }
     #[inline(never)]
     pub(crate) fn send_goaway_dyn(&mut self, last_stream_id: u32, error_code: ErrorCode, debug_data: &[u8], out: &mut dyn ByteSink) -> Result<usize, H2Error> {

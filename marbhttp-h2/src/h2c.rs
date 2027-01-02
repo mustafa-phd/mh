@@ -189,29 +189,76 @@ fn bloom_mask(h: u64) -> u64 {
 struct CaseInsensitiveNameSet<'a> {
     bloom: u64,
     seed: u64,
-    names: Vec<&'a [u8]>,
+    len: usize,
+    slots: Vec<(&'a [u8], u64)>,
 }
 impl<'a> CaseInsensitiveNameSet<'a> {
     #[cold]
     #[inline(never)]
     fn new(hash_seed: u64) -> Self {
-        Self { bloom: 0, seed: if hash_seed != 0 { hash_seed } else { next_intmap_seed() }, names: Vec::new() }
+        Self { bloom: 0, seed: if hash_seed != 0 { hash_seed } else { next_intmap_seed() }, len: 0, slots: Vec::new() }
+    }
+    #[cold]
+    #[inline(never)]
+    fn grow(&mut self) {
+        let new_cap = (self.slots.len() * 2).max(16);
+        let mask = new_cap - 1;
+        let mut next = alloc::vec![(&[][..], 0u64); new_cap];
+        for &(tok, h) in &self.slots {
+            if tok.is_empty() {
+                continue;
+            }
+            let mut idx = (h as usize) & mask;
+            while !next[idx].0.is_empty() {
+                idx = (idx + 1) & mask;
+            }
+            next[idx] = (tok, h);
+        }
+        self.slots = next;
     }
     #[cold]
     #[inline(never)]
     pub(crate) fn insert(&mut self, token: &'a [u8]) {
-        let m = bloom_mask(_swar::hash_bytes_wy::<true>(token, self.seed));
-        if (self.bloom & m) == m && self.names.iter().any(|t| t.eq_ignore_ascii_case(token)) {
-            return;
+        let h = _swar::hash_bytes_wy::<true>(token, self.seed);
+        if self.slots.is_empty() || (self.len + 1) * 4 > self.slots.len() * 3 {
+            self.grow();
         }
-        self.bloom |= m;
-        self.names.push(token);
+        let mask = self.slots.len() - 1;
+        let mut idx = (h as usize) & mask;
+        loop {
+            let (slot_tok, slot_h) = self.slots[idx];
+            if slot_tok.is_empty() {
+                self.slots[idx] = (token, h);
+                self.len += 1;
+                self.bloom |= bloom_mask(h);
+                return;
+            }
+            if slot_h == h && slot_tok.eq_ignore_ascii_case(token) {
+                return;
+            }
+            idx = (idx + 1) & mask;
+        }
     }
     #[cold]
     #[inline(never)]
     pub(crate) fn contains(&self, name: &[u8]) -> bool {
-        let m = bloom_mask(_swar::hash_bytes_wy::<true>(name, self.seed));
-        (self.bloom & m) == m && self.names.iter().any(|t| t.eq_ignore_ascii_case(name))
+        let h = _swar::hash_bytes_wy::<true>(name, self.seed);
+        let m = bloom_mask(h);
+        if (self.bloom & m) != m || self.slots.is_empty() {
+            return false;
+        }
+        let mask = self.slots.len() - 1;
+        let mut idx = (h as usize) & mask;
+        loop {
+            let (slot_tok, slot_h) = self.slots[idx];
+            if slot_tok.is_empty() {
+                return false;
+            }
+            if slot_h == h && slot_tok.eq_ignore_ascii_case(name) {
+                return true;
+            }
+            idx = (idx + 1) & mask;
+        }
     }
 }
 #[cold]
@@ -542,26 +589,24 @@ fn finish_h2c_pseudos_heap(scratch: &mut HeaderBlockScratch, spilled: bool, (mut
     hbuf.resize(end, 0);
     write_h2c_pseudos_into_slice(hbuf, &mut bp, hhdrs, pseudos, content_length, hi)
 }
-const H2C_TCHAR_LOWER: [u8; 256] = {
-    let mut t = [0u8; 256];
-    let mut i = 0usize;
-    while i < 256 {
-        let b = i as u8;
-        if b.is_ascii_alphanumeric() || matches!(b, b'!' | b'#' | b'$' | b'%' | b'&' | b'\'' | b'*' | b'+' | b'-' | b'.' | b'^' | b'_' | b'`' | b'|' | b'~') {
-            t[i] = if b >= b'A' && b <= b'Z' { b | 0x20 } else { b };
+const H2C_TCHAR_MASK: u128 = {
+    let (mut mask, mut i) = (0u128, 0u8);
+    while i < 128 {
+        if i.is_ascii_alphanumeric() || matches!(i, b'!' | b'#' | b'$' | b'%' | b'&' | b'\'' | b'*' | b'+' | b'-' | b'.' | b'^' | b'_' | b'`' | b'|' | b'~') {
+            mask |= 1u128 << i;
         }
         i += 1;
     }
-    t
+    mask
 };
 #[inline(always)]
 fn validate_and_lower_h2c_tail(dst: &mut [u8], src: &[u8]) -> Option<bool> {
     let mut has_us = false;
     for (d, &b) in dst.iter_mut().zip(src) {
-        let lb = H2C_TCHAR_LOWER[b as usize];
-        if lb == 0 {
+        if b >= 128 || ((H2C_TCHAR_MASK >> b) & 1) == 0 {
             return None;
         }
+        let lb = if b.is_ascii_uppercase() { b | 0x20 } else { b };
         has_us |= lb == b'_';
         *d = lb;
     }

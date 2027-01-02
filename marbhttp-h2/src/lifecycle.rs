@@ -624,7 +624,7 @@ impl H2Connection {
     }
     #[cold]
     #[inline(never)]
-    pub(crate) fn emit_rst_and_conn_window_update(&mut self, stream_id: u32, error_code: ErrorCode, out: &mut dyn ByteSink) -> Result<usize, H2Error> {
+    pub(crate) fn emit_rst_and_conn_window_update(&mut self, stream_id: u32, error_code: ErrorCode, record_reset: bool, out: &mut dyn ByteSink) -> Result<usize, H2Error> {
         let conn_plan = self.plan_conn_window_release(0, 0)?;
         let written = write_atomic(out, |out| -> Result<(), H2Error> {
             encode_frame_inner(&Frame::RstStream { stream_id, error_code }, out)?;
@@ -633,7 +633,9 @@ impl H2Connection {
             }
             Ok(())
         })?;
-        self.record_reset(stream_id, true);
+        if record_reset {
+            self.record_reset(stream_id, true);
+        }
         self.commit_conn_window_release(conn_plan);
         Ok(written)
     }

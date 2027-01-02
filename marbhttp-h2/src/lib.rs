@@ -294,7 +294,8 @@ pub use validate::{
 pub mod tokio_async;
 #[cfg(feature = "tokio-async")]
 pub use tokio_async::{
-    TokioH2ClientPool, TokioH2Connection, TokioH2Driver, TokioH2Error, TokioH2Event, TokioH2Handle, TokioH2PoolError, TokioH2RecvStream, TokioH2SendStream, TokioH2ServerAccept, TokioH2ServerRequest, TokioH2Stream,
+    TokioH2ClientPool, TokioH2Connection, TokioH2Driver, TokioH2Error, TokioH2Event, TokioH2FlowControl, TokioH2Handle, TokioH2PoolError, TokioH2RecvStream, TokioH2SendStream, TokioH2ServerAccept, TokioH2ServerRequest,
+    TokioH2Stream,
 };
 
 pub use webtransport::{

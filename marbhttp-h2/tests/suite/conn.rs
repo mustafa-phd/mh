@@ -267,9 +267,9 @@ fn local_settings_ack_is_atomic_on_recv_window_overflow() {
     server.send_window_update(3, (i32::MAX - 65_535) as u32, &mut out).unwrap();
     let (s1_b, s3_b) = (server.stream_recv_window(1).unwrap(), server.stream_recv_window(3).unwrap());
     out.clear();
-    server.send_settings(&[Setting { id: SettingId::InitialWindowSize, value: 65_545 }, Setting { id: SettingId::InitialWindowSize, value: 65_535 }], &mut out).unwrap();
-    assert_eq!((server.pending_settings_acks(), server.feed_frame(&set_ack_f()).unwrap_err()), (1, H2Error::WindowOverflow));
-    assert_eq!((server.stream_recv_window(1), server.stream_recv_window(3), server.pending_settings_acks()), (Some(s1_b), Some(s3_b), 1));
+    assert_eq!(server.send_settings(&[Setting { id: SettingId::InitialWindowSize, value: 65_545 }, Setting { id: SettingId::InitialWindowSize, value: 65_535 }], &mut out), Err(H2Error::WindowOverflow));
+    assert!(out.is_empty());
+    assert_eq!((server.stream_recv_window(1), server.stream_recv_window(3), server.pending_settings_acks()), (Some(s1_b), Some(s3_b), 0));
 }
 
 #[test]

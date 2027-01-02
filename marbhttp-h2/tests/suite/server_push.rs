@@ -457,7 +457,10 @@ fn server_push_reserved_local_rejects_window_update_and_detects_activation_overf
 
     let max_win: u32 = (1u32 << 31) - 1;
     send_wu_feed(&mut cli, &mut srv, p4, max_win - 80_000);
-    exchange_iws(&mut cli, &mut srv, 90_000);
+    wire.clear();
+    assert_eq!(cli.send_settings(&[Setting { id: SettingId::InitialWindowSize, value: 90_000 }], &mut wire), Err(H2Error::WindowOverflow));
+    assert!(wire.is_empty() && cli.pending_settings_acks() == 0);
+    srv.feed_frame(&crate::set_f(&[Setting { id: SettingId::InitialWindowSize, value: 90_000 }])).unwrap();
 
     wire.clear();
     assert_eq!(srv.send_response(p4, STATUS_200, false, &mut wire), Err(H2Error::WindowOverflow));
@@ -468,10 +471,9 @@ fn server_push_reserved_local_rejects_window_update_and_detects_activation_overf
     let s1 = open_get_request(&mut cli2, &mut srv2, b"win2.example", b"/");
     let p6 = push_and_feed(&mut srv2, &mut cli2, s1, b"win2.example", b"/p6");
     cli2.send_window_update(p6, max_win - 65_535 - 10, &mut Vec::new()).unwrap();
-    exchange_iws(&mut cli2, &mut srv2, 66_535);
     wire.clear();
-    srv2.send_response(p6, STATUS_200, false, &mut wire).unwrap();
-    assert_eq!(cli2.feed_frame(&wire), Err(H2Error::WindowOverflow));
+    assert_eq!(cli2.send_settings(&[Setting { id: SettingId::InitialWindowSize, value: 66_535 }], &mut wire), Err(H2Error::WindowOverflow));
+    assert!(wire.is_empty() && cli2.pending_settings_acks() == 0);
 }
 
 #[test]

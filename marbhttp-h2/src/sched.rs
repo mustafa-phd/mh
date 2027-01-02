@@ -1030,6 +1030,25 @@ impl StreamTable {
         }
         any.then_some((lo, hi))
     }
+    pub(crate) fn recv_window_bounds(&self, active_iws: u32) -> Option<(i64, i64)> {
+        let mut cur = self.active_head();
+        let (mut lo, mut hi, mut any) = (i64::MAX, i64::MIN, false);
+        while let Some(slot) = cur {
+            let e = self.get_slot(slot);
+            let w = if e.state.has_active_recv_window() {
+                Some(e.recv_window as i64)
+            } else if e.state == StreamState::ReservedRemote {
+                Some((e.recv_window as i64) + ((active_iws as i64) - (e.send_window as i64)))
+            } else {
+                None
+            };
+            if let Some(w) = w {
+                (lo, hi, any) = (lo.min(w), hi.max(w), true);
+            }
+            cur = self.next_active(slot);
+        }
+        any.then_some((lo, hi))
+    }
     pub(crate) fn try_for_each_mut(&mut self, mut f: impl FnMut(&mut StreamEntry) -> Result<(), H2Error>) -> Result<(), H2Error> {
         let mut cur = self.active_head();
         while let Some(slot) = cur {
