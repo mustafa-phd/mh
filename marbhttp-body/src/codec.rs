@@ -1567,18 +1567,18 @@ mod lz_common {
             }
         }
     }
-    #[cfg(any(feature = "brotli", feature = "zstd"))]
+    #[cfg(feature = "zstd")]
     pub(super) struct SliceOut<'a, const CHECKED: bool = false> {
         dst: &'a mut [u8],
         pub(super) pos: usize,
     }
-    #[cfg(any(feature = "brotli", feature = "zstd"))]
+    #[cfg(feature = "zstd")]
     impl<'a, const CHECKED: bool> SliceOut<'a, CHECKED> {
         pub(super) fn new(dst: &'a mut [u8]) -> Self {
             Self { dst, pos: 0 }
         }
     }
-    #[cfg(any(feature = "brotli", feature = "zstd"))]
+    #[cfg(feature = "zstd")]
     impl<const CHECKED: bool> BitOut for SliceOut<'_, CHECKED> {
         #[inline(always)]
         fn push_byte(&mut self, b: u8) {
@@ -1612,15 +1612,34 @@ mod lz_common {
         #[cfg(any(feature = "deflate", feature = "brotli"))]
         #[inline(always)]
         fn reserve_extra(&mut self, _extra: usize) {}
-        #[cfg(feature = "brotli")]
-        #[inline(always)]
-        fn cur_len(&self) -> usize {
-            self.pos
+    }
+    #[cfg(feature = "deflate")]
+    pub(super) enum DeflateBitSink<'a, 'b> {
+        Vec(&'a mut alloc::vec::Vec<u8>),
+        SliceOrVec(&'a mut SliceOrVecOut<'b>),
+    }
+    #[cfg(feature = "deflate")]
+    impl BitOut for DeflateBitSink<'_, '_> {
+        #[inline(never)]
+        fn push_byte(&mut self, b: u8) {
+            match self {
+                Self::Vec(v) => v.push(b),
+                Self::SliceOrVec(sv) => sv.push_byte(b),
+            }
         }
-        #[cfg(feature = "brotli")]
+        #[inline(never)]
+        fn push_slice(&mut self, s: &[u8]) {
+            match self {
+                Self::Vec(v) => v.extend_from_slice(s),
+                Self::SliceOrVec(sv) => sv.push_slice(s),
+            }
+        }
         #[inline(always)]
-        fn truncate_to(&mut self, len: usize) {
-            self.pos = len;
+        fn reserve_extra(&mut self, extra: usize) {
+            match self {
+                Self::Vec(v) => v.reserve(extra),
+                Self::SliceOrVec(sv) => sv.reserve_extra(extra),
+            }
         }
     }
     /// Shared non-zero code-length scanner used by canonical Huffman builders.
@@ -5252,7 +5271,7 @@ mod deflate_enc {
             Some((hlit, hdist, hclen, rle_len, dyn_bits))
         }
         #[inline(never)]
-        fn try_write_dynamic_block<W: super::BitOut>(out_buf: &mut W, bit_buf: &mut u64, bit_len: &mut u8, tokens: &[u16], freqs: &BlockFreqsBuf, min_other_bits: u64, is_final: bool) -> bool {
+        fn try_write_dynamic_block(out_buf: &mut super::DeflateBitSink<'_, '_>, bit_buf: &mut u64, bit_len: &mut u8, tokens: &[u16], freqs: &BlockFreqsBuf, min_other_bits: u64, is_final: bool) -> bool {
             let (mut lit_lens, mut dist_lens, mut cl_lens) = ([0u8; 286], [0u8; 30], [0u8; 19]);
             let (mut lit_codes, mut dist_codes, mut cl_codes) = ([0u16; 286], [0u16; 30], [0u16; 19]);
             let mut rle = [(0u8, 0u8); 320];
@@ -5261,7 +5280,7 @@ mod deflate_enc {
             else {
                 return false;
             };
-            out_buf.reserve_extra((dyn_bits as usize / 8) + 16);
+            super::BitOut::reserve_extra(out_buf, (dyn_bits as usize / 8) + 16);
             let mut bw = LsbBitWriter::from_parts(out_buf, *bit_buf, *bit_len);
             bw.put_bits_fast(u32::from(is_final) | 0b100, 3);
             bw.put_bits_fast((hlit - 257) as u32, 5);
@@ -5287,7 +5306,7 @@ mod deflate_enc {
             flush_bit_buf(out_buf, bit_buf, bit_len);
             push_stored_payload(out_buf, raw);
         }
-        fn write_block<W: super::BitOut>(out_buf: &mut W, bit_buf: &mut u64, bit_len: &mut u8, tokens: &[u16], raw: &[u8], freqs: &BlockFreqsBuf, is_final: bool) {
+        fn write_block(out_buf: &mut super::DeflateBitSink<'_, '_>, bit_buf: &mut u64, bit_len: &mut u8, tokens: &[u16], raw: &[u8], freqs: &BlockFreqsBuf, is_final: bool) {
             let (lit_freq, extra_bits, match_count) = (&freqs.lit, freqs.extra_bits, freqs.match_count);
             let raw_len = raw.len();
             let fixed_bits = 3u64 + extra_bits + weighted_bits(lit_freq, &FIXED_LITLEN.lens) + (match_count as u64) * 5;
@@ -5303,7 +5322,7 @@ mod deflate_enc {
                 return;
             }
             let best_bits = stored_bits.min(fixed_bits);
-            out_buf.reserve_extra((best_bits as usize / 8) + 16);
+            super::BitOut::reserve_extra(out_buf, (best_bits as usize / 8) + 16);
             if stored_bits <= fixed_bits {
                 Self::emit_stored_block_to(out_buf, bit_buf, bit_len, raw, is_final);
             } else {
@@ -5318,7 +5337,8 @@ mod deflate_enc {
             freqs.lit[256] = 1;
             let tokens = &self.tokens[..self.tok_len];
             let raw = &self.win[self.block_raw_start..self.pos];
-            Self::write_block(&mut self.out_buf, &mut self.bit_buf, &mut self.bit_len, tokens, raw, freqs, is_final);
+            let mut sink = super::DeflateBitSink::Vec(&mut self.out_buf);
+            Self::write_block(&mut sink, &mut self.bit_buf, &mut self.bit_len, tokens, raw, freqs, is_final);
             freqs.reset();
             self.freqs_dirty = false;
             (self.tok_len, self.block_raw_start) = (0, self.pos);
@@ -5386,7 +5406,8 @@ mod deflate_enc {
                     Self::emit_stored_block_to(&mut sink, &mut self.bit_buf, &mut self.bit_len, &input[block_start..pos], is_final);
                 } else {
                     freqs.lit[256] = 1;
-                    Self::write_block(&mut sink, &mut self.bit_buf, &mut self.bit_len, &tokens[..tok_len], &input[block_start..pos], freqs, is_final);
+                    let mut dyn_sink = super::DeflateBitSink::SliceOrVec(&mut sink);
+                    Self::write_block(&mut dyn_sink, &mut self.bit_buf, &mut self.bit_len, &tokens[..tok_len], &input[block_start..pos], freqs, is_final);
                 }
                 if at_end {
                     if FINAL {

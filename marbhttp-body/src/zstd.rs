@@ -1480,7 +1480,8 @@ impl ZstdInner {
     fn copy_match_fast(ring: &RingWindow, dict_content: &[u8], frame_out_start: usize, op: usize, offset: usize, len: usize, output: &mut [u8]) {
         super::copy_match_with_dict(ring, dict_content, frame_out_start, op, offset, len, output);
     }
-    fn step_compressed_exec_from<const RECORD_OUTPUT: bool>(&mut self, block_buf: &[u8], output: &mut [u8], out_pos: &mut usize, frame_out_start: usize) -> Result<bool, CE> {
+    #[inline(never)]
+    fn step_compressed_exec_from(&mut self, record_output: bool, block_buf: &[u8], output: &mut [u8], out_pos: &mut usize, frame_out_start: usize) -> Result<bool, CE> {
         let mut exec = self.seq_exec.take().ok_or(CE::InvalidData)?;
         let start_out = *out_pos;
         let out_len = output.len();
@@ -1492,10 +1493,10 @@ impl ZstdInner {
         let ring_total_base = self.ring.total_written;
         let mut rep = self.rep_offsets;
         let res = (|| -> Result<bool, CE> {
-            let dict_content: &[u8] = if !RECORD_OUTPUT { &[] } else { self.dict.as_ref().map_or(&[], ZstdDecoderDictionary::content) };
-            let direct_intra_only = !RECORD_OUTPUT || (ring_total_base == 0 && dict_content.is_empty());
-            let frame_out_start = if !RECORD_OUTPUT { 0 } else { frame_out_start };
-            let hist_base = if !RECORD_OUTPUT { 0 } else { ring_total_base.saturating_add(dict_content.len() as u64) };
+            let dict_content: &[u8] = if !record_output { &[] } else { self.dict.as_ref().map_or(&[], ZstdDecoderDictionary::content) };
+            let direct_intra_only = !record_output || (ring_total_base == 0 && dict_content.is_empty());
+            let frame_out_start = if !record_output { 0 } else { frame_out_start };
+            let hist_base = if !record_output { 0 } else { ring_total_base.saturating_add(dict_content.len() as u64) };
             let (ll_entries, of_entries, ml_entries) = if exec.seq_remaining > 0 {
                 let (ll_t, _) = self.active_ll_table()?;
                 let (of_t, _) = self.active_of_table()?;
@@ -1627,7 +1628,7 @@ impl ZstdInner {
                     let seq_total = ll + ml;
                     let next_block_produced = block_produced + seq_total;
                     bail_if!(next_block_produced > max_block_size, CE::InvalidData);
-                    let hist_after_lit = if !RECORD_OUTPUT { ((op + ll) as u64).min(frame_window_size) } else { (hist_base + (op - frame_out_start + ll) as u64).min(frame_window_size) };
+                    let hist_after_lit = (hist_base + (op - frame_out_start + ll) as u64).min(frame_window_size);
                     bail_if!(actual_offset == 0 || (actual_offset as u64) > hist_after_lit, CE::InvalidData);
                     if seq_total <= out_len - op {
                         if ll > 0 {
@@ -1706,7 +1707,7 @@ impl ZstdInner {
         })();
         (self.rep_offsets, *out_pos) = (rep, op);
         let done_block = res?;
-        if RECORD_OUTPUT && op > start_out {
+        if record_output && op > start_out {
             self.record_output(&output[start_out..op])?;
         }
         if !done_block {
@@ -1716,7 +1717,7 @@ impl ZstdInner {
     }
     fn step_compressed_exec(&mut self, output: &mut [u8], out_pos: &mut usize, frame_out_start: usize) -> Result<bool, CE> {
         let block_buf = core::mem::take(&mut self.block_buf);
-        let res = self.step_compressed_exec_from::<true>(&block_buf, output, out_pos, frame_out_start);
+        let res = self.step_compressed_exec_from(true, &block_buf, output, out_pos, frame_out_start);
         self.block_buf = block_buf;
         res
     }
@@ -1914,7 +1915,7 @@ impl ZstdDecoder {
                                 bail_if!(out_pos as u64 > expected, CE::InvalidData);
                             }
                         } else {
-                            let done = inner.step_compressed_exec_from::<false>(block_data, output, &mut out_pos, 0)?;
+                            let done = inner.step_compressed_exec_from(false, block_data, output, &mut out_pos, 0)?;
                             if !done {
                                 return if fcs.is_some() { Err(CE::InvalidData) } else { Ok(false) };
                             }
@@ -2115,7 +2116,7 @@ impl StreamCodec for ZstdDecoder {
                         if let Some(written) = inner.prepare_compressed_block_from(block_data, Some(&mut output[out_pos..]))? {
                             inner.finish_direct_literals(output, &mut out_pos, written)?;
                             Self::finish_block(&mut state, inner)?;
-                        } else if inner.step_compressed_exec_from::<true>(block_data, output, &mut out_pos, frame_out_start)? {
+                        } else if inner.step_compressed_exec_from(true, block_data, output, &mut out_pos, frame_out_start)? {
                             Self::finish_block(&mut state, inner)?;
                         } else {
                             inner.block_buf.extend_from_slice(block_data);

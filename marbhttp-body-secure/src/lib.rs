@@ -1441,26 +1441,41 @@ impl SecureTranscodeConfig {
         );
         Ok(SecureContentTranscoder { inner: ContentTranscoder::from_dcb_encoder(bcodec::DcbEncoder::with_level(dict, level)) })
     }
+    #[cfg(all(feature = "alloc", any(feature = "brotli", feature = "zstd")))]
+    #[inline(never)]
+    fn classify_dict_plan(
+        &self, plan: &TranscodePlan, level: bcodec::CompressionLevel, dict_enc: bcodec::ContentEncoding, base_enc: bcodec::ContentEncoding, dict_name: &'static str,
+    ) -> Result<DictPlanDispatch, bcodec::CodecError> {
+        if plan.is_pass_through() {
+            return Ok(DictPlanDispatch::PassThrough(SecureContentTranscoder { inner: ContentTranscoder::from_plan_with_guard(plan, level, self.decompression.inner)? }));
+        }
+        bail_if!(!self.policy.allow_dictionary_transcode, bcodec::CodecError::UnsupportedEncoding);
+        let outbound = plan.target == dict_enc || plan.headers.content_encoding == Some(dict_name);
+        let is_match = |enc| enc == dict_enc || enc == base_enc;
+        match plan.action {
+            TranscodeAction::Encode(enc) if outbound && is_match(enc) => Ok(DictPlanDispatch::Encode),
+            TranscodeAction::Decode(enc) if !outbound && is_match(enc) => Ok(DictPlanDispatch::Decode(bcodec::ContentEncoding::Identity)),
+            TranscodeAction::Transcode { from, to } if outbound && is_match(to) && !from.is_dictionary() => {
+                self.check_dict_transcode_allowed(from, dict_enc)?;
+                bail_if!(!self.policy.allowed_client.allows(base_enc), bcodec::CodecError::UnsupportedEncoding);
+                let dec = self.decompression.decoder_for_typed_encoding(from)?;
+                Ok(DictPlanDispatch::TranscodeToDict { from, dec })
+            }
+            TranscodeAction::Transcode { from, to } if !outbound && is_match(from) && !to.is_dictionary() => Ok(DictPlanDispatch::Decode(to)),
+            _ => Err(bcodec::CodecError::UnsupportedEncoding),
+        }
+    }
     #[cfg(all(feature = "alloc", feature = "brotli"))]
     /// Builds a policy-enforced [`SecureContentTranscoder`] executing an RFC 9842 `dcb` [`TranscodePlan`] with `dict`.
     pub fn transcoder_for_plan_with_dcb(&self, plan: &TranscodePlan, dict: bcodec::BrotliSharedDictionary, level: bcodec::CompressionLevel) -> Result<SecureContentTranscoder, bcodec::CodecError> {
-        if plan.is_pass_through() {
-            return Ok(SecureContentTranscoder { inner: ContentTranscoder::from_plan_with_guard(plan, level, self.decompression.inner)? });
-        }
-        bail_if!(!self.policy.allow_dictionary_transcode, bcodec::CodecError::UnsupportedEncoding);
-        let outbound_dcb = plan.target == bcodec::ContentEncoding::Dcb || plan.headers.content_encoding == Some("dcb");
-        match plan.action {
-            TranscodeAction::Encode(bcodec::ContentEncoding::Dcb | bcodec::ContentEncoding::Br) if outbound_dcb => self.transcoder_for_dcb_encode(dict, level),
-            TranscodeAction::Decode(bcodec::ContentEncoding::Dcb | bcodec::ContentEncoding::Br) if !outbound_dcb => self.transcoder_for_dcb(dict, bcodec::ContentEncoding::Identity, level),
-            TranscodeAction::Transcode { from, to } if outbound_dcb && matches!(to, bcodec::ContentEncoding::Dcb | bcodec::ContentEncoding::Br) && !from.is_dictionary() => {
-                self.check_dict_transcode_allowed(from, bcodec::ContentEncoding::Dcb)?;
-                bail_if!(!self.policy.allowed_client.allows(bcodec::ContentEncoding::Br), bcodec::CodecError::UnsupportedEncoding);
-                let dec = self.decompression.decoder_for_typed_encoding(from)?;
+        match self.classify_dict_plan(plan, level, bcodec::ContentEncoding::Dcb, bcodec::ContentEncoding::Br, "dcb")? {
+            DictPlanDispatch::PassThrough(tx) => Ok(tx),
+            DictPlanDispatch::Encode => self.transcoder_for_dcb_encode(dict, level),
+            DictPlanDispatch::Decode(to) => self.transcoder_for_dcb(dict, to, level),
+            DictPlanDispatch::TranscodeToDict { from, dec } => {
                 let enc = bcodec::DcbEncoder::with_level(dict, level);
                 Ok(SecureContentTranscoder { inner: ContentTranscoder::from_guarded_decoder_to_dcb(from, dec, enc) })
             }
-            TranscodeAction::Transcode { from: bcodec::ContentEncoding::Dcb | bcodec::ContentEncoding::Br, to } if !outbound_dcb && !to.is_dictionary() => self.transcoder_for_dcb(dict, to, level),
-            _ => Err(bcodec::CodecError::UnsupportedEncoding),
         }
     }
     #[cfg(all(feature = "alloc", feature = "zstd"))]
@@ -1484,23 +1499,14 @@ impl SecureTranscodeConfig {
     #[cfg(all(feature = "alloc", feature = "zstd"))]
     /// Builds a policy-enforced [`SecureContentTranscoder`] executing an RFC 9842 `dcz` [`TranscodePlan`] with a reusable [`bcodec::ZstdSharedDictionary`] in O(1) per request.
     pub fn transcoder_for_plan_with_dcz_shared(&self, plan: &TranscodePlan, dict: bcodec::ZstdSharedDictionary, level: bcodec::CompressionLevel) -> Result<SecureContentTranscoder, bcodec::CodecError> {
-        if plan.is_pass_through() {
-            return Ok(SecureContentTranscoder { inner: ContentTranscoder::from_plan_with_guard(plan, level, self.decompression.inner)? });
-        }
-        bail_if!(!self.policy.allow_dictionary_transcode, bcodec::CodecError::UnsupportedEncoding);
-        let outbound_dcz = plan.target == bcodec::ContentEncoding::Dcz || plan.headers.content_encoding == Some("dcz");
-        match plan.action {
-            TranscodeAction::Encode(bcodec::ContentEncoding::Dcz | bcodec::ContentEncoding::Zstd) if outbound_dcz => self.transcoder_for_dcz_encode_shared(dict, level),
-            TranscodeAction::Decode(bcodec::ContentEncoding::Dcz | bcodec::ContentEncoding::Zstd) if !outbound_dcz => self.transcoder_for_dcz_shared(dict, bcodec::ContentEncoding::Identity, level),
-            TranscodeAction::Transcode { from, to } if outbound_dcz && matches!(to, bcodec::ContentEncoding::Dcz | bcodec::ContentEncoding::Zstd) && !from.is_dictionary() => {
-                self.check_dict_transcode_allowed(from, bcodec::ContentEncoding::Dcz)?;
-                bail_if!(!self.policy.allowed_client.allows(bcodec::ContentEncoding::Zstd), bcodec::CodecError::UnsupportedEncoding);
-                let dec = self.decompression.decoder_for_typed_encoding(from)?;
+        match self.classify_dict_plan(plan, level, bcodec::ContentEncoding::Dcz, bcodec::ContentEncoding::Zstd, "dcz")? {
+            DictPlanDispatch::PassThrough(tx) => Ok(tx),
+            DictPlanDispatch::Encode => self.transcoder_for_dcz_encode_shared(dict, level),
+            DictPlanDispatch::Decode(to) => self.transcoder_for_dcz_shared(dict, to, level),
+            DictPlanDispatch::TranscodeToDict { from, dec } => {
                 let enc = bcodec::DczEncoder::from_shared_dictionary(dict, level);
                 Ok(SecureContentTranscoder { inner: ContentTranscoder::from_guarded_decoder_to_dcz(from, dec, enc) })
             }
-            TranscodeAction::Transcode { from: bcodec::ContentEncoding::Dcz | bcodec::ContentEncoding::Zstd, to } if !outbound_dcz && !to.is_dictionary() => self.transcoder_for_dcz_shared(dict, to, level),
-            _ => Err(bcodec::CodecError::UnsupportedEncoding),
         }
     }
     #[cfg(all(feature = "alloc", feature = "zstd"))]
@@ -1527,23 +1533,14 @@ impl SecureTranscodeConfig {
     #[cfg(all(feature = "alloc", feature = "zstd"))]
     /// Builds a policy-enforced [`SecureContentTranscoder`] executing an RFC 9842 `dcz` [`TranscodePlan`] with `dict_bytes`.
     pub fn transcoder_for_plan_with_dcz(&self, plan: &TranscodePlan, dict_bytes: &[u8], level: bcodec::CompressionLevel) -> Result<SecureContentTranscoder, bcodec::CodecError> {
-        if plan.is_pass_through() {
-            return Ok(SecureContentTranscoder { inner: ContentTranscoder::from_plan_with_guard(plan, level, self.decompression.inner)? });
-        }
-        bail_if!(!self.policy.allow_dictionary_transcode, bcodec::CodecError::UnsupportedEncoding);
-        let outbound_dcz = plan.target == bcodec::ContentEncoding::Dcz || plan.headers.content_encoding == Some("dcz");
-        match plan.action {
-            TranscodeAction::Encode(bcodec::ContentEncoding::Dcz | bcodec::ContentEncoding::Zstd) if outbound_dcz => self.transcoder_for_dcz_encode(dict_bytes, level),
-            TranscodeAction::Decode(bcodec::ContentEncoding::Dcz | bcodec::ContentEncoding::Zstd) if !outbound_dcz => self.transcoder_for_dcz(dict_bytes, bcodec::ContentEncoding::Identity, level),
-            TranscodeAction::Transcode { from, to } if outbound_dcz && matches!(to, bcodec::ContentEncoding::Dcz | bcodec::ContentEncoding::Zstd) && !from.is_dictionary() => {
-                self.check_dict_transcode_allowed(from, bcodec::ContentEncoding::Dcz)?;
-                bail_if!(!self.policy.allowed_client.allows(bcodec::ContentEncoding::Zstd), bcodec::CodecError::UnsupportedEncoding);
-                let dec = self.decompression.decoder_for_typed_encoding(from)?;
+        match self.classify_dict_plan(plan, level, bcodec::ContentEncoding::Dcz, bcodec::ContentEncoding::Zstd, "dcz")? {
+            DictPlanDispatch::PassThrough(tx) => Ok(tx),
+            DictPlanDispatch::Encode => self.transcoder_for_dcz_encode(dict_bytes, level),
+            DictPlanDispatch::Decode(to) => self.transcoder_for_dcz(dict_bytes, to, level),
+            DictPlanDispatch::TranscodeToDict { from, dec } => {
                 let enc = bcodec::DczEncoder::with_level(dict_bytes, level)?;
                 Ok(SecureContentTranscoder { inner: ContentTranscoder::from_guarded_decoder_to_dcz(from, dec, enc) })
             }
-            TranscodeAction::Transcode { from: bcodec::ContentEncoding::Dcz | bcodec::ContentEncoding::Zstd, to } if !outbound_dcz && !to.is_dictionary() => self.transcoder_for_dcz(dict_bytes, to, level),
-            _ => Err(bcodec::CodecError::UnsupportedEncoding),
         }
     }
     #[cfg(feature = "alloc")]
@@ -1559,6 +1556,13 @@ impl SecureTranscodeConfig {
     pub fn body_for_plan_with_levels<B: Body>(&self, body: B, plan: &TranscodePlan, levels: TranscodeLevels) -> Result<TranscodeBody<B, SecureContentTranscoder>, bcodec::CodecError> {
         self.body_for_plan(body, plan, levels.level_for(plan.target))
     }
+}
+#[cfg(all(feature = "alloc", any(feature = "brotli", feature = "zstd")))]
+enum DictPlanDispatch {
+    PassThrough(SecureContentTranscoder),
+    Encode,
+    Decode(bcodec::ContentEncoding),
+    TranscodeToDict { from: bcodec::ContentEncoding, dec: bcodec::BoundedDecoder<bcodec::ContentEncodingDecoder> },
 }
 #[cfg(feature = "alloc")]
 /// Policy-enforced streaming `Content-Encoding` transcoder enforcing [`SecureDecompressionConfig`] caps on the decode stage of `Decode` and `Transcode` pipelines.
