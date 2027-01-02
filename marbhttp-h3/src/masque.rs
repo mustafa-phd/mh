@@ -671,62 +671,64 @@ impl AssignedIpIndex {
     }
 }
 #[derive(Clone, Debug, PartialEq, Eq)]
+struct ProtoRangeSet<T> {
+    any: Vec<(T, T)>,
+    proto: Vec<(u8, T, T)>,
+}
+impl<T: Copy + Ord> ProtoRangeSet<T> {
+    const fn new() -> Self {
+        Self { any: Vec::new(), proto: Vec::new() }
+    }
+    fn clear(&mut self) {
+        self.any.clear();
+        self.proto.clear();
+    }
+    fn push(&mut self, proto: u8, s: T, e: T) {
+        if s <= e {
+            if proto == 0 {
+                self.any.push((s, e));
+            } else {
+                self.proto.push((proto, s, e));
+            }
+        }
+    }
+    #[inline]
+    fn matches(&self, proto: u8, val: T) -> bool {
+        contains_interval(&self.any, val) || (!self.proto.is_empty() && contains_proto_interval(&self.proto, proto, val))
+    }
+}
+#[derive(Clone, Debug, PartialEq, Eq)]
 struct RouteIpIndex {
-    v4_any: Vec<(u32, u32)>,
-    v6_any: Vec<(u128, u128)>,
-    v4_proto: Vec<(u8, u32, u32)>,
-    v6_proto: Vec<(u8, u128, u128)>,
+    v4: ProtoRangeSet<u32>,
+    v6: ProtoRangeSet<u128>,
 }
 impl RouteIpIndex {
     const fn new() -> Self {
-        Self { v4_any: Vec::new(), v6_any: Vec::new(), v4_proto: Vec::new(), v6_proto: Vec::new() }
+        Self { v4: ProtoRangeSet::new(), v6: ProtoRangeSet::new() }
     }
     fn rebuild(&mut self, routes: &[IpAddressRange]) {
-        self.v4_any.clear();
-        self.v6_any.clear();
-        self.v4_proto.clear();
-        self.v6_proto.clear();
+        self.v4.clear();
+        self.v6.clear();
         for r in routes {
             match (r.start, r.end) {
-                (IpAddr::V4(s), IpAddr::V4(e)) => {
-                    let (sv, ev) = (u32::from_be_bytes(s.octets()), u32::from_be_bytes(e.octets()));
-                    if sv <= ev {
-                        if r.ip_protocol == 0 {
-                            self.v4_any.push((sv, ev));
-                        } else {
-                            self.v4_proto.push((r.ip_protocol, sv, ev));
-                        }
-                    }
-                }
-                (IpAddr::V6(s), IpAddr::V6(e)) => {
-                    let (sv, ev) = (u128::from_be_bytes(s.octets()), u128::from_be_bytes(e.octets()));
-                    if sv <= ev {
-                        if r.ip_protocol == 0 {
-                            self.v6_any.push((sv, ev));
-                        } else {
-                            self.v6_proto.push((r.ip_protocol, sv, ev));
-                        }
-                    }
-                }
+                (IpAddr::V4(s), IpAddr::V4(e)) => self.v4.push(r.ip_protocol, u32::from_be_bytes(s.octets()), u32::from_be_bytes(e.octets())),
+                (IpAddr::V6(s), IpAddr::V6(e)) => self.v6.push(r.ip_protocol, u128::from_be_bytes(s.octets()), u128::from_be_bytes(e.octets())),
                 _ => {}
             }
         }
-        merge_u32_intervals(&mut self.v4_any);
-        merge_intervals(&mut self.v6_any, |e, s| s <= e.saturating_add(1));
-        merge_proto_u32_intervals(&mut self.v4_proto);
-        merge_proto_intervals(&mut self.v6_proto, |e, s| s <= e.saturating_add(1));
+        merge_u32_intervals(&mut self.v4.any);
+        merge_intervals(&mut self.v6.any, |e, s| s <= e.saturating_add(1));
+        merge_proto_u32_intervals(&mut self.v4.proto);
+        merge_proto_intervals(&mut self.v6.proto, |e, s| s <= e.saturating_add(1));
     }
     #[inline]
     fn matches(&self, dst: IpAddr, ip_protocol: u8) -> bool {
         match dst {
             IpAddr::V4(v4) => {
                 let v = u32::from_be_bytes(v4.octets());
-                contains_u32(&self.v4_any, v) || (!self.v4_proto.is_empty() && contains_proto_u32(&self.v4_proto, ip_protocol, v))
+                contains_u32(&self.v4.any, v) || (!self.v4.proto.is_empty() && contains_proto_u32(&self.v4.proto, ip_protocol, v))
             }
-            IpAddr::V6(v6) => {
-                let v = u128::from_be_bytes(v6.octets());
-                contains_interval(&self.v6_any, v) || (!self.v6_proto.is_empty() && contains_proto_interval(&self.v6_proto, ip_protocol, v))
-            }
+            IpAddr::V6(v6) => self.v6.matches(ip_protocol, u128::from_be_bytes(v6.octets())),
         }
     }
 }
@@ -755,10 +757,12 @@ impl ConnectIpSession {
     #[doc = "Creates an empty RFC 9484 `connect-ip` session with a custom per-list entry cap (clamped to `1..=MAX_MASQUE_IP_ENTRIES`)."]
     #[inline]
     pub const fn with_max_entries(max_entries: usize) -> Self {
-        let cap = match max_entries {
-            0 => 1,
-            n if n > MAX_MASQUE_IP_ENTRIES => MAX_MASQUE_IP_ENTRIES,
-            n => n,
+        let cap = if max_entries == 0 {
+            1
+        } else if max_entries > MAX_MASQUE_IP_ENTRIES {
+            MAX_MASQUE_IP_ENTRIES
+        } else {
+            max_entries
         };
         Self {
             assigned_addresses: Vec::new(),
@@ -773,9 +777,7 @@ impl ConnectIpSession {
     #[doc = "Sets locally advertised routes, enforcing the session entry cap and IP range invariants."]
     pub fn set_local_routes(&mut self, routes: &[IpAddressRange]) -> Result<(), H3Error> {
         bail_if!(routes.len() > self.max_entries, H3Error::CapsuleError);
-        for &r in routes {
-            check_route_range(r)?;
-        }
+        routes.iter().try_for_each(|&r| check_route_range(r))?;
         self.local_routes.clear();
         self.local_routes.extend_from_slice(routes);
         Ok(())
@@ -799,9 +801,7 @@ impl ConnectIpSession {
                         self.pending_requests.retain(|r| !next.iter().any(|e| e.request_id == r.request_id));
                     } else {
                         let mut assigned_ids = IntSet::with_seed(crate::default_hash_seed());
-                        for e in &next {
-                            assigned_ids.insert(e.request_id);
-                        }
+                        next.iter().for_each(|e| _ = assigned_ids.insert(e.request_id));
                         self.pending_requests.retain(|r| !assigned_ids.contains(r.request_id));
                     }
                 }

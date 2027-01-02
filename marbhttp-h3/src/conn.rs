@@ -452,15 +452,9 @@ impl H3Connection {
     #[inline(never)]
     fn with_lifecycle(mut config: H3Config, mut lifecycle: QuicLifecycle, seed: u64) -> Self {
         lifecycle.set_server(config.role == H3Role::Server);
-        for v in [&mut config.max_field_section_size, &mut config.qpack_max_table_capacity, &mut config.max_frame_payload_size] {
-            *v = clamp_u64(*v as u64, MAX_VARINT) as usize;
-        }
-        for v in [&mut config.qpack_blocked_streams, &mut config.webtransport_max_sessions, &mut config.wt_max_sessions, &mut config.wt_initial_max_data] {
-            *v = clamp_u64(*v, MAX_VARINT);
-        }
-        for v in [&mut config.wt_initial_max_streams_uni, &mut config.wt_initial_max_streams_bidi] {
-            *v = clamp_u64(*v, MAX_WT_STREAMS);
-        }
+        [&mut config.max_field_section_size, &mut config.qpack_max_table_capacity, &mut config.max_frame_payload_size].into_iter().for_each(|v| *v = clamp_u64(*v as u64, MAX_VARINT) as usize);
+        [&mut config.qpack_blocked_streams, &mut config.webtransport_max_sessions, &mut config.wt_max_sessions, &mut config.wt_initial_max_data].into_iter().for_each(|v| *v = clamp_u64(*v, MAX_VARINT));
+        [&mut config.wt_initial_max_streams_uni, &mut config.wt_initial_max_streams_bidi].into_iter().for_each(|v| *v = clamp_u64(*v, MAX_WT_STREAMS));
         config.header_security = config.header_security.with_allow_extended_connect(config.enable_connect_protocol);
         let fast_flags = (u16::from(config.role == H3Role::Server && config.qpack_blocked_streams == 0 && config.max_concurrent_streams > 0 && config.max_field_section_size >= crate::qpack::FAST_STATIC_MIN_BUDGET)
             * FAST_CFG_SERVER)
@@ -2364,8 +2358,7 @@ impl H3Connection {
         });
         let res = decode_res.and_then(|ric| match meta.kind {
             BlockedKind::PushPromise(push_id) => self.finalize_push_promise(stream_id, push_id, ric, meta.fin),
-            BlockedKind::Headers => self.finalize_decoded_headers(stream_id, ric, meta.fin, meta.level, false, false),
-            BlockedKind::Trailers => self.finalize_decoded_headers(stream_id, ric, meta.fin, meta.level, true, false),
+            BlockedKind::Headers | BlockedKind::Trailers => self.finalize_decoded_headers(stream_id, ric, meta.fin, meta.level, matches!(meta.kind, BlockedKind::Trailers), false),
         });
         if res.is_err() {
             if self.streams.abort_stream(stream_id, self.config.role, &mut self.qpack) || decode_err {
@@ -2692,8 +2685,7 @@ impl H3Connection {
             self.mark_wt_session_closed(stream_id);
         }
         self.emit_section_ack_cold(stream_id, ric)?;
-        self.control_frame_streak = 0;
-        self.fast_flags &= !FAST_HAS_STREAK;
+        (self.control_frame_streak, self.fast_flags) = (0, self.fast_flags & !FAST_HAS_STREAK);
         if fin {
             self.clear_active_datagram_stream(stream_id);
             self.remove_stream(stream_id);
@@ -2856,9 +2848,7 @@ impl H3Connection {
                 return Err(err);
             }
         }
-        if ric > 0 {
-            self.emit_section_ack_cold(stream_id, ric)?;
-        }
+        self.emit_section_ack_cold(stream_id, ric)?;
         if !fin && is_wt_connect {
             let ext = self.ext_mut();
             if !ext.wt_has_state(stream_id, WT_ST_ACTIVE) {
@@ -2875,8 +2865,7 @@ impl H3Connection {
         if let Some(prio_span) = priority {
             self.record_header_priority_cold(stream_id, prio_span);
         }
-        self.control_frame_streak = 0;
-        self.fast_flags &= !FAST_HAS_STREAK;
+        (self.control_frame_streak, self.fast_flags) = (0, self.fast_flags & !FAST_HAS_STREAK);
         self.inc_stat_1(6);
         if self.config.enable_h3_datagram {
             self.note_active_datagram_stream_cold(stream_id);
@@ -2921,12 +2910,11 @@ impl H3Connection {
                 }
             }
         }
-        if res.is_ok() {
+        res.inspect(|()| {
             self.inc_stat_1(1);
             self.add_stat_bytes(5, data.len());
             self.emit_qlog_frame(false, stream_id, 0x00, data.len() as u64);
-        }
-        res
+        })
     }
     #[inline(always)]
     fn handle_request_data(&mut self, stream_id: u64, data: &[u8], fin: bool) -> Result<(), H3Error> {
