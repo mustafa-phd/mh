@@ -1,6 +1,6 @@
 use bench::{
     diff_oracle::ORACLE_MODES,
-    stateful_fuzz::{fuzz_h2_bytes, fuzz_h3_bytes, fuzz_quic_bytes, fuzz_wt_bytes},
+    stateful_fuzz::{fuzz_h1_bytes, fuzz_h2_bytes, fuzz_h3_bytes, fuzz_quic_bytes, fuzz_ws_bytes, fuzz_wt_bytes},
 };
 use marbhttp_workspace_fuzz::{
     mutators::{mutate_body, mutate_h2, mutate_h3_wt, mutate_headers, mutate_http1, mutate_stateful_ops, mutate_wire_h2, mutate_wire_wt_h3, MAX_MUTATED_BYTES},
@@ -66,6 +66,8 @@ fn all_stateful_and_wire_corpus_seeds_pass() {
     assert!(run_stateful_corpus("fuzz_stateful_h3", fuzz_h3_bytes) >= 4);
     assert!(run_stateful_corpus("fuzz_stateful_quic", fuzz_quic_bytes) >= 4);
     assert!(run_stateful_corpus("fuzz_stateful_wt", fuzz_wt_bytes) >= 4);
+    assert!(run_stateful_corpus("fuzz_stateful_ws", fuzz_ws_bytes) >= 5);
+    assert!(run_stateful_corpus("fuzz_stateful_h1", fuzz_h1_bytes) >= 5);
     assert!(run_stateful_corpus("fuzz_h2_wire_stateful", fuzz_h2_wire_stateful) >= 5);
     assert!(run_stateful_corpus("fuzz_wt_h3_wire_stateful", fuzz_wt_h3_wire_stateful) >= 4);
 }

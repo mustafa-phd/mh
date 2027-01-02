@@ -12,6 +12,8 @@ const MODE_STATEFUL_H2: usize = ORACLE_MODE_COUNT;
 const MODE_STATEFUL_H3: usize = ORACLE_MODE_COUNT + 1;
 const MODE_STATEFUL_QUIC: usize = ORACLE_MODE_COUNT + 2;
 const MODE_STATEFUL_WT: usize = ORACLE_MODE_COUNT + 3;
+const MODE_STATEFUL_WS: usize = ORACLE_MODE_COUNT + 4;
+const MODE_STATEFUL_H1: usize = ORACLE_MODE_COUNT + 5;
 
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
 struct FuzzAllReport {
@@ -93,14 +95,17 @@ fn main() -> ExitCode {
         return ExitCode::SUCCESS;
     }
     let r = run_fuzz_all(iters, seed);
-    println!("fuzz_all totals={:?} fails={:?} stateful={{h2:{},h3:{},quic:{},wt:{}}}", r.totals, r.fails, r.totals[MODE_STATEFUL_H2], r.totals[MODE_STATEFUL_H3], r.totals[MODE_STATEFUL_QUIC], r.totals[MODE_STATEFUL_WT]);
+    println!(
+        "fuzz_all totals={:?} fails={:?} stateful={{h2:{},h3:{},quic:{},wt:{},ws:{},h1:{}}}",
+        r.totals, r.fails, r.totals[MODE_STATEFUL_H2], r.totals[MODE_STATEFUL_H3], r.totals[MODE_STATEFUL_QUIC], r.totals[MODE_STATEFUL_WT], r.totals[MODE_STATEFUL_WS], r.totals[MODE_STATEFUL_H1]
+    );
     r.exit_code()
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use bench::stateful_fuzz::{fuzz_h2_bytes, fuzz_h3_bytes, fuzz_quic_bytes, fuzz_wt_bytes};
+    use bench::stateful_fuzz::{fuzz_h1_bytes, fuzz_h2_bytes, fuzz_h3_bytes, fuzz_quic_bytes, fuzz_ws_bytes, fuzz_wt_bytes};
 
     #[test]
     fn fuzz_all_smoke_and_cli() {
@@ -129,6 +134,8 @@ mod tests {
             fuzz_h3_bytes(input).unwrap_or_else(|e| panic!("fuzz_h3_bytes failed: {e}"));
             fuzz_quic_bytes(input).unwrap_or_else(|e| panic!("fuzz_quic_bytes failed: {e}"));
             fuzz_wt_bytes(input).unwrap_or_else(|e| panic!("fuzz_wt_bytes failed: {e}"));
+            fuzz_ws_bytes(input).unwrap_or_else(|e| panic!("fuzz_ws_bytes failed: {e}"));
+            fuzz_h1_bytes(input).unwrap_or_else(|e| panic!("fuzz_h1_bytes failed: {e}"));
         }
     }
 }

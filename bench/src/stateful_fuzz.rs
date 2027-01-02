@@ -18,8 +18,8 @@ use marbhttp_header_secure::altsvc::{AltSvcCache, AltSvcCacheConfig, OriginKey};
 use marbhttp_header_secure::early_data::{EarlyData, EarlyDataRequest, TooEarlyReason};
 use marbhttp_header_secure::pool::{AcquireOutcome, ConnectionPool, PoolConfig, PoolError};
 
-pub const STATEFUL_MODE_COUNT: usize = 4;
-pub const STATEFUL_MODE_NAMES: [&str; STATEFUL_MODE_COUNT] = ["stateful_h2", "stateful_h3", "stateful_quic", "stateful_wt"];
+pub const STATEFUL_MODE_COUNT: usize = 6;
+pub const STATEFUL_MODE_NAMES: [&str; STATEFUL_MODE_COUNT] = ["stateful_h2", "stateful_h3", "stateful_quic", "stateful_wt", "stateful_ws", "stateful_h1"];
 
 const QUIC_V1: u32 = marbhttp_h3::QUIC_VERSION_1;
 const QUIC_V2: u32 = 0x6b33_43cf;
@@ -1524,12 +1524,302 @@ fn fuzz_wt_impl<S: FuzzSource>(src: &mut S, max_steps: usize, force_init_ops: bo
     Ok(())
 }
 
+fn fuzz_ws_impl<S: FuzzSource>(src: &mut S, steps: usize) -> Result<(), String> {
+    use marbhttp_body::ws_deflate::{ws_message_compressor, ws_message_decompressor};
+    use marbhttp_header_secure::websocket::{
+        apply_mask, apply_mask_offset, strip_deflate_trailer, FrameHeader, FrameHeaderStatus, Opcode, PerMessageDeflateConfig, PerMessageDeflatePolicy, SecWebSocketExtensions, WsCloseHandshake, WsCloseState,
+        WsFrameConfig, WsFrameDecoder, WsRole,
+    };
+    use marbhttp_header_secure::SliceSink;
+
+    let pmd_cfg = PerMessageDeflateConfig::new().with_client_no_context_takeover(true).with_server_no_context_takeover(true);
+    let mut cli_dec = WsFrameDecoder::new(WsFrameConfig::new(WsRole::Client).with_allow_rsv1(true).with_enforce_close_handshake(true));
+    let mut srv_dec = WsFrameDecoder::new(WsFrameConfig::new(WsRole::Server).with_allow_rsv1(true).with_enforce_close_handshake(true));
+    let mut cli_hs = WsCloseHandshake::new();
+    let mut srv_hs = WsCloseHandshake::new();
+    let mut comp = ws_message_compressor(&pmd_cfg, WsRole::Client);
+    let mut decomp = ws_message_decompressor(&pmd_cfg, WsRole::Server, 512);
+    let mut tmp = Vec::with_capacity(128);
+    let mut wire = Vec::with_capacity(128);
+
+    for _ in 0..steps {
+        if !src.has_more() {
+            break;
+        }
+        match src.next_u8() % 7 {
+            0 => {
+                // Valid frame header encode/decode roundtrip + SWAR mask involution & offset equivalence.
+                let op = match src.next_u8() % 5 {
+                    0 => Opcode::Text,
+                    1 => Opcode::Binary,
+                    2 => Opcode::Ping,
+                    3 => Opcode::Pong,
+                    _ => Opcode::Close,
+                };
+                let masked = (src.next_u8() & 1) != 0;
+                let mask = [src.next_u8(), src.next_u8(), src.next_u8(), src.next_u8()];
+                fill_fuzz_bytes(src, 0, if op.is_control() { 32 } else { 96 }, &mut tmp);
+                let hdr = FrameHeader::new(true, op, tmp.len() as u64).with_mask(masked.then_some(mask));
+                let mut hbuf = [0u8; 14];
+                let mut sink = SliceSink::new(&mut hbuf);
+                let written = hdr.encode(&mut sink).map_err(|e| format!("ws hdr encode: {e:?}"))?;
+                let decoded = FrameHeader::decode(sink.as_slice(), true).map_err(|e| format!("ws hdr decode: {e:?}"))?;
+                if decoded != FrameHeaderStatus::Complete(hdr, written) {
+                    return Err("ws FrameHeader roundtrip mismatch".into());
+                }
+                let mut masked_a = tmp.clone();
+                apply_mask(mask, &mut masked_a);
+                let mut unmasked = masked_a.clone();
+                apply_mask(mask, &mut unmasked);
+                if unmasked != tmp {
+                    return Err("ws apply_mask involution failed".into());
+                }
+                let split = if tmp.is_empty() { 0 } else { src.below(tmp.len() + 1) };
+                let mut masked_b = tmp.clone();
+                apply_mask(mask, &mut masked_b[..split]);
+                apply_mask_offset(mask, split, &mut masked_b[split..]);
+                if masked_a != masked_b {
+                    return Err("ws apply_mask_offset split equivalence failed".into());
+                }
+            }
+            1 => {
+                // Adversarial raw wire bytes into FrameHeader::decode and stateful WsFrameDecoder.
+                fill_fuzz_bytes(src, 0, 64, &mut tmp);
+                let _ = FrameHeader::decode(&tmp, true);
+                let _ = FrameHeader::decode(&tmp, false);
+                let dec = if (src.next_u8() & 1) == 0 { &mut srv_dec } else { &mut cli_dec };
+                if let Ok(FrameHeaderStatus::Complete(hdr, consumed)) = dec.decode_header(&tmp) {
+                    let body = &tmp[consumed..];
+                    let take = (hdr.payload_len as usize).min(body.len());
+                    let _ = dec.validate_payload_chunk(&hdr, &body[..take], true);
+                }
+            }
+            2 => {
+                // RFC 7692 permessage-deflate bounded roundtrip (compress -> decompress).
+                fill_fuzz_bytes(src, 0, 128, &mut tmp);
+                wire.clear();
+                if comp.compress_message(Opcode::Binary, &tmp, &mut wire).is_ok() {
+                    let mut out = Vec::new();
+                    let n = decomp.decompress_message(Opcode::Binary, &wire, &mut out).map_err(|e| format!("ws_deflate roundtrip decompress: {e:?}"))?;
+                    if n != tmp.len() || out != tmp {
+                        return Err("ws_deflate roundtrip payload mismatch".into());
+                    }
+                }
+            }
+            3 => {
+                // Adversarial raw compressed bytes into bounded ws_message_decompressor.
+                fill_fuzz_bytes(src, 0, 96, &mut tmp);
+                let mut adv_decomp = ws_message_decompressor(&pmd_cfg, WsRole::Server, 256);
+                let mut out = Vec::new();
+                if let Ok(n) = adv_decomp.decompress_message(Opcode::Binary, &tmp, &mut out)
+                    && (n > 256 || out.len() != n)
+                {
+                    return Err(format!("ws_deflate exceeded max payload bound: n={n} len={}", out.len()));
+                }
+                if let Some(stripped) = strip_deflate_trailer(&tmp)
+                    && stripped.len() + 4 != tmp.len()
+                {
+                    return Err("strip_deflate_trailer length invariant failed".into());
+                }
+            }
+            4 => {
+                // WsCloseHandshake FSM transitions and post-close invariants.
+                fill_fuzz_bytes(src, 0, 32, &mut tmp);
+                let mask = [src.next_u8(), src.next_u8(), src.next_u8(), src.next_u8()];
+                let mut cbuf = [0u8; 140];
+                let mut csink = SliceSink::new(&mut cbuf);
+                if cli_hs.is_open() {
+                    let _ = cli_hs.encode_close_frame(WsRole::Client, Some(mask), Some(1000), "bye", &mut csink);
+                    if cli_hs.state() == WsCloseState::CloseSent && cli_hs.check_send_frame(Opcode::Text).is_ok() {
+                        return Err("ws close handshake allowed sending Text after CloseSent".into());
+                    }
+                } else {
+                    let _ = cli_hs.on_recv_close(&tmp);
+                }
+                if let Ok(ev) = srv_hs.on_recv_close(&tmp)
+                    && ev.should_echo
+                {
+                    let mut ebuf = [0u8; 140];
+                    let mut esink = SliceSink::new(&mut ebuf);
+                    let _ = srv_hs.encode_echo_close(WsRole::Server, None, &mut esink);
+                    if !srv_hs.is_closed() {
+                        return Err("ws server echo-close did not transition to Closed".into());
+                    }
+                }
+            }
+            5 => {
+                // RFC 7692 extension header parsing & negotiation.
+                fill_fuzz_bytes(src, 0, 96, &mut tmp);
+                if let Ok(exts) = SecWebSocketExtensions::parse(&tmp)
+                    && let Some(cfg) = PerMessageDeflateConfig::negotiate_from_extensions(&exts, &PerMessageDeflatePolicy::new())
+                {
+                    let mut ebuf = [0u8; 128];
+                    let mut esink = SliceSink::new(&mut ebuf);
+                    let _ = cfg.encode(&mut esink);
+                }
+            }
+            _ => {
+                cli_dec.reset();
+                srv_dec.reset();
+                cli_hs.reset();
+                srv_hs.reset();
+                comp.reset();
+                decomp.reset();
+            }
+        }
+    }
+    Ok(())
+}
+
+fn fuzz_h1_impl<S: FuzzSource>(src: &mut S, steps: usize) -> Result<(), String> {
+    use marbhttp_header_secure::h1_conn::{H1Conn, H1ConnConfig, H1RequestSpec, H1ResponseSpec, H1State};
+    use marbhttp_header_secure::{ConnectionSignals, RequestMethod};
+
+    let mut cfg = H1ConnConfig::new().with_allow_pipelining(true).with_max_pipeline(4).with_max_interim_responses(4);
+    let mut cli = H1Conn::with_config(marbhttp_header_secure::h1_conn::H1Role::Client, cfg);
+    let mut srv = H1Conn::with_config(marbhttp_header_secure::h1_conn::H1Role::Server, cfg);
+
+    for _ in 0..steps {
+        if !src.has_more() {
+            break;
+        }
+        match src.next_u8() % 7 {
+            0 => {
+                // Send a request head on client with varied method/version/framing/expect/upgrade/close.
+                let flags = src.next_u8();
+                let method = match flags & 3 {
+                    0 => RequestMethod::Other,
+                    1 => RequestMethod::Head,
+                    _ => RequestMethod::Connect,
+                };
+                let ver = (flags >> 2) & 1;
+                let chunked = (flags & 8) != 0 && ver == 1;
+                let expect_100 = (flags & 16) != 0 && ver == 1;
+                let close = (flags & 32) != 0;
+                let upgrade = (flags & 64) != 0 && ver == 1 && !chunked;
+                let cl = u64::from(src.next_u8() & 63);
+                let mut spec =
+                    H1RequestSpec::new(method).with_version(ver).with_connection(ConnectionSignals::_from_bits(u8::from(close) | (u8::from(upgrade) << 2))).with_upgrade(upgrade).with_expect_100_continue(expect_100);
+                if chunked {
+                    spec = spec.with_chunked(true);
+                } else if cl > 0 && !upgrade {
+                    spec = spec.with_content_length(cl);
+                }
+                let _ = cli.on_send_request_head(spec);
+            }
+            1 => {
+                // Advance client request body (CL or chunked + trailers).
+                let sub = src.next_u8() % 4;
+                match sub {
+                    0 => {
+                        let _ = cli.on_request_body_bytes(u64::from(src.next_u8() & 31));
+                    }
+                    1 => {
+                        let _ = cli.on_request_chunk_end();
+                    }
+                    2 => {
+                        let _ = cli.on_request_trailers_complete();
+                    }
+                    _ => {
+                        let _ = cli.on_request_body_complete();
+                    }
+                }
+            }
+            2 => {
+                // Server informational response checks (100/102/103 valid; 101 invalid via informational).
+                let st = match src.next_u8() % 4 {
+                    0 => 100,
+                    1 => 101,
+                    2 => 102,
+                    _ => 103,
+                };
+                let res = srv.on_send_informational(st);
+                if st == 101 && res.is_ok() {
+                    return Err("H1Conn::on_send_informational unexpectedly accepted 101".into());
+                }
+            }
+            3 => {
+                // Server response head with varied status/version/framing.
+                let flags = src.next_u8();
+                let status = match flags & 7 {
+                    0 => 200,
+                    1 => 204,
+                    2 => 304,
+                    3 => 101,
+                    4 => 400,
+                    5 => 404,
+                    6 => 500,
+                    _ => 201,
+                };
+                let ver = (flags >> 3) & 1;
+                let chunked = (flags & 16) != 0 && ver == 1;
+                let cl = u64::from(src.next_u8() & 31);
+                let mut rspec = H1ResponseSpec::new(status).with_version(ver);
+                if chunked {
+                    rspec = rspec.with_chunked(true);
+                } else if cl > 0 {
+                    rspec = rspec.with_content_length(cl);
+                }
+                let _ = srv.on_send_response_head(rspec);
+            }
+            4 => {
+                // Advance response body & trailers on both endpoints.
+                let sub = src.next_u8() % 4;
+                let conn = if (src.next_u8() & 1) == 0 { &mut cli } else { &mut srv };
+                match sub {
+                    0 => {
+                        let _ = conn.on_response_body_bytes(u64::from(src.next_u8() & 31));
+                    }
+                    1 => {
+                        let _ = conn.on_response_chunk_end();
+                    }
+                    2 => {
+                        let _ = conn.on_response_trailers_complete();
+                    }
+                    _ => {
+                        let _ = conn.on_response_body_complete();
+                    }
+                }
+            }
+            5 => {
+                // Adversarial smuggling & EOF checks.
+                let mut bad = H1Conn::client();
+                if bad.on_send_request_head(H1RequestSpec::new(RequestMethod::Other).with_content_length(5).with_chunked(true)).is_ok() {
+                    return Err("H1Conn accepted simultaneous CL + chunked".into());
+                }
+                let _ = cli.on_eof();
+                let _ = srv.on_eof();
+            }
+            _ => {
+                // Reset with toggled pipelining config.
+                let allow_pipe = (src.next_u8() & 1) != 0;
+                cfg = H1ConnConfig::new().with_allow_pipelining(allow_pipe).with_max_pipeline(if allow_pipe { 4 } else { 1 }).with_max_interim_responses(4);
+                cli = H1Conn::with_config(marbhttp_header_secure::h1_conn::H1Role::Client, cfg);
+                srv = H1Conn::with_config(marbhttp_header_secure::h1_conn::H1Role::Server, cfg);
+            }
+        }
+        // Core state-machine invariants must hold after every transition.
+        if cli.in_flight() > 4 || srv.in_flight() > 4 {
+            return Err("H1Conn in_flight exceeded max_pipeline".into());
+        }
+        if cli.can_reuse() && (cli.state() != H1State::Idle || cli.in_flight() != 0 || cli.must_close()) {
+            return Err("H1Conn client can_reuse invariant violated".into());
+        }
+        if srv.can_reuse() && (srv.state() != H1State::Idle || srv.in_flight() != 0 || srv.must_close()) {
+            return Err("H1Conn server can_reuse invariant violated".into());
+        }
+    }
+    Ok(())
+}
+
 pub fn run_stateful_mode(mode_idx: usize, rng: &mut Rng, steps: usize) -> Result<(), String> {
     match mode_idx {
         0 => fuzz_h2_impl(rng, steps, true),
         1 => fuzz_h3_impl(rng, steps, true),
         2 => fuzz_quic_impl(rng, steps, true),
         3 => fuzz_wt_impl(rng, steps, true),
+        4 => fuzz_ws_impl(rng, steps),
+        5 => fuzz_h1_impl(rng, steps),
         _ => Err(format!("unknown stateful mode index {mode_idx}")),
     }
 }
@@ -1552,6 +1842,16 @@ pub fn fuzz_quic_bytes(data: &[u8]) -> Result<(), String> {
 pub fn fuzz_wt_bytes(data: &[u8]) -> Result<(), String> {
     let mut src = ByteSource::new(data);
     fuzz_wt_impl(&mut src, MAX_LIBFUZZER_STEPS, false)
+}
+
+pub fn fuzz_ws_bytes(data: &[u8]) -> Result<(), String> {
+    let mut src = ByteSource::new(data);
+    fuzz_ws_impl(&mut src, MAX_LIBFUZZER_STEPS)
+}
+
+pub fn fuzz_h1_bytes(data: &[u8]) -> Result<(), String> {
+    let mut src = ByteSource::new(data);
+    fuzz_h1_impl(&mut src, MAX_LIBFUZZER_STEPS)
 }
 
 /// Deterministic invariant verification for Wave 112-114 APIs:

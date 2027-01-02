@@ -92,3 +92,15 @@ name = "fuzz_wt_h3_wire_stateful"
 path = "fuzz_targets/fuzz_wt_h3_wire_stateful.rs"
 test = false
 doc = false
+
+[[bin]]
+name = "fuzz_stateful_ws"
+path = "fuzz_targets/fuzz_stateful_ws.rs"
+test = false
+doc = false
+
+[[bin]]
+name = "fuzz_stateful_h1"
+path = "fuzz_targets/fuzz_stateful_h1.rs"
+test = false
+doc = false

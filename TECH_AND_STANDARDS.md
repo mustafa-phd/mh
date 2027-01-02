@@ -61,7 +61,7 @@ repository evaluated or used in `mustafa-phd/mh` (`marbhttp`).
 | x86_64 AVX-512 VBMI (`VPERMB`) | **Not Used** | Existing 2-nibble `vpshufb` AVX-512BW LUTs cover 64B scanning on broader AVX-512 CPUs; tracked as a future option in `ref/standards/perf-and-simd-tech.md` |
 | x86_64 GFNI (`VGF2P8AFFINEQB`) | **Not Used** | Requires Ice Lake+/Zen 4+ CPUs and extra dispatch complexity; current AVX2/AVX-512BW LUTs meet throughput targets without a 6th x86_64 tier |
 | ARM64 NEON (`aarch64` `neon`, 128-bit) | **Used** | `marbhttp-header/src/simd/{neon.rs,uri_range.rs,lazy_scan.rs}` (`NeonBlock`); `88` `aarch64` `cfg` blocks & `6` NEON fns audited by `scripts/verify_guardrails.sh` |
-| ARM SVE2 (`aarch64` `sve2` tier) | **Used** | `marbhttp-header/src/simd/{dispatch.rs,neon.rs}` (`FEAT_SVE2`, `allow_sve2_fast`, `parse_request_sve2`: NEON body under `sve2` tier; scalable intrinsics post-1.89) |
+| ARM SVE2 (`aarch64` `sve2` tier) | **Used** | `marbhttp-header/src/simd/{dispatch.rs,neon.rs}` (`FEAT_SVE2`, `allow_sve2_fast`: NEON body under `sve2` tier; scalable intrinsics post-1.89) |
 | SWAR (64-bit word-at-a-time portable) | **Used** | `marbhttp-header/src/scalar.rs`, `marbhttp-header/src/simd/dispatch.rs`, `marbhttp-header-secure/src/{lib.rs,websocket.rs,proxy_status.rs}` |
 | `PCLMULQDQ` / `VPCLMULQDQ` / HW CRC32 | **Not Used** | `marbhttp-body` enforces `#![forbid(unsafe_code)]`; uses pure-safe 4-way slice-by-8 `CRC32_TABLES` (`marbhttp-body/src/codec.rs`) instead of `unsafe` intrinsics |
 | x86 SHA-NI / ARMv8 SHA2 extensions | **Not Used** | `marbhttp-header-secure/src/sig_crypto.rs` and `marbhttp-body/src/digest.rs` enforce `#![forbid(unsafe_code)]`; portable FIPS 180-4 SHA-256/512 is used |
@@ -185,33 +185,33 @@ repository evaluated or used in `mustafa-phd/mh` (`marbhttp`).
 |---|---|---|
 | Stage 1 AnTT (`anthropics/rattle` `antt`) | **Used** | `verification/antt/src/` (`21` `.antt` modules, `5,723` LOC, `537` `pub` decls), `verification/antt/setup_antt.sh`, `verification/antt/antt-project.json` |
 | Stage 2 Rattle + Bazel (`verification/rattle/`) | **Used** | `verification/rattle/` (`18` crates, `3,020` specs, `2,842` kernels, `54` `.antt`, `9,344/9,344` live diff, `antt_contracts_to_rust.py`) |
-| Kani Rust Verifier (`cargo-kani`) | **Used** | `bench/src/kani_proofs.rs` (`102` harnesses) + `marbhttp-header/src/kani_proofs.rs` (`40` harnesses = `142` total), audited by `scripts/verify_guardrails.sh` |
+| Kani Rust Verifier (`cargo-kani`) | **Used** | `bench/src/kani_proofs.rs` (`114` harnesses) + `marbhttp-header/src/kani_proofs.rs` (`40` harnesses = `154` total), audited by `scripts/verify_guardrails.sh` |
 | Miri + Strict Provenance (`-Zmiri-strict-provenance`) | **Used** | `scripts/miri_verify.sh` (`--check-targets`, `--quick`, `--full`), `scripts/verify_guardrails.sh` (`--strict-provenance-zero`), `.githooks/pre-push` |
 | CBMC (C Bounded Model Checker) | **Used** | `bench/verify/c_abi_oracle.c` (`cbmc_harness_quic_varint`, `cbmc_harness_h1_request_head`), wired in `bench/verify/run_security_verify.sh` |
 | Valgrind (`--leak-check=full`) | **Used** | `bench/verify/run_security_verify.sh` (runs `proto_harness --self-test` and `c_abi_oracle` when installed) |
-| `libFuzzer` / `cargo-fuzz` (`libfuzzer-sys`) | **Used** | `fuzz/` (`11` targets, `5` dicts, `132` seeds incl. `89` RFC, `fuzz/src/{mutators.rs,wire_stateful.rs}`) + `marbhttp-header/fuzz/` (`1` target = `12` total) |
+| `libFuzzer` / `cargo-fuzz` (`libfuzzer-sys`) | **Used** | `fuzz/` (`13` targets, `5` dicts, `146` seeds incl. `99` RFC, `fuzz/src/{mutators.rs,wire_stateful.rs}`) + `marbhttp-header/fuzz/` (`1` target = `14` total) |
 | ASan (`-Zsanitizer=address`) | **Used** | `bench/verify/run_security_verify.sh` (nightly ASan + libFuzzer runs) and `README.md` local sanitizer command |
 | UBSan (`-fsanitize=undefined`) | **Used** | `bench/verify/run_security_verify.sh` (C ABI oracle `bench/verify/c_abi_oracle.c` & native harnesses when Clang/GCC UBSan is installed) |
 | MSan (`-Zsanitizer=memory`) | **Not Used** | Requires full instrumented `std`/libc rebuild on nightly; uninitialized-memory soundness (`InitBuf`/SIMD) is verified by Miri + Kani (`marbhttp-header/src/kani_proofs.rs`) |
 | TSan (`-Zsanitizer=thread`) | **Not Used** | All 6 core `marbhttp-*` crates are single-threaded sans-IO state machines; atomic SIMD dispatch ordering is verified under Miri in `scripts/miri_verify.sh` |
 | LSan (`-Zsanitizer=leak`) | **Not Used** | `#![forbid(unsafe_code)]` in 5/6 crates, Miri on `marbhttp-header` SIMD, ASan/UBSan, and Valgrind `--leak-check=full` (`bench/verify/run_security_verify.sh`) |
 | `Loom` / `Shuttle` (concurrency checkers) | **Not Used** | Core `marbhttp-*` crates are sans-IO single-threaded state machines without locks/threads; only atomic SIMD cache in `marbhttp-header/src/simd/dispatch.rs` |
-| `Proptest` / `QuickCheck` / `Bolero` (property testing) | **Not Used** | Zero-dep core crates; property coverage uses `difffuzz`, `fuzz_all`, `sec_diff`, `12` `cargo-fuzz` targets, and `142` Kani harnesses |
-| `cargo-mutants` (mutation testing) | **Not Used** | Correctness is verified via AnTT/Rattle `2,842` differential kernels, `142` Kani proofs, `350+` RFC checks, and `35` official corpora rather than mutation runs |
-| Verus (`verus-lang/verus`) | **Not Used** | Deductive proofs are standardized on Staged AnTT + Rattle (`verification/`) and Kani (`142` harnesses); a parallel Verus toolchain would duplicate specs |
+| `Proptest` / `QuickCheck` / `Bolero` (property testing) | **Not Used** | Zero-dep core crates; property coverage uses `difffuzz`, `fuzz_all`, `sec_diff`, `14` `cargo-fuzz` targets, and `154` Kani harnesses |
+| `cargo-mutants` (mutation testing) | **Not Used** | Correctness is verified via AnTT/Rattle `2,842` differential kernels, `154` Kani proofs, `350+` RFC checks, and `35` official corpora rather than mutation runs |
+| Verus (`verus-lang/verus`) | **Not Used** | Deductive proofs are standardized on Staged AnTT + Rattle (`verification/`) and Kani (`154` harnesses); a parallel Verus toolchain would duplicate specs |
 | Prusti (`viperproject/prusti-dev`) | **Not Used** | Superseded by AnTT/Rattle + Kani; Prusti lacks support for Rust edition 2024 / MSRV 1.89 and low-level SIMD intrinsics |
 | DaeDaLus (`GaloisInc/daedalus`) | **Not Used** | Generates external C++/Haskell parsers rather than verifying hand-tuned zero-dep `no_std` Rust SIMD parsers |
 | EverParse (`project-everest/everparse`) | **Not Used** | Targets F*/Low*-generated C parsers; incompatible with `marbhttp-*`'s pure-safe Rust (`#![forbid(unsafe_code)]`) and SIMD architecture |
 | Hammer / Nail (parser combinators/gens) | **Not Used** | C-based parser-combinator / binary-format frameworks unsuitable for zero-dep `#![forbid(unsafe_code)]` Rust crates |
-| KLEE (LLVM symbolic execution) | **Not Used** | Targets C/LLVM bitcode with heavy libc modeling; Rust bounded model checking is covered by Kani (`142` harnesses) and CBMC on `c_abi_oracle.c` |
+| KLEE (LLVM symbolic execution) | **Not Used** | Targets C/LLVM bitcode with heavy libc modeling; Rust bounded model checking is covered by Kani (`154` harnesses) and CBMC on `c_abi_oracle.c` |
 | Frama-C (ACSL C analyzer) | **Not Used** | C-only static/deductive verifier; `marbhttp-*` is pure Rust (C usage is limited to the 218-line CBMC oracle `bench/verify/c_abi_oracle.c`) |
-| AFL++ (`cargo-afl` / `afl-fuzz`) | **Not Used** | Detected only in `bench/verify/run_security_verify.sh`; coverage fuzzing uses `cargo-fuzz`/`libFuzzer` (`12` targets) + deterministic `difffuzz`/`fuzz_all` |
-| `honggfuzz` (`cargo-hfuzz`) | **Not Used** | Detected only in `bench/verify/run_security_verify.sh`; superseded by the `12`-target `cargo-fuzz`/`libFuzzer` suite to avoid duplicating fuzz manifests |
+| AFL++ (`cargo-afl` / `afl-fuzz`) | **Not Used** | Detected only in `bench/verify/run_security_verify.sh`; coverage fuzzing uses `cargo-fuzz`/`libFuzzer` (`14` targets) + deterministic `difffuzz`/`fuzz_all` |
+| `honggfuzz` (`cargo-hfuzz`) | **Not Used** | Detected only in `bench/verify/run_security_verify.sh`; superseded by the `14`-target `cargo-fuzz`/`libFuzzer` suite to avoid duplicating fuzz manifests |
 | LibAFL / LibAFLstar | **Not Used** | Inventory-only in `run_security_verify.sh`; custom mutation/stateful fuzzing uses `fuzz/src/{mutators.rs,wire_stateful.rs}`, `bench/src/{diff_oracle.rs,stateful_fuzz.rs}` |
 | Nautilus / GrammarMutator / Gramatron / `dippy_gram` | **Not Used** | Inventory-only in `run_security_verify.sh`; grammar fuzzing uses `fuzz/src/mutators.rs`, `fuzz/dict/`, `bench/verify/http_grammar.abnf` |
 | AFLNet / StateAFL / NSFuzz / ChatAFL / ProFuzzBench | **Not Used** | Inventory-only in `run_security_verify.sh`; heavy stacks avoided; stateful fuzzing uses `bench/src/stateful_fuzz.rs` & `fuzz/src/wire_stateful.rs` |
 | QuicDrawH3 / QUIC-Fuzz / QUIC-Ivy / QUIC-Tracker | **Not Used** | Inventory-only in `run_security_verify.sh`; academic QUIC fuzzers not bundled; vectors run in `sec_diff`, `fuzz_stateful_quic`, `rfc_conformance` |
-| ClusterFuzz / OSS-Fuzz | **Not Used** | External Google cloud infrastructure outside the local repo; the `12` `cargo-fuzz` targets in `fuzz/` and `marbhttp-header/fuzz/` are OSS-Fuzz ready |
+| ClusterFuzz / OSS-Fuzz | **Not Used** | External Google cloud infrastructure outside the local repo; the `14` `cargo-fuzz` targets in `fuzz/` and `marbhttp-header/fuzz/` are OSS-Fuzz ready |
 | Peach Fuzzer / Black Duck Defensics | **Not Used** | Commercial/proprietary closed-source fuzzing platforms incompatible with open-source, self-contained local verification |
 
 ---
@@ -360,7 +360,7 @@ and 1:1 verified by `scripts/verify_guardrails.sh`:
 | `cargo-semver-checks` | **Not Used** | Pre-1.0 workspace not published to crates.io; public API & cited-symbol stability are enforced by `rattle_differential`, `verify_guardrails.sh`, and integration tests |
 | `cargo-vet` | **Not Used** | All 6 `marbhttp-*` library crates have 0 external default runtime deps; locked `Cargo.lock` integrity is enforced by `mh_check_lockfiles` in `scripts/_compliance_common.sh` |
 | `cargo-geiger` | **Not Used** | `#![forbid(unsafe_code)]` is enforced in 5/6 crates and audited by `scripts/verify_guardrails.sh`, with `unsafe` strictly isolated to `marbhttp-header/src/simd/` |
-| `cargo-tarpaulin` / `cargo-llvm-cov` | **Not Used** | Correctness & branch coverage are verified via `2,842` Rattle differential kernels, `142` Kani proofs, `350+` RFC checks, and `35` official corpora |
+| `cargo-tarpaulin` / `cargo-llvm-cov` | **Not Used** | Correctness & branch coverage are verified via `2,842` Rattle differential kernels, `154` Kani proofs, `350+` RFC checks, and `35` official corpora |
 | `cargo-nextest` | **Not Used** | Superseded by zero-install `scripts/test_debug_fast.sh` (single `--no-run` build + LPT parallel execution + content-hashed doctest cache) |
 | `cargo-bloat` | **Not Used** | Superseded by `bench/verify/check_bytesink_bloat.sh` (`ByteSink` monomorphization / code-size regression gate wired in `.githooks/pre-push`) |
 | GitHub Actions Miri / test CI workflow | **Not Used** | `.github/workflows/` contains only `instant-merge.yml`; Miri (`scripts/miri_verify.sh`) and full test/clippy/SIMD matrices run locally via `.githooks/pre-push` |
