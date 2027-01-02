@@ -3,10 +3,10 @@
 use crate::{
     error::H2Error,
     frame::{encode_frame_inner, Frame, StreamPriority},
-    hpack::{HpackEncoder, IndexingMode},
+    hpack::{HpackEncoder, IndexingMode, CACHE_SLOTS},
     validate::map_err,
 };
-use alloc::vec::Vec;
+use alloc::{boxed::Box, vec::Vec};
 use marbhttp_header_secure::{
     binary_http::{write_atomic, OutboundHeaderValidator, OutboundMode, RequestMethod},
     ByteSink, HeaderMap, SecureConfig, SecureError,
@@ -48,10 +48,83 @@ impl OutboundPriority {
     }
 }
 
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct ValidatedSlotMeta {
+    pub(crate) sig: u64,
+    pub(crate) kind_tag: u8,
+    pub(crate) varied_tail_safe: bool,
+    pub(crate) total_list_size: u32,
+    pub(crate) prefix_list_size: u32,
+    pub(crate) meta: H2OutboundMeta,
+}
+impl ValidatedSlotMeta {
+    pub(crate) const EMPTY: Self = Self {
+        sig: 0,
+        kind_tag: 0,
+        varied_tail_safe: false,
+        total_list_size: 0,
+        prefix_list_size: 0,
+        meta: H2OutboundMeta { method: RequestMethod::Other, status: 0, content_length: None, is_ext_connect: false, is_wt_session: false, priority: OutboundPriority::EMPTY },
+    };
+}
+#[inline(always)]
+pub(crate) fn is_varied_tail_safe_name(name: &[u8]) -> bool {
+    if name.is_empty() || name[0] == b':' {
+        return false;
+    }
+    !matches!(
+        (name.len(), name[0]),
+        (2, b't') if name == b"te"
+    ) && !matches!(
+        (name.len(), name[0]),
+        (4, b'h') if name == b"host"
+    ) && !matches!(
+        (name.len(), name[0]),
+        (6, b'c') if name == b"cookie"
+    ) && !matches!(
+        (name.len(), name[0]),
+        (7, b'u') if name == b"upgrade"
+    ) && !matches!(
+        (name.len(), name[0]),
+        (8, b'p') if name == b"priority"
+    ) && !matches!(
+        (name.len(), name[0]),
+        (10, b'c') if name == b"connection"
+    ) && !matches!(
+        (name.len(), name[0]),
+        (10, b'k') if name == b"keep-alive"
+    ) && !matches!(
+        (name.len(), name[0]),
+        (14, b'c') if name == b"content-length"
+    ) && !matches!(
+        (name.len(), name[0]),
+        (16, b'c') if name == b"capsule-protocol"
+    ) && !matches!(
+        (name.len(), name[0]),
+        (16, b'p') if name == b"proxy-connection"
+    ) && !matches!(
+        (name.len(), name[0]),
+        (17, b't') if name == b"transfer-encoding"
+    )
+}
 #[derive(Clone, Debug)]
 pub(crate) struct OutboundEncoder {
     pub(crate) hpack: HpackEncoder,
     pub(crate) buf: Vec<u8>,
+    pub(crate) slot_meta: Option<Box<[ValidatedSlotMeta; CACHE_SLOTS]>>,
+}
+impl OutboundEncoder {
+    #[inline(always)]
+    pub(crate) fn get_slot_meta(&self, slot: usize, sig: u64, kind_tag: u8) -> Option<ValidatedSlotMeta> {
+        let sm = self.slot_meta.as_deref()?[slot & (CACHE_SLOTS - 1)];
+        (sm.kind_tag == kind_tag && sm.sig == sig).then_some(sm)
+    }
+    #[cold]
+    #[inline(never)]
+    pub(crate) fn set_slot_meta(&mut self, slot: usize, meta: ValidatedSlotMeta) {
+        let tbl = crate::get_or_alloc_boxed(&mut self.slot_meta, || [ValidatedSlotMeta::EMPTY; CACHE_SLOTS]);
+        tbl[slot & (CACHE_SLOTS - 1)] = meta;
+    }
 }
 #[derive(Clone, Copy)]
 pub(crate) enum OutboundHeaders<'a> {
@@ -65,6 +138,21 @@ pub(crate) enum H2OutboundKind {
     PushPromise,
     Response { informational: bool, is_connect: bool },
     Trailers,
+}
+impl H2OutboundKind {
+    #[inline(always)]
+    pub(crate) const fn tag(self) -> u8 {
+        match self {
+            Self::Request { allow_connect_proto: false } => 1,
+            Self::Request { allow_connect_proto: true } => 2,
+            Self::PushPromise => 3,
+            Self::Response { informational: true, is_connect: false } => 4,
+            Self::Response { informational: true, is_connect: true } => 5,
+            Self::Response { informational: false, is_connect: false } => 6,
+            Self::Response { informational: false, is_connect: true } => 7,
+            Self::Trailers => 8,
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -112,6 +200,10 @@ impl<'a, 'c> H2OutboundValidator<'a, 'c> {
             self.priority.merge_field(value);
         }
         Ok(())
+    }
+    #[inline(always)]
+    pub(crate) const fn total_list_size(&self) -> usize {
+        self.inner.total_list_size()
     }
     #[inline]
     pub(crate) fn finish(&self) -> Result<H2OutboundMeta, H2Error> {
