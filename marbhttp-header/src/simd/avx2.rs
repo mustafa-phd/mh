@@ -625,6 +625,7 @@ pub(crate) mod x86_64_ctl {
     }
     cfg_not_static_avx512! {
         // Single-mask CTL-first AVX2 header loop returning packed `(end_or_ls_with_ok_bit, count)` in two registers (`rax:rdx`, zero SRET/stack args).
+        #[cfg(not(all(target_feature = "avx2", target_feature = "bmi1", target_feature = "bmi2")))]
         def_avx2_fn!(never unsafe fn parse_headers_avx2_ctl_plain_packed<'b, H: HeaderOut<'b>>(ptr: *const u8, total: usize, hs: usize, hstart: *mut H, hend: *mut H) -> (usize, usize) {
             // SAFETY: Caller upholds all preconditions of `parse_headers_avx2_ctl_core`.
             unsafe {
@@ -647,9 +648,15 @@ pub(crate) mod x86_64_ctl {
             }
         });
         def_avx2_fn!(inline_always pub(crate) unsafe fn parse_headers_avx2_ctl_fast<'b, H: HeaderOut<'b>>(buf: &'b [u8], hs: usize, hstart: *mut H, hend: *mut H) -> Result<(usize, usize), (usize, usize)> {
-            // SAFETY: Caller upholds all preconditions of `parse_headers_avx2_ctl_plain_packed`.
-            let (tag_pos, cnt) = unsafe { parse_headers_avx2_ctl_plain_packed::<H>(buf.as_ptr(), buf.len(), hs, hstart, hend) };
-            if (tag_pos as isize) < 0 { Ok((tag_pos & !(1usize << 63), cnt)) } else { Err((tag_pos, cnt)) }
+            #[cfg(all(target_feature = "avx2", target_feature = "bmi1", target_feature = "bmi2"))]
+            // SAFETY: Caller upholds all preconditions of `parse_headers_avx2_ctl_core`.
+            return unsafe { parse_headers_avx2_ctl_core::<H, true, CTL_HOOK_NONE>(buf, hs, hstart, hstart, hend, 0, None).map(|(e, c, _)| (e, c)).map_err(|(ls, w, _)| (ls, w)) };
+            #[cfg(not(all(target_feature = "avx2", target_feature = "bmi1", target_feature = "bmi2")))]
+            {
+                // SAFETY: Caller upholds all preconditions of `parse_headers_avx2_ctl_plain_packed`.
+                let (tag_pos, cnt) = unsafe { parse_headers_avx2_ctl_plain_packed::<H>(buf.as_ptr(), buf.len(), hs, hstart, hend) };
+                if (tag_pos as isize) < 0 { Ok((tag_pos & !(1usize << 63), cnt)) } else { Err((tag_pos, cnt)) }
+            }
         });
     }
 }
@@ -1110,7 +1117,7 @@ pub(crate) mod avx2_only {
         }
     });
     cfg_not_static_avx512! {
-        def_avx2_fn!(always_only pub(crate) unsafe fn parse_request_native_long(b: &[u8], o: &mut RequestHead, headers: &mut [MaybeUninit<Header>], mlen: usize, pe: usize, ver: u8) -> Result<usize, Error> {
+        def_avx2_fn!(never pub(crate) unsafe fn parse_request_native_long(b: &[u8], o: &mut RequestHead, headers: &mut [MaybeUninit<Header>], mlen: usize, pe: usize, ver: u8) -> Result<usize, Error> {
             // SAFETY: AVX2+BMI1+BMI2 verified by caller; `32 <= total <= MAX_TOTAL`; `pe + 11 < total`.
             unsafe {
                 let (hs, cap, prev, hstart) = (pe + 11, headers.len(), o.count.min(headers.len()), headers.as_mut_ptr().cast::<Header>());

@@ -586,3 +586,48 @@ fn uri_pq_16_to_31_byte_late_query_and_fragment_delimiters_all_tiers() {
         }
     });
 }
+
+#[test]
+fn abs_http_dns_label_63_64_65_byte_boundaries_match_scalar_across_tiers() {
+    use marbhttp_header::uri::parse_target_bytes;
+    use marbhttp_header_secure::uri::parse_target_bytes as parse_target_bytes_scalar;
+
+    let label63 = "a".repeat(63);
+    let label64 = "a".repeat(64);
+    let label65 = "a".repeat(65);
+    let valid_cases = [
+        format!("http://{label63}"),
+        format!("http://{label63}/"),
+        format!("https://{label63}:8443/v1?ok=1"),
+        format!("http://{label63}.{label63}/deep"),
+        format!("https://{}.{}.{}.{}/x", "b".repeat(20), "c".repeat(20), "d".repeat(20), "e".repeat(20)),
+        format!("http://{label63}.{label63}.{label63}.{}", "z".repeat(62)), // 254B total, all labels <= 63B
+    ];
+    let invalid_cases = [
+        format!("http://{label64}"),
+        format!("http://{label64}/"),
+        format!("https://{label64}:8080/path"),
+        format!("http://{label65}"),
+        format!("http://{label65}/path"),
+        format!("http://ok.{label64}.com/path"),
+        format!("http://{label63}.{label64}/path"),
+        format!("http://{label63}.{label65}/path"),
+    ];
+
+    for_each_simd_tier(|mask| {
+        for raw in &valid_cases {
+            let b = raw.as_bytes();
+            let got = parse_target_bytes(b);
+            let exp = parse_target_bytes_scalar(b);
+            assert!(got.is_ok(), "expected valid URI len={} tier={mask:#x}: {raw}", b.len());
+            assert_eq!(got, exp, "valid URI mismatch len={} tier={mask:#x}: {raw}", b.len());
+        }
+        for raw in &invalid_cases {
+            let b = raw.as_bytes();
+            let got = parse_target_bytes(b);
+            let exp = parse_target_bytes_scalar(b);
+            assert!(got.is_err(), "expected 64B+/invalid DNS label rejection len={} tier={mask:#x}: {raw}", b.len());
+            assert_eq!(got, exp, "invalid URI mismatch len={} tier={mask:#x}: {raw}", b.len());
+        }
+    });
+}

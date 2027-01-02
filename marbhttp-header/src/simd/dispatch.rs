@@ -93,16 +93,17 @@ macro_rules! simd_cfg_dispatch {
     };
 }
 macro_rules! dispatch_simd {
-    ($len:expr, avx512: $a5:expr, avx2: $a2:expr, sse42: $s4:expr, neon: $ne:expr $(, sse2: $s2:expr)? $(,)?) => {
+    ($len:expr, $(avx512_min: $a5m:expr,)? avx512: $a5:expr, avx2: $a2:expr, sse42: $s4:expr, neon: $ne:expr $(, sse2: $s2:expr)? $(,)?) => {{
+        let a5_min: usize = { let _m = 64usize; $(let _m = $a5m;)? _m };
         // SAFETY: each branch verifies CPU feature support and minimum length `$len` before invoking the tier kernel.
         unsafe {
             simd_cfg_dispatch! {
-                x86_64_avx512: if $len >= 64 { $a5 } else if $len >= 32 { $a2 } else if $len >= 16 { $s4 },
-                x86_64_avx2: if feature_bits() & FEAT_AVX512 != 0 && $len >= 64 { $a5 } else if $len >= 32 { $a2 } else if $len >= 16 { $s4 },
-                x86_64_sse42: { let f = feature_bits(); if f & FEAT_AVX512 != 0 && $len >= 64 { $a5 } else if f & FEAT_AVX2 != 0 && $len >= 32 { $a2 } else if $len >= 16 { $s4 } },
+                x86_64_avx512: if $len >= a5_min { $a5 } else if $len >= 32 { $a2 } else if $len >= 16 { $s4 },
+                x86_64_avx2: if feature_bits() & FEAT_AVX512 != 0 && $len >= a5_min { $a5 } else if $len >= 32 { $a2 } else if $len >= 16 { $s4 },
+                x86_64_sse42: { let f = feature_bits(); if f & FEAT_AVX512 != 0 && $len >= a5_min { $a5 } else if f & FEAT_AVX2 != 0 && $len >= 32 { $a2 } else if $len >= 16 { $s4 } },
                 x86_64_none: {
                     let f = feature_bits();
-                    if f & FEAT_AVX512 != 0 && $len >= 64 { $a5 } else if f & FEAT_AVX2 != 0 && $len >= 32 { $a2 } else if f & FEAT_SSE42 != 0 && $len >= 16 { $s4 } $(else if allow_sse2_fast() && $len >= 16 { $s2 })?
+                    if f & FEAT_AVX512 != 0 && $len >= a5_min { $a5 } else if f & FEAT_AVX2 != 0 && $len >= 32 { $a2 } else if f & FEAT_SSE42 != 0 && $len >= 16 { $s4 } $(else if allow_sse2_fast() && $len >= 16 { $s2 })?
                 },
                 x86_avx2: if $len >= 32 { $a2 } else if $len >= 16 { $s4 },
                 x86_sse42: if feature_bits() & FEAT_AVX2 != 0 && $len >= 32 { $a2 } else if $len >= 16 { $s4 },
@@ -113,7 +114,7 @@ macro_rules! dispatch_simd {
                 other: {},
             }
         }
-    };
+    }};
 }
 macro_rules! cfg_tier {
     (avx512 $($i:item)+) => { $(#[cfg(target_arch = "x86_64")] $i)+ };
@@ -442,7 +443,7 @@ pub(crate) const SEC_NATIVE_HOST0_VALID_BIT: u64 = 1u64 << 45;
 macro_rules! def_try_native {
     (@disp $len:expr, $a5:expr, $a5_avx2:expr, $a2:expr, $fb:expr) => {
         simd_cfg_dispatch! {
-            x86_64_avx512: dispatch_avx512!(@u $a5), x86_64_avx2: if $len >= 80 && (feature_bits() & FEAT_AVX512) != 0 { $a5_avx2 } else { dispatch_avx2!(@u $a2) },
+            x86_64_avx512: dispatch_avx512!(@u $a5), x86_64_avx2: if $len >= 32 && (feature_bits() & FEAT_AVX512) != 0 { $a5_avx2 } else { dispatch_avx2!(@u $a2) },
             x86_64_sse42: try_x86_64_simd!($a5, $a2, $fb), x86_64_none: try_x86_64_simd!($a5, $a2, $fb),
             x86_avx2: $fb, x86_sse42: $fb, x86_none: $fb, aarch64: $fb, other: $fb,
         }
@@ -666,7 +667,7 @@ impl<'a> BatchSlots<'a> {
         let p = self.slot_ptr(i);
         // SAFETY: `!self.uninit` guarantees slot `i` is initialized and `count` is at offset 0.
         let prev = if self.uninit { 0 } else { unsafe { p.cast::<usize>().read() }.min(self.hdr_cap) };
-        let mut h = H::with_count(prev);
+        let mut h = H::with_count(0);
         // SAFETY: Slot `i` is uniquely borrowed and has `self.hdr_cap` `Header` slots at `self.hdr_off`.
         let res = f(&mut h, unsafe { core::slice::from_raw_parts_mut(p.add(self.hdr_off).cast::<MaybeUninit<Header>>(), self.hdr_cap) });
         if res.as_ref().is_ok_and(is_complete) {
@@ -940,6 +941,7 @@ pub(super) fn dispatch_parse_headers_from_raw(buf: &[u8], pos: usize, headers: &
     let r = 'd: {
         dispatch_simd!(
             buf.len(),
+            avx512_min: 16,
             avx512: { let (hs, he) = hdr_ptrs(headers); break 'd avx512_ctl_or_sse42_headers::<false, false>(buf, pos, hs, he) },
             avx2: { let (hs, he) = hdr_ptrs(headers); break 'd parse_headers_avx2_at(buf, pos, hs, he) },
             sse42: break 'd sse42_parse_headers_into::<false, false>(buf, pos, headers),
