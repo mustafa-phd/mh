@@ -11,15 +11,15 @@
 mod decode;
 mod encode;
 mod table;
-
-pub use self::decode::HpackDecoder;
 pub(crate) use self::decode::HpackStreamState;
-pub use self::encode::HpackEncoder;
-pub use self::table::{DynamicTable, HeaderBlockScratch};
-pub use marbhttp_header_secure::binary_http::IndexingMode;
-
+pub use self::{
+    decode::HpackDecoder,
+    encode::HpackEncoder,
+    table::{DynamicTable, HeaderBlockScratch},
+};
 use crate::error::H2Error;
 use alloc::vec::Vec;
+pub use marbhttp_header_secure::binary_http::IndexingMode;
 use marbhttp_header_secure::{
     _swar::splitmix64_mix,
     binary_http::{eq_bytes_swar, DYNAMIC_ENTRY_OVERHEAD, FIELD_BLOCK_INLINE_PAD, PROV_NON_FORBIDDEN, PROV_VALID_NAME, PROV_VALID_PCHAR, PROV_VALID_VALUE},
@@ -30,7 +30,6 @@ pub_consts! {
     "Per-entry RFC 7541 §4.1 overhead in bytes." => HPACK_ENTRY_OVERHEAD: usize = DYNAMIC_ENTRY_OVERHEAD;
     "Default HPACK dynamic table size (`SETTINGS_HEADER_TABLE_SIZE`, 4096 bytes)." => DEFAULT_HEADER_TABLE_SIZE: usize = 4096;
 }
-
 macro_rules! static_tbl {
     ($($k:literal => $v:literal;)*) => { [$(($k, $v),)*] };
 }
@@ -101,7 +100,7 @@ pub(super) const RK_OTHER: u8 = 6;
 pub(super) fn static_name_hash(seed: u64, static_idx: usize) -> u64 {
     splitmix64_mix(seed ^ (static_idx as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15))
 }
-pub(super) use marbhttp_header_secure::proto_shared::{check_or_insert_recent, eq_bounded, eq_bounded_diff, fast_tail_hash, TailCacheEntry};
+pub(super) use marbhttp_header_secure::proto_shared::{check_or_insert_recent, eq_bounded, fast_tail_hash, TailCacheEntry};
 #[inline(always)]
 pub(super) const fn pack_exact_fp(h: u64, nl: usize, vl: usize) -> u32 {
     ((h as u32) ^ ((nl as u32) << 16) ^ (vl as u32)) | 1
