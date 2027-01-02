@@ -268,3 +268,44 @@ fn header_map_retain_small_multi_value_and_single_value() {
     let cookies: Vec<&[u8]> = m.get_all(b"set-cookie").collect();
     assert_eq!(cookies, vec![&b"c1=v1"[..], &b"c3=v3"[..]]);
 }
+
+#[test]
+fn header_map_inline_known_ids_small_request_ops() {
+    let mut m = HeaderMap::new();
+    let pairs: [(KnownHeader, &[u8]); 8] = [
+        (KnownHeader::Host, b"example.com"),
+        (KnownHeader::UserAgent, b"marb/1.0"),
+        (KnownHeader::Accept, b"*/*"),
+        (KnownHeader::AcceptEncoding, b"gzip"),
+        (KnownHeader::Connection, b"keep-alive"),
+        (KnownHeader::ContentType, b"application/json"),
+        (KnownHeader::ContentLength, b"42"),
+        (KnownHeader::Authorization, b"Bearer tok"),
+    ];
+    for (kh, val) in pairs {
+        m.insert(kh, val).unwrap();
+    }
+    m.insert(b"x-custom", b"abc").unwrap();
+    for (kh, val) in pairs {
+        assert_eq!(m.get(kh), Some(val));
+        assert!(m.contains_key(kh));
+    }
+    assert_eq!(m.get(KnownHeader::CacheControl), None);
+    assert_eq!(m.take_first(KnownHeader::AcceptEncoding), Some(b"gzip".to_vec()));
+    assert_eq!(m.get(KnownHeader::AcceptEncoding), None);
+    assert!(m.remove(KnownHeader::Authorization));
+    assert_eq!(m.get(KnownHeader::Authorization), None);
+    // Grow past the 16-header inline threshold and verify lookups remain consistent.
+    for i in 0..12usize {
+        m.append(format!("x-extra-{i}").as_bytes(), b"v").unwrap();
+    }
+    assert!(m.len() > 16);
+    assert_eq!(m.get(KnownHeader::Host), Some(b"example.com".as_slice()));
+    assert_eq!(m.get(KnownHeader::ContentLength), Some(b"42".as_slice()));
+    // Retain back down to <= 16 and verify inline table is synchronized.
+    m.retain(|k, _| k.eq_ignore_ascii_case(b"host") || k.eq_ignore_ascii_case(b"content-length"));
+    assert_eq!(m.len(), 2);
+    assert_eq!(m.get(KnownHeader::Host), Some(b"example.com".as_slice()));
+    assert_eq!(m.get(KnownHeader::ContentLength), Some(b"42".as_slice()));
+    assert_eq!(m.get(KnownHeader::UserAgent), None);
+}

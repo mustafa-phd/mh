@@ -178,6 +178,7 @@ doc_err_enum! {
     pub enum PoolError {
         OriginLimitReached => "Per-origin active connection limit was reached.", "per-origin active connection limit reached";
         Draining => "Connection pool is draining and no longer accepts new acquisitions.", "connection pool is draining";
+        EndpointUnhealthy => "Upstream endpoint is temporarily in passive health failure backoff.", "upstream endpoint unhealthy";
     }
 }
 crate::doc_struct! {
@@ -193,6 +194,9 @@ crate::doc_struct! {
         max_total_coalesced_origins: usize => "Global cap on total coalesced origin mappings across all multiplexed connections (default `1024`).";
         idle_timeout_secs: u64 => "Idle TTL in monotonic seconds; idle connections older than this are evicted (default `90`).";
         max_lifetime_secs: u64 => "Maximum total connection lifetime in monotonic seconds (`0` = unlimited; default `0`).";
+        health_failure_threshold: u32 => "Consecutive endpoint failures before entering passive health backoff (`0` = disabled; default `0`).";
+        health_base_backoff_secs: u64 => "Initial passive health backoff duration in monotonic seconds when `health_failure_threshold > 0` (default `5`).";
+        health_max_backoff_secs: u64 => "Maximum exponential passive health backoff cap in monotonic seconds (`0` = uncapped; default `60`).";
         reuse_order: ReuseOrder => "Idle connection reuse order (`Lifo` or `Fifo`; default `Lifo`).";
     }
 }
@@ -210,6 +214,9 @@ impl PoolConfig {
             max_total_coalesced_origins: 1024,
             idle_timeout_secs: 90,
             max_lifetime_secs: 0,
+            health_failure_threshold: 0,
+            health_base_backoff_secs: 5,
+            health_max_backoff_secs: 60,
             reuse_order: ReuseOrder::Lifo,
         }
     }
@@ -230,6 +237,12 @@ impl PoolConfig {
         with_idle_timeout_secs(secs: u64) => idle_timeout_secs = secs,
         /// Sets the maximum total connection lifetime in monotonic seconds (`0` disables the cap).
         with_max_lifetime_secs(secs: u64) => max_lifetime_secs = secs,
+        /// Sets consecutive endpoint failures before passive health backoff activates (`0` disables passive health tracking).
+        with_health_failure_threshold(threshold: u32) => health_failure_threshold = threshold,
+        /// Sets initial passive health backoff duration in monotonic seconds.
+        with_health_base_backoff_secs(secs: u64) => health_base_backoff_secs = secs,
+        /// Sets maximum exponential passive health backoff cap in monotonic seconds (`0` = no extra cap).
+        with_health_max_backoff_secs(secs: u64) => health_max_backoff_secs = secs,
         /// Sets the idle reuse order ([`ReuseOrder::Lifo`] or [`ReuseOrder::Fifo`]).
         with_reuse_order(order: ReuseOrder) => reuse_order = order,
     }
@@ -352,6 +365,69 @@ crate::doc_enum! {
         };
     }
 }
+const LIFE_POS_NONE: usize = usize::MAX;
+#[inline]
+fn life_heap_sift_up<K: Copy + Ord>(heap: &mut [(u64, K)], mut pos: usize, mut set_pos: impl FnMut(K, usize)) {
+    while pos > 0 {
+        let parent = (pos - 1) >> 1;
+        if heap[pos] < heap[parent] {
+            heap.swap(pos, parent);
+            set_pos(heap[pos].1, pos);
+            pos = parent;
+        } else {
+            break;
+        }
+    }
+    set_pos(heap[pos].1, pos);
+}
+#[inline]
+fn life_heap_sift_down<K: Copy + Ord>(heap: &mut [(u64, K)], mut pos: usize, mut set_pos: impl FnMut(K, usize)) {
+    let len = heap.len();
+    loop {
+        let left = (pos << 1) + 1;
+        if left >= len {
+            break;
+        }
+        let right = left + 1;
+        let smallest = if right < len && heap[right] < heap[left] { right } else { left };
+        if heap[smallest] < heap[pos] {
+            heap.swap(pos, smallest);
+            set_pos(heap[pos].1, pos);
+            pos = smallest;
+        } else {
+            break;
+        }
+    }
+    set_pos(heap[pos].1, pos);
+}
+#[inline]
+fn life_heap_push<K: Copy + Ord>(heap: &mut Vec<(u64, K)>, item: (u64, K), set_pos: impl FnMut(K, usize)) {
+    let pos = heap.len();
+    heap.push(item);
+    life_heap_sift_up(heap, pos, set_pos);
+}
+#[inline]
+fn life_heap_remove<K: Copy + Ord>(heap: &mut Vec<(u64, K)>, pos: usize, mut set_pos: impl FnMut(K, usize)) {
+    if pos >= heap.len() {
+        return;
+    }
+    let last = heap.len() - 1;
+    let removed = heap[pos].1;
+    set_pos(removed, LIFE_POS_NONE);
+    if pos == last {
+        heap.pop();
+        return;
+    }
+    let moved = heap.pop();
+    if let Some(m) = moved {
+        heap[pos] = m;
+        if pos > 0 && heap[pos] < heap[(pos - 1) >> 1] {
+            life_heap_sift_up(heap, pos, set_pos);
+        } else {
+            life_heap_sift_down(heap, pos, set_pos);
+        }
+    }
+}
 #[derive(Debug)]
 struct IdleNode<T> {
     conn: T,
@@ -360,6 +436,7 @@ struct IdleNode<T> {
     bucket_slot: u32,
     bucket_link: IntrusiveLink<u32>,
     global_link: IntrusiveLink<u32>,
+    lifetime_pos: usize,
 }
 #[derive(Clone, Copy, Debug)]
 struct MuxHeapEntry {
@@ -421,6 +498,7 @@ struct MuxEntry<T> {
     idle_since: u64,
     idle_link: IntrusiveLink<u64>,
     in_idle_list: bool,
+    lifetime_pos: usize,
     origin_set_initialized: bool,
     coalesced_origins: OriginSet,
 }
@@ -458,6 +536,8 @@ struct OriginBucket<T> {
     in_flight_dial_waiters: usize,
     dial_wakers: Vec<Waker>,
     mux_heap: Vec<MuxHeapEntry>,
+    consecutive_failures: u32,
+    unhealthy_until_secs: u64,
     _marker: core::marker::PhantomData<T>,
 }
 impl<T> OriginBucket<T> {
@@ -473,6 +553,8 @@ impl<T> OriginBucket<T> {
             in_flight_dial_waiters: 0,
             dial_wakers: Vec::new(),
             mux_heap: Vec::new(),
+            consecutive_failures: 0,
+            unhealthy_until_secs: 0,
             _marker: core::marker::PhantomData,
         }
     }
@@ -488,7 +570,15 @@ impl<T> OriginBucket<T> {
     }
     #[inline]
     fn is_empty(&self) -> bool {
-        self.active == 0 && self.pending_mux_dials == 0 && !self.dial_in_flight && self.in_flight_dial_waiters == 0 && self.dial_wakers.is_empty() && self.idle_len == 0 && self.mux_heap.is_empty()
+        self.active == 0
+            && self.pending_mux_dials == 0
+            && !self.dial_in_flight
+            && self.in_flight_dial_waiters == 0
+            && self.dial_wakers.is_empty()
+            && self.idle_len == 0
+            && self.mux_heap.is_empty()
+            && self.consecutive_failures == 0
+            && self.unhealthy_until_secs == 0
     }
 }
 /// Parses an RFC 8336 / RFC 9412 ASCII `https` origin serialization (`https://host[:port]`) into a borrowed [`OriginKeyRef`], rejecting zero-port origins (`port == 0`).
@@ -509,8 +599,10 @@ pub struct ConnectionPool<T> {
     buckets: IndexedSlab<OriginBucket<T>>,
     idle_nodes: IndexedSlab<IdleNode<T>>,
     global_idle: IntrusiveList<u32>,
+    idle_lifetime_heap: Vec<(u64, u32)>,
     mux_conns: IntMap<MuxEntry<T>>,
     mux_idle: IntrusiveList<u64>,
+    mux_lifetime_heap: Vec<(u64, u64)>,
     coalesce_index: KeyValTable<u32>,
     coalesce_buckets: IndexedSlab<CoalesceBucket>,
     total_coalesced_entries: usize,
@@ -539,8 +631,10 @@ impl<T> ConnectionPool<T> {
             buckets: IndexedSlab::new(),
             idle_nodes: IndexedSlab::new(),
             global_idle: IntrusiveList::EMPTY,
+            idle_lifetime_heap: Vec::new(),
             mux_conns: IntMap::new(),
             mux_idle: IntrusiveList::EMPTY,
+            mux_lifetime_heap: Vec::new(),
             coalesce_index: KeyValTable::new(),
             coalesce_buckets: IndexedSlab::new(),
             total_coalesced_entries: 0,
@@ -602,7 +696,16 @@ impl<T> ConnectionPool<T> {
         };
         crate::ret_if!(entry.in_idle_list);
         entry.in_idle_list = true;
+        let created_at = entry.created_at;
         self.mux_idle.push_back(id.0, &mut self.mux_conns, mux_idle_link);
+        if self.config.max_lifetime_secs != 0 {
+            let mux_conns = &mut self.mux_conns;
+            life_heap_push(&mut self.mux_lifetime_heap, (created_at, id.0), |k, p| {
+                if let Some(e) = mux_conns.get_mut(k) {
+                    e.lifetime_pos = p;
+                }
+            });
+        }
     }
     fn unlink_mux_idle(&mut self, id: MuxConnId) {
         let Some(entry) = self.mux_conns.get_mut(id.0) else {
@@ -610,7 +713,17 @@ impl<T> ConnectionPool<T> {
         };
         crate::ret_if!(!entry.in_idle_list);
         entry.in_idle_list = false;
+        let lpos = entry.lifetime_pos;
+        entry.lifetime_pos = LIFE_POS_NONE;
         self.mux_idle.unlink(id.0, &mut self.mux_conns, mux_idle_link);
+        if lpos != LIFE_POS_NONE {
+            let mux_conns = &mut self.mux_conns;
+            life_heap_remove(&mut self.mux_lifetime_heap, lpos, |k, p| {
+                if let Some(e) = mux_conns.get_mut(k) {
+                    e.lifetime_pos = p;
+                }
+            });
+        }
     }
     #[inline]
     fn remove_bucket_slot(&mut self, slot: u32) {
@@ -717,6 +830,14 @@ impl<T> ConnectionPool<T> {
     #[inline]
     fn unlink_and_take_idle_with_created(&mut self, idx: u32) -> Option<(T, u64, u32)> {
         let node = self.idle_nodes.take(idx)?;
+        if node.lifetime_pos != LIFE_POS_NONE {
+            let idle_nodes = &mut self.idle_nodes;
+            life_heap_remove(&mut self.idle_lifetime_heap, node.lifetime_pos, |k, p| {
+                if let Some(n) = idle_nodes.get_mut(k) {
+                    n.lifetime_pos = p;
+                }
+            });
+        }
         self.global_idle.unlink_links(node.global_link, &mut self.idle_nodes, idle_global_link);
         if let Some(bucket) = self.buckets.get_mut(node.bucket_slot) {
             bucket.idle.unlink_links(node.bucket_link, &mut self.idle_nodes, idle_bucket_link);
@@ -734,12 +855,20 @@ impl<T> ConnectionPool<T> {
         let b_tail = self.buckets.get(slot).and_then(|b| b.idle.tail());
         let b_prev = self.find_sorted_prev(b_tail, idle_since, |n| n.bucket_link.prev);
         let g_prev = self.find_sorted_prev(self.global_idle.tail(), idle_since, |n| n.global_link.prev);
-        let idx = self.idle_nodes.alloc(IdleNode { conn, created_at, idle_since, bucket_slot: slot, bucket_link: IntrusiveLink::EMPTY, global_link: IntrusiveLink::EMPTY });
+        let idx = self.idle_nodes.alloc(IdleNode { conn, created_at, idle_since, bucket_slot: slot, bucket_link: IntrusiveLink::EMPTY, global_link: IntrusiveLink::EMPTY, lifetime_pos: LIFE_POS_NONE });
         if let Some(bucket) = self.buckets.get_mut(slot) {
             bucket.idle.insert_after(b_prev, idx, &mut self.idle_nodes, idle_bucket_link);
             bucket.idle_len += 1;
         }
         self.global_idle.insert_after(g_prev, idx, &mut self.idle_nodes, idle_global_link);
+        if self.config.max_lifetime_secs != 0 {
+            let idle_nodes = &mut self.idle_nodes;
+            life_heap_push(&mut self.idle_lifetime_heap, (created_at, idx), |k, p| {
+                if let Some(n) = idle_nodes.get_mut(k) {
+                    n.lifetime_pos = p;
+                }
+            });
+        }
         self.total_idle += 1;
     }
     #[inline]
@@ -772,6 +901,12 @@ impl<T> ConnectionPool<T> {
     pub fn acquire_key_ref_if(&mut self, key: PoolKeyRef<'_>, now_secs: u64, mut is_alive: impl FnMut(&mut T) -> bool) -> Result<AcquireOutcome<T>, PoolError> {
         crate::bail_if!(self.draining, PoolError::Draining);
         let (slot, reused) = if let Some((_, slot)) = self.find_bucket_slot(key) {
+            if let Some(bucket) = self.buckets.get_mut(slot)
+                && bucket.unhealthy_until_secs != 0
+            {
+                crate::bail_if!(now_secs < bucket.unhealthy_until_secs, PoolError::EndpointUnhealthy);
+                bucket.unhealthy_until_secs = 0;
+            }
             self.evict_expired_in_slot(slot, now_secs);
             let bucket = self.buckets.get(slot).ok_or(PoolError::OriginLimitReached)?;
             crate::bail_if!(bucket.total_active_slots() >= self.config.max_active_per_origin, PoolError::OriginLimitReached);
@@ -872,20 +1007,16 @@ impl<T> ConnectionPool<T> {
                 out.push(conn);
             }
         }
-        if self.config.max_lifetime_secs != 0 && out.len() < max_evictions {
-            let mut cur = self.global_idle.head();
+        if self.config.max_lifetime_secs != 0 {
             while out.len() < max_evictions
-                && let Some(idx) = cur
+                && let Some(&(created_at, idx)) = self.idle_lifetime_heap.first()
+                && self.is_lifetime_expired(created_at, now_secs)
             {
-                let Some((next_raw, created_at)) = self.idle_nodes.get(idx).map(|n| (n.global_link.next, n.created_at)) else {
-                    break;
-                };
-                cur = u32::from_link(next_raw);
-                if self.is_lifetime_expired(created_at, now_secs)
-                    && let Some((conn, victim_slot)) = self.unlink_and_take_idle(idx)
-                {
+                if let Some((conn, victim_slot)) = self.unlink_and_take_idle(idx) {
                     self.prune_slot_if_empty(victim_slot);
                     out.push(conn);
+                } else {
+                    break;
                 }
             }
         }
@@ -934,23 +1065,94 @@ impl<T> ConnectionPool<T> {
                 break;
             }
         }
-        if self.config.max_lifetime_secs != 0 && evicted < max_evictions {
-            let mut cur = self.mux_idle.head();
+        if self.config.max_lifetime_secs != 0 {
             while evicted < max_evictions
-                && let Some(id_raw) = cur
+                && let Some(&(created_at, id_raw)) = self.mux_lifetime_heap.first()
+                && self.is_lifetime_expired(created_at, now_secs)
             {
-                let Some((next_raw, created_at)) = self.mux_conns.get(id_raw).map(|e| (e.idle_link.next, e.created_at)) else {
-                    break;
-                };
-                cur = u64::from_link(next_raw);
-                if self.is_lifetime_expired(created_at, now_secs)
-                    && let Some(conn) = self.remove_mux_conn(MuxConnId(id_raw))
-                {
+                if let Some(conn) = self.remove_mux_conn(MuxConnId(id_raw)) {
                     out.push(conn);
                     evicted += 1;
+                } else {
+                    break;
                 }
             }
         }
+    }
+    /// Records an upstream connection/request failure for `key` at `now_secs`, applying exponential passive health backoff once `health_failure_threshold` is reached.
+    /// Returns `Some(unhealthy_until_secs)` while the endpoint is backed off, or `None` if below threshold or disabled.
+    #[inline]
+    pub fn record_endpoint_failure(&mut self, key: &PoolKey, now_secs: u64) -> Option<u64> {
+        self.record_endpoint_failure_ref(key.as_ref_key(), now_secs)
+    }
+    /// Zero-allocation-lookup variant of [`Self::record_endpoint_failure`] accepting a borrowed [`PoolKeyRef`].
+    pub fn record_endpoint_failure_ref(&mut self, key: PoolKeyRef<'_>, now_secs: u64) -> Option<u64> {
+        let threshold = self.config.health_failure_threshold;
+        crate::ret_if!(threshold == 0, None);
+        let slot = match self.find_bucket_slot(key) {
+            Some((_, s)) => s,
+            None => self.insert_new_bucket(key.to_owned_key()),
+        };
+        let bucket = self.buckets.get_mut(slot)?;
+        bucket.consecutive_failures = bucket.consecutive_failures.saturating_add(1);
+        if bucket.consecutive_failures >= threshold {
+            let exp = (bucket.consecutive_failures - threshold).min(60);
+            let base = self.config.health_base_backoff_secs.max(1);
+            let raw_backoff = base.saturating_mul(1u64 << exp);
+            let backoff = if self.config.health_max_backoff_secs > 0 { raw_backoff.min(self.config.health_max_backoff_secs) } else { raw_backoff };
+            let until = now_secs.saturating_add(backoff);
+            bucket.unhealthy_until_secs = bucket.unhealthy_until_secs.max(until);
+            Some(bucket.unhealthy_until_secs)
+        } else {
+            None
+        }
+    }
+    /// Records a successful upstream interaction for `key`, resetting passive failure counters and clearing any active backoff.
+    #[inline]
+    pub fn record_endpoint_success(&mut self, key: &PoolKey) {
+        self.record_endpoint_success_ref(key.as_ref_key());
+    }
+    /// Zero-allocation-lookup variant of [`Self::record_endpoint_success`] accepting a borrowed [`PoolKeyRef`].
+    pub fn record_endpoint_success_ref(&mut self, key: PoolKeyRef<'_>) {
+        let Some((idx, slot)) = self.find_bucket_slot(key) else {
+            return;
+        };
+        if let Some(bucket) = self.buckets.get_mut(slot) {
+            bucket.consecutive_failures = 0;
+            bucket.unhealthy_until_secs = 0;
+        }
+        self.prune_slot_at_if_empty(idx, slot);
+    }
+    /// Returns `true` if `key` is currently healthy (not in passive health backoff) at `now_secs`.
+    #[inline]
+    pub fn is_endpoint_healthy(&self, key: &PoolKey, now_secs: u64) -> bool {
+        self.is_endpoint_healthy_ref(key.as_ref_key(), now_secs)
+    }
+    /// Zero-allocation-lookup variant of [`Self::is_endpoint_healthy`] accepting a borrowed [`PoolKeyRef`].
+    #[inline]
+    pub fn is_endpoint_healthy_ref(&self, key: PoolKeyRef<'_>, now_secs: u64) -> bool {
+        self.endpoint_backoff_until_ref(key, now_secs).is_none()
+    }
+    /// Returns `Some(unhealthy_until_secs)` if `key` is currently in passive health backoff at `now_secs`, else `None`.
+    #[inline]
+    pub fn endpoint_backoff_until(&self, key: &PoolKey, now_secs: u64) -> Option<u64> {
+        self.endpoint_backoff_until_ref(key.as_ref_key(), now_secs)
+    }
+    /// Zero-allocation-lookup variant of [`Self::endpoint_backoff_until`] accepting a borrowed [`PoolKeyRef`].
+    #[inline]
+    pub fn endpoint_backoff_until_ref(&self, key: PoolKeyRef<'_>, now_secs: u64) -> Option<u64> {
+        let until = self.get_bucket(key)?.unhealthy_until_secs;
+        (until != 0 && now_secs < until).then_some(until)
+    }
+    /// Returns the consecutive passive failure count recorded for `key`.
+    #[inline]
+    pub fn endpoint_failure_count(&self, key: &PoolKey) -> u32 {
+        self.endpoint_failure_count_ref(key.as_ref_key())
+    }
+    /// Zero-allocation-lookup variant of [`Self::endpoint_failure_count`] accepting a borrowed [`PoolKeyRef`].
+    #[inline]
+    pub fn endpoint_failure_count_ref(&self, key: PoolKeyRef<'_>) -> u32 {
+        self.get_bucket(key).map_or(0, |b| b.consecutive_failures)
     }
     /// Zero-allocation-lookup variant of [`Self::clear_key`] accepting a borrowed [`PoolKeyRef`].
     pub fn clear_key_ref(&mut self, key: PoolKeyRef<'_>) -> Vec<T> {
@@ -1361,6 +1563,7 @@ impl<T> ConnectionPool<T> {
             idle_since: now_secs,
             idle_link: IntrusiveLink::EMPTY,
             in_idle_list: false,
+            lifetime_pos: LIFE_POS_NONE,
             origin_set_initialized: false,
             coalesced_origins: OriginSet::new(),
         };

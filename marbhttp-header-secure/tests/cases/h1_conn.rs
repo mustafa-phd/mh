@@ -1,5 +1,7 @@
 use marbhttp_header_secure::{
-    h1_conn::{validate_expect_header, ExpectState, H1BodyFraming, H1Conn, H1ConnConfig, H1ConnError, H1RequestAction, H1RequestSpec, H1ResponseAction, H1ResponseSpec, H1Role, H1State},
+    h1_conn::{
+        validate_expect_header, ExpectState, H1BodyFraming, H1Conn, H1ConnConfig, H1ConnError, H1Deadline, H1DrainAction, H1RequestAction, H1RequestSpec, H1ResponseAction, H1ResponseSpec, H1Role, H1State, H1TimerKind,
+    },
     ConnectionSignals, FramingState, RequestMethod, SecureConfig, SecureError, SecureMetadata, SecureOutcome, SecureResponseOutcome, Span,
 };
 
@@ -366,4 +368,63 @@ fn wave128c_pipelined_expect_fallback_max_exchanges_trailers_and_timers() {
     tc.arm_header_timer(2_000);
     assert_eq!(tc.on_timeout(7_000), Some(H1TimerKind::Header));
     assert_eq!(tc.state(), H1State::Closing);
+}
+
+#[test]
+fn h1_body_read_write_timers_and_bounded_drain() {
+    let cfg = H1ConnConfig::new().with_body_read_timeout_ms(2_000).with_body_write_timeout_ms(3_000).with_max_drain_bytes(10);
+
+    // 1. BodyRead timeout transitions idle connection into Closed (and in-flight into Closing).
+    let mut c_read = H1Conn::with_config(H1Role::Server, cfg);
+    c_read.arm_body_read_timer(100);
+    assert_eq!(c_read.next_deadline(), Some(H1Deadline { kind: H1TimerKind::BodyRead, deadline_ms: 2_100 }));
+    assert_eq!(c_read.on_timeout(2_099), None);
+    assert_eq!(c_read.on_timeout(2_100), Some(H1TimerKind::BodyRead));
+    assert_eq!(c_read.state(), H1State::Closed);
+
+    // 2. BodyWrite timeout transitions in-flight connection into Closing.
+    let mut c_write = H1Conn::with_config(H1Role::Server, cfg);
+    let post4 = make_req_outcome(1, Some(4), false, CONN_NONE, None, false);
+    c_write.on_request_head(&post4, RequestMethod::Other).unwrap();
+    c_write.arm_body_write_timer(500);
+    assert_eq!(c_write.next_deadline(), Some(H1Deadline { kind: H1TimerKind::BodyWrite, deadline_ms: 3_500 }));
+    assert_eq!(c_write.on_timeout(3_500), Some(H1TimerKind::BodyWrite));
+    assert_eq!(c_write.state(), H1State::Closing);
+
+    // 3. Bounded Content-Length body drain within max_drain_bytes keeps connection reusable.
+    let mut c_ok = H1Conn::with_config(H1Role::Server, cfg);
+    let post8 = make_req_outcome(1, Some(8), false, CONN_NONE, None, false);
+    c_ok.on_request_head(&post8, RequestMethod::Other).unwrap();
+    assert_eq!(c_ok.begin_drain_request_body(), H1DrainAction::Continue);
+    assert!(c_ok.is_draining_request_body());
+    assert_eq!(c_ok.on_drain_request_body_bytes(4), Ok(H1DrainAction::Continue));
+    assert_eq!(c_ok.drained_bytes(), 4);
+    assert_eq!(c_ok.on_drain_request_body_bytes(4), Ok(H1DrainAction::Complete));
+    assert!(!c_ok.is_draining_request_body());
+    assert_eq!(c_ok.drained_bytes(), 8);
+    c_ok.on_send_response_head(H1ResponseSpec::new(200).with_content_length(0)).unwrap();
+    assert_eq!(c_ok.state(), H1State::Idle);
+
+    // 4. Content-Length body exceeding max_drain_bytes fails closed cleanly with LimitExceeded.
+    let mut c_over = H1Conn::with_config(H1Role::Server, cfg);
+    let post20 = make_req_outcome(1, Some(20), false, CONN_NONE, None, false);
+    c_over.on_request_head(&post20, RequestMethod::Other).unwrap();
+    assert_eq!(c_over.begin_drain_request_body(), H1DrainAction::LimitExceeded);
+    assert_eq!(c_over.state(), H1State::Closing);
+
+    // 5. Chunked body bounded drain: within limit succeeds; exceeding limit closes cleanly.
+    let mut c_chunk = H1Conn::with_config(H1Role::Server, cfg);
+    let post_chunk = make_req_outcome(1, None, true, CONN_NONE, None, false);
+    c_chunk.on_request_head(&post_chunk, RequestMethod::Other).unwrap();
+    assert_eq!(c_chunk.begin_drain_request_body(), H1DrainAction::Continue);
+    assert_eq!(c_chunk.on_drain_request_body_bytes(6), Ok(H1DrainAction::Continue));
+    assert_eq!(c_chunk.on_drain_request_body_complete(), Ok(H1DrainAction::Complete));
+    assert!(!c_chunk.is_draining_request_body());
+
+    let mut c_chunk_over = H1Conn::with_config(H1Role::Server, cfg);
+    c_chunk_over.on_request_head(&post_chunk, RequestMethod::Other).unwrap();
+    assert_eq!(c_chunk_over.begin_drain_request_body(), H1DrainAction::Continue);
+    assert_eq!(c_chunk_over.on_drain_request_body_bytes(6), Ok(H1DrainAction::Continue));
+    assert_eq!(c_chunk_over.on_drain_request_body_bytes(5), Ok(H1DrainAction::LimitExceeded));
+    assert_eq!(c_chunk_over.state(), H1State::Closing);
 }
