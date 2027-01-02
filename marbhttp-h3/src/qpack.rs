@@ -1890,7 +1890,8 @@ impl QpackDecoder {
         let body = &block[2..];
         let lb = body[tv];
         let raw_len = (lb & 0x7f) as usize;
-        let hdr_match = if pfx.is_dyn { pfx.pfx_len == 2 && ((block[0] ^ pfx.pfx_b0) | (block[1] ^ pfx.pfx_b1)) == 0 && pfx.dyn_sig == self.dynamic.sig() } else { (block[0] | block[1]) == 0 };
+        let hdr_match =
+            if pfx.is_dyn { pfx.pfx_len == 2 && u16::from_ne_bytes([block[0], block[1]]) == u16::from_ne_bytes([pfx.pfx_b0, pfx.pfx_b1]) && pfx.dyn_sig == self.dynamic.sig() } else { (block[0] | block[1]) == 0 };
         ret_if!(!hdr_match || raw_len.wrapping_sub(1) >= TAIL_RAW_MAX || tv + 1 + raw_len != body.len() || !FastCacheMeta::eq_wire(&body[..tv], &pfx.wire.0[..tv]), None);
         let raw_v = &body[tv + 1..];
         let (entry, vlen, is_pchar) = tail_val_lookup(pfx.tail_vals.as_deref()?, tail_val_idx(raw_v, self.dynamic.hash_seed()), lb, raw_v)?;
