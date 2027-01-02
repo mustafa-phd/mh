@@ -1431,3 +1431,57 @@ fn chunked_split_read_promotion_across_varied_split_sizes() {
         assert_eq!(trailers, b"X-Check: ok\r\n");
     }
 }
+
+#[cfg(feature = "std")]
+#[test]
+fn codec_writer_write_vectored_coalesces_slices_and_reuses_staging_buf() {
+    use marbhttp_body::codec::{CodecWriter, IdentityCodec};
+    use std::io::{IoSlice, Write};
+
+    #[derive(Default)]
+    struct CountingWriter {
+        buf: Vec<u8>,
+        writes: usize,
+    }
+    impl Write for CountingWriter {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            self.writes += 1;
+            self.buf.extend_from_slice(buf);
+            Ok(buf.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    // 16 small slices coalesce into a single inner write instead of 16 separate inner writes.
+    let parts: Vec<[u8; 64]> = (0..16u8).map(|i| [b'a' + i; 64]).collect();
+    let iov: Vec<IoSlice<'_>> = parts.iter().map(|p| IoSlice::new(p)).collect();
+    let mut cw = CodecWriter::<_, _, 4096>::new(CountingWriter::default(), IdentityCodec::new());
+    assert_eq!(cw.write_vectored(&[]).unwrap(), 0);
+    let n = cw.write_vectored(&iov).unwrap();
+    assert_eq!(n, 16 * 64);
+    let inner = cw.into_inner();
+    assert_eq!(inner.writes, 1, "16 small IoSlices must coalesce into 1 inner write");
+    let expected: Vec<u8> = parts.iter().flat_map(|p| p.iter().copied()).collect();
+    assert_eq!(inner.buf, expected);
+
+    // Payload exceeding BUF flushes smoothly when the staging buffer fills and writes the remainder.
+    let big = vec![b'z'; 300];
+    let big_iov = [IoSlice::new(&big[..100]), IoSlice::new(&big[100..200]), IoSlice::new(&big[200..])];
+    let mut cw_small = CodecWriter::<_, _, 128>::new(CountingWriter::default(), IdentityCodec::new());
+    assert_eq!(cw_small.write_vectored(&big_iov).unwrap(), 300);
+    let inner_small = cw_small.finish().unwrap();
+    assert_eq!(inner_small.buf, big);
+    assert!(inner_small.writes <= 3);
+
+    #[cfg(feature = "deflate")]
+    {
+        use marbhttp_body::codec::{GzipDecoder, GzipEncoder};
+        let mut gz = CodecWriter::<_, _, 8192>::new(CountingWriter::default(), GzipEncoder::new());
+        assert_eq!(gz.write_vectored(&iov).unwrap(), 16 * 64);
+        gz.flush().unwrap();
+        let inner = gz.finish().unwrap();
+        assert_eq!(codec_all(GzipDecoder::new(), &inner.buf).unwrap(), expected);
+    }
+}

@@ -341,3 +341,59 @@ fn std_secure_vectored_sse_multipart_and_coalesced_ndjson_writers() {
     assert!(spill_wire.windows(400).any(|w| w == long_hdr_val.as_slice()));
     assert!(spill_wire.ends_with(b"--spill-bnd--\r\n"));
 }
+
+#[cfg(feature = "std")]
+#[test]
+fn secure_sse_writer_single_pass_multiline_atomicity_and_direct_controls() {
+    use marbhttp_body_secure::sse::{SecureSseConfig, SecureSseEncoder, SecureSseWriter, SseError, SseEvent, SseWriteError};
+    use std::io::{IoSlice, Write};
+
+    #[derive(Default)]
+    struct RecWriter {
+        buf: Vec<u8>,
+        vectored: usize,
+        direct: usize,
+    }
+    impl Write for RecWriter {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            self.direct += 1;
+            self.buf.extend_from_slice(buf);
+            Ok(buf.len())
+        }
+        fn write_vectored(&mut self, bufs: &[IoSlice<'_>]) -> std::io::Result<usize> {
+            self.vectored += 1;
+            let mut n = 0;
+            for b in bufs {
+                self.buf.extend_from_slice(b);
+                n += b.len();
+            }
+            Ok(n)
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    // 1. Multi-line encode_event under SecureSseConfig coalesces into a single write_vectored call.
+    let cfg = SecureSseConfig::new();
+    let mut sw = SecureSseWriter::new(RecWriter::default(), SecureSseEncoder::new(cfg));
+    let ev = SseEvent::new(b"a\nb\nc").with_event(b"tick").with_id(b"1").with_retry(500);
+    sw.encode_event(&ev).unwrap();
+    sw.keep_alive().unwrap();
+    sw.comment(b"").unwrap();
+    sw.retry(750).unwrap();
+    sw.end_event().unwrap();
+    let rec = sw.into_inner();
+    assert_eq!(rec.vectored, 1);
+    assert_eq!(rec.direct, 4);
+    assert_eq!(rec.buf, b"event: tick\nid: 1\nretry: 500\ndata: a\ndata: b\ndata: c\n\n:\n:\nretry: 750\n\n");
+
+    // 2. >20-line payload (overflows IoSliceBatch::<32>) violating max_fields_per_event on the tail
+    // must remain 100% atomic with zero bytes written to the underlying writer.
+    let many_lines = b"x\n".repeat(24);
+    let tight = SecureSseConfig::new().with_max_fields_per_event(20);
+    let mut sw_err = SecureSseWriter::new(RecWriter::default(), SecureSseEncoder::new(tight));
+    assert!(matches!(sw_err.encode_event(&SseEvent::new(&many_lines).with_event(b"bulk")), Err(SseWriteError::Sse(SseError::TooManyFields))));
+    assert!(matches!(sw_err.data(&many_lines), Err(SseWriteError::Sse(SseError::TooManyFields))));
+    assert!(sw_err.into_inner().buf.is_empty(), "policy violation on >32-iovec tail must write 0 bytes");
+}

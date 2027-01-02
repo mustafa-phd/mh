@@ -738,3 +738,70 @@ fn disabled_codec_negotiation_and_early_constructor_rejection() {
         }
     }
 }
+
+#[cfg(all(feature = "deflate", feature = "brotli", feature = "zstd"))]
+#[test]
+fn transcode_stacked_multi_headers_single_guard_and_streaming_reset() {
+    extern crate alloc;
+    use crate::common::codec::codec_all;
+    use alloc::vec::Vec;
+    use marbhttp_body::codec::{negotiate_transcoding_headers, CodecError, CompressionLevel, ContentEncoding, ContentTranscoder, DecompressionGuardConfig, StreamCodec, TranscodeAction, TranscodePolicy};
+    use marbhttp_header_secure::HeaderMap;
+
+    // 1. Multiple separate Content-Encoding headers negotiate stacked transcode without Vec joining.
+    let mut req = HeaderMap::new();
+    req.append(b"accept-encoding", b"zstd").unwrap();
+    let mut resp = HeaderMap::new();
+    resp.append(b"content-encoding", b"gzip").unwrap();
+    resp.append(b"content-encoding", b"br").unwrap();
+    let policy = TranscodePolicy::new().with_allow_stacked_transcode(true);
+    let dec = negotiate_transcoding_headers(Some(200), Some(&req), &resp, &policy).unwrap();
+    assert_eq!(dec.plan.action, TranscodeAction::Transcode { from: ContentEncoding::Br, to: ContentEncoding::Zstd });
+    assert_eq!(dec.guard_reason, None);
+
+    // 2. ContentTranscoder::from_header_with_guard enforces bomb limits without double-wrapping
+    // and streams cleanly across small chunks + reset().
+    let payload = b"transcode-streaming-reuse-payload-".repeat(256);
+    let gz = codec_all(marbhttp_body::codec::GzipEncoder::new(), &payload).unwrap();
+    let guard = DecompressionGuardConfig::new().with_max_output_bytes(payload.len() as u64).with_max_expansion_ratio(0);
+    let mut tx = ContentTranscoder::from_header_with_guard(b"gzip", ContentEncoding::Zstd, CompressionLevel::Fast, guard).unwrap();
+    for _ in 0..2 {
+        let mut out_zstd = Vec::new();
+        let mut chunk_out = [0u8; 256];
+        for chunk in gz.chunks(31) {
+            let mut pos = 0;
+            while pos < chunk.len() {
+                let p = tx.process(&chunk[pos..], &mut chunk_out, false).unwrap();
+                pos += p.consumed;
+                out_zstd.extend_from_slice(&chunk_out[..p.produced]);
+            }
+        }
+        loop {
+            let p = tx.process(&[], &mut chunk_out, true).unwrap();
+            out_zstd.extend_from_slice(&chunk_out[..p.produced]);
+            if p.finished {
+                break;
+            }
+        }
+        assert_eq!(codec_all(marbhttp_body::codec::ZstdDecoder::new(), &out_zstd).unwrap(), payload);
+        tx.reset();
+    }
+
+    // Bomb limit enforced on single-layer from_header_with_guard.
+    let tight = DecompressionGuardConfig::new().with_max_output_bytes(64).with_max_expansion_ratio(0);
+    let mut tx_bomb = ContentTranscoder::from_header_with_guard(b"gzip", ContentEncoding::Zstd, CompressionLevel::Fast, tight).unwrap();
+    let mut scratch = [0u8; 512];
+    let mut hit_limit = false;
+    let mut pos = 0;
+    while pos < gz.len() {
+        match tx_bomb.process(&gz[pos..], &mut scratch, false) {
+            Ok(p) => pos += p.consumed,
+            Err(CodecError::DecompressedTooLarge) => {
+                hit_limit = true;
+                break;
+            }
+            Err(e) => panic!("unexpected error: {e:?}"),
+        }
+    }
+    assert!(hit_limit, "expected DecompressedTooLarge");
+}

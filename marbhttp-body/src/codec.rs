@@ -879,6 +879,7 @@ mod gzip_header {
 pub use gzip_header::{GzipHeader, GzipHeaderBuilder};
 #[cfg(any(feature = "deflate", feature = "brotli", feature = "zstd"))]
 mod lz_common {
+    #[cfg(any(feature = "deflate", feature = "brotli"))]
     use super::CodecError;
     #[cfg(any(feature = "deflate", feature = "brotli"))]
     use marbhttp_header_secure::bail_if;
@@ -2066,6 +2067,7 @@ mod lz_common {
         }
     }
     /// Scratch-backed Moffat-Katajainen length-limited Huffman code-length builder (`N <= 1024`, `max_bits <= 15`).
+    #[cfg(any(feature = "deflate", feature = "zstd"))]
     pub(super) fn build_huff_lengths_with_scratch(freqs: &[u32], max_bits: u8, lens: &mut [u8], a: &mut [u32], sym_ids: &mut [u16]) {
         build_huff_lengths_opt_codes(freqs, max_bits, lens, None, a, sym_ids);
     }
@@ -2075,7 +2077,7 @@ mod lz_common {
         build_huff_lengths_opt_codes(freqs, max_bits, lens, Some(codes), a, sym_ids);
     }
     /// Stack-allocated Moffat-Katajainen length-limited Huffman code-length builder (`N <= 1024`, `max_bits <= 15`).
-    #[cfg(any(feature = "deflate", feature = "brotli"))]
+    #[cfg(feature = "deflate")]
     #[inline(never)]
     pub(super) fn build_huff_lengths<const N: usize>(freqs: &[u32], max_bits: u8, lens: &mut [u8]) {
         let mut a = [0u32; N];
@@ -2083,7 +2085,7 @@ mod lz_common {
         build_huff_lengths_with_scratch(freqs, max_bits, lens, &mut a, &mut sym_ids);
     }
     /// Builds LSB-first bit-reversed canonical Huffman codes from symbol bit-lengths (`lens <= 15`).
-    #[cfg(any(feature = "deflate", feature = "brotli"))]
+    #[cfg(feature = "deflate")]
     pub(super) fn build_canonical_codes(lens: &[u8], codes: &mut [u16]) {
         let mut bl_count = [0u16; 16];
         let mut nz = [0u16; 64];
@@ -4185,23 +4187,6 @@ mod inflate {
         pub(crate) fn is_empty(&self) -> bool {
             self.pos == self.filled
         }
-        pub(crate) fn is_unallocated(&self) -> bool {
-            self.buf.is_empty()
-        }
-        pub(crate) fn push_slice(&mut self, data: &[u8]) {
-            if data.is_empty() {
-                return;
-            }
-            if self.pos == self.filled {
-                (self.pos, self.filled) = (0, 0);
-            }
-            let need = self.filled + data.len();
-            if self.buf.len() < need {
-                self.buf.resize(need.max(BUF.max(1)), 0);
-            }
-            self.buf[self.filled..need].copy_from_slice(data);
-            self.filled = need;
-        }
         pub(crate) fn buffered(&self) -> &[u8] {
             &self.buf[self.pos..self.filled]
         }
@@ -4349,6 +4334,25 @@ mod inflate {
             bail_if!(!allowed.allows(encoding) || !encoding.is_supported(), CE::UnsupportedEncoding);
             bail_if!(encoding != ContentEncoding::Identity && max_depth == 0, CE::EncodingDepthExceeded);
             Ok(Self::build(&[encoding], &DecoderPolicy { max_depth, guard_cfg: Some(guard), allowed, max_gzip_header_bytes, max_zstd_window_bytes, max_brotli_window_bytes, outer_guarded: true }))
+        }
+        pub(crate) fn from_header_outer_guarded_with_outer(content_encoding: &[u8], max_depth: usize, guard: DecompressionGuardConfig) -> Result<Option<(ContentEncoding, Self)>, CE> {
+            let policy = DecoderPolicy { guard_cfg: Some(guard), outer_guarded: true, ..DecoderPolicy::with_max_depth(max_depth) };
+            let allowed = policy.allowed.intersect(AllowedEncodings::supported());
+            if policy.max_depth <= 4 {
+                let (mut inline, mut count) = ([ContentEncoding::Identity; 4], 0usize);
+                parse_content_encoding_with(content_encoding, policy.max_depth, allowed, |enc| (inline[count], count) = (enc, count + 1))?;
+                if count == 0 {
+                    return Ok(None);
+                }
+                let outer = inline[count - 1];
+                inline[..count].reverse();
+                return Ok(Some((outer, Self::build(&inline[..count], &policy))));
+            }
+            let mut encodings = Vec::new();
+            parse_content_encoding_with(content_encoding, policy.max_depth, allowed, |enc| encodings.push(enc))?;
+            let Some(&outer) = encodings.last() else { return Ok(None) };
+            encodings.reverse();
+            Ok(Some((outer, Self::build(&encodings, &policy))))
         }
         fn from_header_inner(content_encoding: &[u8], policy: DecoderPolicy) -> Result<Self, CE> {
             let allowed = policy.allowed.intersect(AllowedEncodings::supported());
@@ -5936,27 +5940,18 @@ mod std_io {
                 self.out.resize(cap, 0);
             }
         }
-        fn with_out_buf<T>(&mut self, f: impl FnOnce(&mut W, &mut C, &mut [u8]) -> io::Result<T>) -> io::Result<T> {
-            if BUF <= 8192 && self.out.is_empty() {
-                let cap = BUF.clamp(64, 8192);
-                let mut stack_out = [0u8; 8192];
-                f(&mut self.writer, &mut self.codec, &mut stack_out[..cap])
-            } else {
-                self.ensure_out();
-                f(&mut self.writer, &mut self.codec, &mut self.out)
-            }
-        }
         fn drain_loop(&mut self, stall_kind: ErrorKind, mut step: impl FnMut(&mut C, &mut [u8]) -> Result<CodecProgress, CodecError>) -> io::Result<()> {
-            self.with_out_buf(|writer, codec, out_slice| loop {
-                let p = step(codec, out_slice).map_err(invalid_data)?;
+            self.ensure_out();
+            loop {
+                let p = step(&mut self.codec, &mut self.out).map_err(invalid_data)?;
                 if p.produced > 0 {
-                    writer.write_all(&out_slice[..p.produced])?;
+                    self.writer.write_all(&self.out[..p.produced])?;
                 }
                 if p.finished {
                     return Ok(());
                 }
                 bail_if!(p.produced == 0, io::Error::new(stall_kind, CodecError::UnexpectedEof));
-            })
+            }
         }
         /// Finalizes the codec stream (flushing all pending compressed/decoded bytes and trailers), flushes the underlying writer, and returns `W`.
         pub fn finish(mut self) -> io::Result<W> {
@@ -5970,32 +5965,50 @@ mod std_io {
             if buf.is_empty() {
                 return Ok(0);
             }
-            self.with_out_buf(|writer, codec, out_slice| loop {
-                let p = codec.process(buf, out_slice, false).map_err(invalid_data)?;
+            self.ensure_out();
+            loop {
+                let p = self.codec.process(buf, &mut self.out, false).map_err(invalid_data)?;
                 if p.produced > 0 {
-                    writer.write_all(&out_slice[..p.produced])?;
+                    self.writer.write_all(&self.out[..p.produced])?;
                 }
                 if p.consumed > 0 {
                     return Ok(p.consumed);
                 }
                 bail_if!(p.produced == 0, io::Error::new(ErrorKind::WriteZero, CodecError::AlreadyFinished));
-            })
+            }
         }
         fn write_vectored(&mut self, bufs: &[io::IoSlice<'_>]) -> io::Result<usize> {
-            let mut total = 0usize;
+            if bufs.iter().all(|b| b.is_empty()) {
+                return Ok(0);
+            }
+            self.ensure_out();
+            let (mut total, mut out_pos) = (0usize, 0usize);
             for b in bufs {
                 let mut slice: &[u8] = b;
                 while !slice.is_empty() {
-                    match self.write(slice) {
-                        Ok(0) => return Ok(total),
-                        Ok(n) => {
-                            total += n;
-                            slice = &slice[n..];
+                    match self.codec.process(slice, &mut self.out[out_pos..], false) {
+                        Ok(p) => {
+                            out_pos += p.produced;
+                            total += p.consumed;
+                            slice = &slice[p.consumed..];
+                            if out_pos == self.out.len() || (p.consumed == 0 && (p.produced > 0 || out_pos > 0)) {
+                                self.writer.write_all(&self.out[..out_pos])?;
+                                out_pos = 0;
+                            } else if p.consumed == 0 && p.produced == 0 {
+                                return if total > 0 { Ok(total) } else { Err(io::Error::new(ErrorKind::WriteZero, CodecError::AlreadyFinished)) };
+                            }
                         }
-                        Err(_) if total > 0 => return Ok(total),
-                        Err(e) => return Err(e),
+                        Err(e) => {
+                            if out_pos > 0 {
+                                self.writer.write_all(&self.out[..out_pos])?;
+                            }
+                            return if total > 0 { Ok(total) } else { Err(invalid_data(e)) };
+                        }
                     }
                 }
+            }
+            if out_pos > 0 {
+                self.writer.write_all(&self.out[..out_pos])?;
             }
             Ok(total)
         }
