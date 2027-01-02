@@ -1,5 +1,10 @@
 from RattleGenerated.Prelude use ThisTarget
 mod invariants ⦃this_target : ThisTarget⦄ where
+from Rattle.uri_range_contracts.crate.given use
+    w12_uri_pct_decode_path_into_slice-given,
+    w12_uri_authority_normalize_into_slice-given
+
+from Rattle.uri_range_contracts.crate.given use w12_f10_batch_compat_core-given, w12_f10_cache_compat_core-given, w12_f10_window_compat_core-given
 
 from Rattle.uri_range_contracts.crate.given use
     uri_host_regname_validate_kernel-given, range_suffix_bytes_parse_kernel-given,
@@ -899,4 +904,38 @@ abbrev pub range_suffix_bytes_parse_kernel {𝓁} : range_suffix_bytes_parse_ker
 range_suffix_bytes_parse_kernel = record {
   rngsuf_loop = λ now. now.i ≤ length now.spec.now;
   rngsuf_loop-measure = λ now. length now.spec - now.i;
+}
+
+abbrev pub w12_f10_batch_compat_core {𝓁} : w12_f10_batch_compat_core-given {𝓁, _}
+w12_f10_batch_compat_core = record {
+  w12_batch = λ now. (now.i ≤ length now.ops.now) × (now.used ≤ now.max_bytes) × (now.items ≤ now.max_items);
+  w12_batch-measure = λ now. length now.ops - now.i;
+}
+
+abbrev pub w12_f10_cache_compat_core {𝓁} : w12_f10_cache_compat_core-given {𝓁, _}
+w12_f10_cache_compat_core = record {
+  w12_cache = λ now. (now.i ≤ length now.ops.now) × (now.limit_bytes ≤ now.max_bytes) × (now.bytes ≤ now.limit_bytes) × (now.entries ≤ now.max_entries);
+  w12_cache-measure = λ now. length now.ops - now.i;
+}
+
+abbrev pub w12_f10_window_compat_core {𝓁} : w12_f10_window_compat_core-given {𝓁, _}
+w12_f10_window_compat_core = record {
+  w12_win = λ now. (now.i ≤ length now.ops.now) × (now.win ≤ now.max_window) × (now.items ≤ now.max_items);
+  w12_win-measure = λ now. length now.ops - now.i;
+}
+
+abbrev pub w12_uri_pct_decode_path_into_slice {𝓁} : w12_uri_pct_decode_path_into_slice-given {𝓁, _}
+w12_uri_pct_decode_path_into_slice = record {
+  w12_uri_pd = λ now. (now.i ≤ now.n) × (now.w ≤ now.olen) × (now.decoded_cnt ≤ 65535);
+  w12_uri_pd-measure = λ now. now.n - now.i;
+}
+
+abbrev pub w12_uri_authority_normalize_into_slice {𝓁} : w12_uri_authority_normalize_into_slice-given {𝓁, _}
+w12_uri_authority_normalize_into_slice = record {
+  w12_uri_ah = λ now. (now.i ≤ now.hlen) × (now.w ≤ now.olen);
+  w12_uri_ah-measure = λ now. now.hlen - now.i;
+  w12_uri_pdg = λ now. now.nd ≤ 5;
+  w12_uri_pdg-measure = λ now. 5 - now.nd;
+  w12_uri_pcp = λ now. (now.k ≤ now.nd) × (now.w ≤ now.olen);
+  w12_uri_pcp-measure = λ now. now.nd - now.k;
 }

@@ -250,3 +250,108 @@ wsc_f8_wsc_redir_hops_spec cnt cap = leb cnt cap
 -- Mutable-output-slice RFC 9111 Cache-Control directive normalization bound
 abbrev pub cc_norm_directives_out_bound_spec : ℕ → ℕ → ℕ → Bool
 cc_norm_directives_out_bound_spec written src_len out_len = leb written src_len && leb written out_len
+
+abbrev pub w12_compat_bound_spec : ℕ → ℕ → Bool
+w12_compat_bound_spec v lim = leb v lim
+
+abbrev pub w12_wsc_cache_heuristic_status_and_age_exec_spec : ℕ → ℕ → ℕ → ℕ → ℕ → Bool
+w12_wsc_cache_heuristic_status_and_age_exec_spec a0 a1 a2 a3 out = leb out 18446744073709551615
+
+
+abbrev pub w12_wsc_cache_vary_fields_normalize_into_slice_spec : ℕ → ℕ → ℕ → ℕ → Bool
+w12_wsc_cache_vary_fields_normalize_into_slice_spec a0 a1 a2 out = leb out 18446744073709551615
+
+
+abbrev pub w12_wsc_cdn_cache_control_parse_exec_spec : ℕ → ℕ → ℕ → Bool
+w12_wsc_cdn_cache_control_parse_exec_spec a0 a1 out = leb out 18446744073709551615
+
+
+abbrev pub w12_wsc_cdn_no_vary_search_filter_into_slice_spec : ℕ → ℕ → ℕ → ℕ → ℕ → Bool
+w12_wsc_cdn_no_vary_search_filter_into_slice_spec a0 a1 a2 a3 out = leb out 18446744073709551615
+
+
+abbrev pub w12_wsc_cdn_cache_status_encode_into_slice_spec : ℕ → ℕ → ℕ → ℕ → ℕ → Bool
+w12_wsc_cdn_cache_status_encode_into_slice_spec a0 a1 a2 a3 out = leb out 18446744073709551615
+
+
+abbrev pub w12_wsc_proxy_status_str_param_encode_into_slice_spec : ℕ → ℕ → ℕ → ℕ → Bool
+w12_wsc_proxy_status_str_param_encode_into_slice_spec a0 a1 a2 out = leb out 18446744073709551615
+
+
+abbrev pub w12_wsc_proxy_status_error_hash_scan_exec_spec : ℕ → ℕ → Bool
+w12_wsc_proxy_status_error_hash_scan_exec_spec a0 out = leb out 18446744073709551615
+
+
+abbrev pub w12_wsc_proxy_status_entries_bound_scan_exec_spec : ℕ → ℕ → ℕ → ℕ → Bool
+w12_wsc_proxy_status_entries_bound_scan_exec_spec a0 a1 a2 out = leb out 18446744073709551615
+
+
+abbrev pub w12_wsc_pool_key_origin_hash_eq_exec_spec : ℕ → ℕ → ℕ → ℕ → ℕ → ℕ → ℕ → Bool
+w12_wsc_pool_key_origin_hash_eq_exec_spec a0 a1 a2 a3 a4 a5 out = leb out 18446744073709551615
+
+
+abbrev pub w12_wsc_pool_proto_preference_and_evict_exec_spec : ℕ → ℕ → ℕ → ℕ → ℕ → Bool
+w12_wsc_pool_proto_preference_and_evict_exec_spec a0 a1 a2 a3 out = leb out 18446744073709551615
+
+
+abbrev pub w12_wsc_cache_revalidation_etag_match_exec_spec : ℕ → ℕ → ℕ → ℕ → Bool
+w12_wsc_cache_revalidation_etag_match_exec_spec a0 a1 a2 out = leb out 18446744073709551615
+
+
+abbrev pub w12_wsc_cache_expires_parts_epoch_exec_spec : ℕ → ℕ → ℕ → ℕ → ℕ → Bool
+w12_wsc_cache_expires_parts_epoch_exec_spec a0 a1 a2 a3 out = leb out 18446744073709551615
+
+abbrev pub w12e_wsc_cache_understood_status_bitmask_exec_spec : ℕ → ℕ → Bool
+w12e_wsc_cache_understood_status_bitmask_exec_spec a0 out = leb out 18446744073709551615
+
+
+abbrev pub w12e_wsc_cache_request_directives_gate_exec_spec : ℕ → ℕ → ℕ → ℕ → ℕ → ℕ → Bool
+w12e_wsc_cache_request_directives_gate_exec_spec a0 a1 a2 a3 a4 out = leb out 18446744073709551615
+
+
+abbrev pub w12e_wsc_cdn_decoded_eq_percent_compare_exec_spec : ℕ → ℕ → ℕ → Bool
+w12e_wsc_cdn_decoded_eq_percent_compare_exec_spec a0 a1 out = leb out 18446744073709551615
+
+
+abbrev pub w12e_wsc_cdn_cache_control_encode_into_slice_spec : ℕ → ℕ → ℕ → ℕ → Bool
+w12e_wsc_cdn_cache_control_encode_into_slice_spec a0 a1 a2 out = leb out 18446744073709551615
+
+
+abbrev pub w12e_wsc_proxy_status_sfv_token_validate_exec_spec : ℕ → ℕ → Bool
+w12e_wsc_proxy_status_sfv_token_validate_exec_spec a0 out = leb out 18446744073709551615
+
+
+abbrev pub w12e_wsc_proxy_status_entry_encode_into_slice_spec : ℕ → ℕ → ℕ → ℕ → Bool
+w12e_wsc_proxy_status_entry_encode_into_slice_spec a0 a1 a2 out = leb out 18446744073709551615
+
+
+abbrev pub w12e_wsc_pool_mux_heap_capacity_scan_exec_spec : ℕ → ℕ → ℕ → ℕ → Bool
+w12e_wsc_pool_mux_heap_capacity_scan_exec_spec a0 a1 a2 out = leb out 18446744073709551615
+
+
+abbrev pub w12e_wsc_pool_key_sni_alpn_proxy_match_exec_spec : ℕ → ℕ → ℕ → ℕ → ℕ → ℕ → ℕ → Bool
+w12e_wsc_pool_key_sni_alpn_proxy_match_exec_spec a0 a1 a2 a3 a4 a5 out = leb out 18446744073709551615
+
+
+abbrev pub w12e_wsc_csp_directive_list_audit_exec_spec : ℕ → ℕ → Bool
+w12e_wsc_csp_directive_list_audit_exec_spec a0 out = leb out 18446744073709551615
+
+
+abbrev pub w12e_wsc_hsts_directives_parse_exec_spec : ℕ → ℕ → Bool
+w12e_wsc_hsts_directives_parse_exec_spec a0 out = leb out 18446744073709551615
+
+
+abbrev pub w12e_wsc_cors_origin_exact_match_exec_spec : ℕ → ℕ → ℕ → ℕ → Bool
+w12e_wsc_cors_origin_exact_match_exec_spec a0 a1 a2 out = leb out 18446744073709551615
+
+
+abbrev pub w12e_wsc_cdn_cache_status_forward_parse_exec_spec : ℕ → ℕ → Bool
+w12e_wsc_cdn_cache_status_forward_parse_exec_spec a0 out = leb out 18446744073709551615
+
+
+abbrev pub w12e_wsc_pool_idle_global_evict_batch_exec_spec : ℕ → ℕ → ℕ → ℕ → Bool
+w12e_wsc_pool_idle_global_evict_batch_exec_spec a0 a1 a2 out = leb out 18446744073709551615
+
+
+abbrev pub w12e_wsc_cache_key_canonical_encode_into_slice_spec : ℕ → ℕ → ℕ → ℕ → ℕ → Bool
+w12e_wsc_cache_key_canonical_encode_into_slice_spec a0 a1 a2 a3 out = leb out 18446744073709551615

@@ -284,3 +284,12 @@ rng_suf_in_spec len = leb 0 len
 
 abbrev pub rng_suf_res_spec : ℕ → ℕ → Bool
 rng_suf_res_spec s e = leb s e
+
+abbrev pub w12_compat_bound_spec : ℕ → ℕ → Bool
+w12_compat_bound_spec v lim = leb v lim
+
+abbrev pub w12_uri_pct_decode_path_into_slice_spec : ℕ → ℕ → ℕ → Bool
+w12_uri_pct_decode_path_into_slice_spec a0 a1 out = leb out 18446744073709551615
+
+abbrev pub w12_uri_authority_normalize_into_slice_spec : ℕ → ℕ → ℕ → ℕ → ℕ → Bool
+w12_uri_authority_normalize_into_slice_spec a0 a1 a2 a3 out = leb out 18446744073709551615

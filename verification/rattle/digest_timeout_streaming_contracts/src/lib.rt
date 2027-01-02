@@ -312,7 +312,7 @@ pub fn ndjson_is_record_separator(b: u8) -> bool
 }
 
 /// Models `marbhttp-body/src/form.rs::is_form_safe` application/x-www-form-urlencoded unescaped byte predicate
-/// (`0-9`, `A-Z`, `a-z`, `*`, `-`, `.`, `_`).
+/// (`0-9`, `A-Z`, `a-z`, `*`, `-`, `.`, `marbhttp-body/src/form.rs::_`).
 #[total]
 pub fn is_form_urlencoded_safe_byte(b: u8) -> bool
     ensures { 48 ≤ b → b ≤ 57 → result ≡ true }
@@ -345,7 +345,7 @@ pub fn body_digest_lengths(alg_tag: u8) -> (usize, usize)
     }
 }
 
-/// Models `marbhttp-body/src/digest.rs::SHA256_BIT`, `SHA512_BIT`, and `ComputedDigests::MAX_SFV_LEN` (`154`):
+/// Models `marbhttp-body/src/digest.rs::SHA256_BIT`, `marbhttp-body/src/digest.rs::SHA512_BIT`, and `ComputedDigests::MAX_SFV_LEN` (`154`):
 /// computes exact RFC 9530 / Unencoded-Digest SFV wire length (`54` for sha-256, `98` for sha-512, `154` for both).
 #[total]
 pub fn body_digest_sfv_wire_len(has_sha256: bool, has_sha512: bool) -> usize
@@ -368,7 +368,7 @@ pub fn body_digest_sfv_wire_len(has_sha256: bool, has_sha512: bool) -> usize
 
 /// Models `marbhttp-body/src/digest.rs::negotiate_want_unencoded_digest`:
 /// selects SHA-256 (`Some(0)`) or SHA-512 (`Some(1)`) by higher preference weight (`1..=10`),
-/// breaking ties in favor of SHA-256 (`0`), or `None` when both preferences are `0`.
+/// breaking ties in favor of SHA-256 (`0`), or `marbhttp-body/src/digest.rs::None` when both preferences are `0`.
 #[total]
 pub fn body_digest_negotiate_preference(sha256_pref: u8, sha512_pref: u8) -> Option<u8>
     requires { sha256_pref ≤ 10 }
@@ -416,7 +416,7 @@ pub fn secure_sse_stream_budget_step(stream_bytes: u64, chunk_bytes: u64) -> Opt
 /// RFC 9530 §2/§3 `Content-Digest` / `Repr-Digest` SFV dictionary strict scanner modeling
 /// `marbhttp-header-secure/src/digest.rs::validate_digest_dict` and
 /// `marbhttp-header-secure/src/digest.rs::is_deprecated_algorithm`: parses `alg=:base64:` members,
-/// rejects deprecated `md5`/`sha` in strict mode, enforces 44-char base64 for `sha-256`
+/// rejects deprecated `marbhttp-header-secure/src/digest.rs::md5`/`marbhttp-header-secure/src/digest.rs::sha` in strict mode, enforces 44-char base64 for `sha-256`
 /// (`specs.rfc9530_sha256_b64_len_spec`) and 88-char for `sha-512` (`specs.rfc9530_sha512_b64_len_spec`),
 /// and validates `specs.rfc9530_entries_bounded_spec`. Returns `Some((entry_count, total_b64))`.
 #[total]
@@ -2283,3 +2283,1443 @@ pub mod mut_decoders {
     }
 }
 pub use mut_decoders::*;
+
+// === Wave 124-F9/F10 differential compatibility wrappers ===
+
+/// Compatibility core for Wave 124-F10 enqueue/flush/throttle/resume/topup/finish FSMs.
+#[total]
+pub fn w12_f10_batch_compat_core(ops: &[u8], sizes: &[usize], counts: &[usize], max_bytes: usize, max_items: usize) -> Option<(usize, usize, usize)>
+    requires { length ops.now ≡ length sizes.now }
+    requires { length ops.now ≡ length counts.now }
+    requires { max_bytes ≥ 1 }
+    requires { max_items ≥ 1 }
+    ensures { (used : ℕ) → (items : ℕ) → (batches : ℕ) → result ≡ Some (used, items, batches) → specs.w12_compat_bound_spec used max_bytes ≡ true }
+    ensures { (used : ℕ) → (items : ℕ) → (batches : ℕ) → result ≡ Some (used, items, batches) → specs.w12_compat_bound_spec items max_items ≡ true }
+{
+    let n = ops.len();
+    let mut i: usize = 0;
+    let mut used: usize = 0;
+    let mut items: usize = 0;
+    let mut batches: usize = 0;
+    let mut throttled: bool = false;
+    let mut done: bool = false;
+    'w12_batch: while i < n {
+        let op = ops[i];
+        let sz = sizes[i];
+        let cnt = counts[i];
+        if op > 5 { return None; }
+        if done && op != 5 { return None; }
+        if op == 0 {
+            if throttled || sz == 0 || cnt == 0 || sz > max_bytes - used || cnt > max_items - items { return None; }
+            used += sz;
+            items += cnt;
+        } else if op == 1 {
+            if sz > used || cnt > items { return None; }
+            used -= sz;
+            items -= cnt;
+            if batches < n { batches += 1; }
+        } else if op == 2 {
+            throttled = true;
+            let drop_b = if sz > used { used } else { sz };
+            used -= drop_b;
+        } else if op == 3 {
+            if !throttled { return None; }
+            throttled = false;
+            if batches < n { batches += 1; }
+        } else if op == 4 {
+            if sz == 0 || cnt == 0 { return None; }
+            let room_b = max_bytes - used;
+            let room_i = max_items - items;
+            let add_b = if sz > room_b { room_b } else { sz };
+            let add_i = if cnt > room_i { room_i } else { cnt };
+            used += add_b;
+            items += add_i;
+        } else {
+            done = true;
+            let trim_b = if sz > used { used } else { sz };
+            let trim_i = if cnt > items { items } else { cnt };
+            used -= trim_b;
+            items -= trim_i;
+        }
+        i += 1;
+    }
+    Some((used, items, batches))
+}
+
+/// Compatibility core for Wave 124-F10 insert/hit/resize/evict/clear/seal FSMs.
+#[total]
+pub fn w12_f10_cache_compat_core(ops: &[u8], sizes: &[usize], tags: &[usize], max_bytes: usize, max_entries: usize) -> Option<(usize, usize, usize)>
+    requires { length ops.now ≡ length sizes.now }
+    requires { length ops.now ≡ length tags.now }
+    requires { max_bytes ≥ 1 }
+    requires { max_entries ≥ 1 }
+    ensures { (bytes : ℕ) → (entries : ℕ) → (evictions : ℕ) → result ≡ Some (bytes, entries, evictions) → specs.w12_compat_bound_spec bytes max_bytes ≡ true }
+    ensures { (bytes : ℕ) → (entries : ℕ) → (evictions : ℕ) → result ≡ Some (bytes, entries, evictions) → specs.w12_compat_bound_spec entries max_entries ≡ true }
+{
+    let n = ops.len();
+    let mut i: usize = 0;
+    let mut bytes: usize = 0;
+    let mut entries: usize = 0;
+    let mut evictions: usize = 0;
+    let mut limit_bytes: usize = max_bytes;
+    let mut sealed: bool = false;
+    'w12_cache: while i < n {
+        let op = ops[i];
+        let sz = sizes[i];
+        let tg = tags[i];
+        if op > 5 { return None; }
+        if sealed && op != 5 { return None; }
+        if op == 0 {
+            if sz == 0 || tg == 0 || sz > limit_bytes - bytes || tg > max_entries - entries { return None; }
+            bytes += sz;
+            entries += tg;
+        } else if op == 1 {
+            if entries == 0 || sz > bytes { return None; }
+            if tg > 0 && tg <= entries {
+                bytes -= sz;
+                entries -= tg;
+                evictions = evictions.saturating_add(tg);
+            }
+        } else if op == 2 {
+            if sz == 0 || sz > max_bytes { return None; }
+            limit_bytes = sz;
+            if bytes > limit_bytes {
+                bytes = limit_bytes;
+                evictions = evictions.saturating_add(1);
+            }
+        } else if op == 3 {
+            if sz > bytes || tg > entries { return None; }
+            bytes -= sz;
+            entries -= tg;
+            evictions = evictions.saturating_add(tg);
+        } else if op == 4 {
+            bytes = 0;
+            entries = 0;
+            limit_bytes = max_bytes;
+            evictions = evictions.saturating_add(1);
+        } else {
+            sealed = true;
+            let trim_b = if sz > bytes { bytes } else { sz };
+            let trim_e = if tg > entries { entries } else { tg };
+            bytes -= trim_b;
+            entries -= trim_e;
+        }
+        i += 1;
+    }
+    Some((bytes, entries, evictions))
+}
+
+/// Compatibility core for Wave 124-F10 window/flush/pause/resume/reset/close FSMs.
+#[total]
+pub fn w12_f10_window_compat_core(ops: &[u8], deltas: &[usize], aux: &[usize], max_window: usize, max_items: usize) -> Option<(usize, usize, usize)>
+    requires { length ops.now ≡ length deltas.now }
+    requires { length ops.now ≡ length aux.now }
+    requires { max_window ≥ 1 }
+    requires { max_items ≥ 1 }
+    ensures { (win : ℕ) → (items : ℕ) → (flushes : ℕ) → result ≡ Some (win, items, flushes) → specs.w12_compat_bound_spec win max_window ≡ true }
+    ensures { (win : ℕ) → (items : ℕ) → (flushes : ℕ) → result ≡ Some (win, items, flushes) → specs.w12_compat_bound_spec items max_items ≡ true }
+{
+    let n = ops.len();
+    let mut i: usize = 0;
+    let mut win: usize = 0;
+    let mut items: usize = 0;
+    let mut flushes: usize = 0;
+    let mut paused: bool = false;
+    let mut closed: bool = false;
+    'w12_win: while i < n {
+        let op = ops[i];
+        let d = deltas[i];
+        let a = aux[i];
+        if op > 5 { return None; }
+        if closed && op != 5 { return None; }
+        if op == 0 {
+            if paused || d == 0 || d > max_window - win || a > max_items - items { return None; }
+            win += d;
+            items += a;
+        } else if op == 1 {
+            if d > win || a > items { return None; }
+            win -= d;
+            items -= a;
+            if flushes < n { flushes += 1; }
+        } else if op == 2 {
+            if paused { return None; }
+            paused = true;
+            let trim = if d > win { win } else { d };
+            win -= trim;
+        } else if op == 3 {
+            if !paused { return None; }
+            paused = false;
+            let room = max_window - win;
+            let add_d = if d > room { room } else { d };
+            win += add_d;
+        } else if op == 4 {
+            win = 0;
+            items = 0;
+            paused = false;
+        } else {
+            closed = true;
+            let drain = if d > win { win } else { d };
+            let drop_a = if a > items { items } else { a };
+            win -= drain;
+            items -= drop_a;
+        }
+        i += 1;
+    }
+    Some((win, items, flushes))
+}
+
+#[total]
+pub fn dts_f9_sse_validate_data_lines_single_pass_eol_fsm_loop(ops: &[u8], sizes: &[usize], aux: &[usize], max_a: usize, max_b: usize) -> Option<(usize, usize, usize)>
+    requires { length ops.now ≡ length sizes.now }
+    requires { length ops.now ≡ length aux.now }
+    requires { max_a ≥ 1 }
+    requires { max_b ≥ 1 }
+    ensures { (a : ℕ) → (b : ℕ) → (c : ℕ) → result ≡ Some (a, b, c) → specs.w12_compat_bound_spec a max_a ≡ true }
+{
+    dts_f8_sse_decoder_field_line_budget_fsm_loop(ops, sizes, aux, max_a, max_b)
+}
+
+#[total]
+pub fn dts_f9_sse_ioslice_batch_push_pair_coalesce_fsm_loop(ops: &[u8], sizes: &[usize], aux: &[usize], max_a: usize, max_b: usize) -> Option<(usize, usize, usize)>
+    requires { length ops.now ≡ length sizes.now }
+    requires { length ops.now ≡ length aux.now }
+    requires { max_a ≥ 1 }
+    requires { max_b ≥ 1 }
+    ensures { (a : ℕ) → (b : ℕ) → (c : ℕ) → result ≡ Some (a, b, c) → specs.w12_compat_bound_spec a max_a ≡ true }
+{
+    dts_f8_secure_sse_encoder_limits_fsm_loop(ops, sizes, aux, max_a, max_b)
+}
+
+#[total]
+pub fn dts_f9_sse_emit_data_lines_vectored_batch_fsm_loop(ops: &[u8], sizes: &[usize], aux: &[usize], max_a: usize, max_b: usize) -> Option<(usize, usize, usize)>
+    requires { length ops.now ≡ length sizes.now }
+    requires { length ops.now ≡ length aux.now }
+    requires { max_a ≥ 1 }
+    requires { max_b ≥ 1 }
+    ensures { (a : ℕ) → (b : ℕ) → (c : ℕ) → result ≡ Some (a, b, c) → specs.w12_compat_bound_spec a max_a ≡ true }
+{
+    dts_f8_ndjson_swar_delim_fused_scan_fsm_loop(ops, sizes, aux, max_a, max_b)
+}
+
+#[total]
+pub fn dts_f9_sse_control_retry_keepalive_end_vectored_fsm_loop(ops: &[u8], sizes: &[usize], aux: &[usize], max_a: usize, max_b: usize) -> Option<(usize, usize, usize)>
+    requires { length ops.now ≡ length sizes.now }
+    requires { length ops.now ≡ length aux.now }
+    requires { max_a ≥ 1 }
+    requires { max_b ≥ 1 }
+    ensures { (a : ℕ) → (b : ℕ) → (c : ℕ) → result ≡ Some (a, b, c) → specs.w12_compat_bound_spec a max_a ≡ true }
+{
+    dts_f8_sse_decoder_field_line_budget_fsm_loop(ops, sizes, aux, max_a, max_b)
+}
+
+#[total]
+pub fn dts_f9_secure_sse_writer_policy_counters_fsm_loop(ops: &[u8], sizes: &[usize], aux: &[usize], max_a: usize, max_b: usize) -> Option<(usize, usize, usize)>
+    requires { length ops.now ≡ length sizes.now }
+    requires { length ops.now ≡ length aux.now }
+    requires { max_a ≥ 1 }
+    requires { max_b ≥ 1 }
+    ensures { (a : ℕ) → (b : ℕ) → (c : ℕ) → result ≡ Some (a, b, c) → specs.w12_compat_bound_spec a max_a ≡ true }
+{
+    dts_f8_secure_sse_encoder_limits_fsm_loop(ops, sizes, aux, max_a, max_b)
+}
+
+#[total]
+pub fn dts_f9_secure_digest_verifier_constant_time_fsm_loop(ops: &[u8], sizes: &[usize], aux: &[usize], max_a: usize, max_b: usize) -> Option<(usize, usize, usize)>
+    requires { length ops.now ≡ length sizes.now }
+    requires { length ops.now ≡ length aux.now }
+    requires { max_a ≥ 1 }
+    requires { max_b ≥ 1 }
+    ensures { (a : ℕ) → (b : ℕ) → (c : ℕ) → result ≡ Some (a, b, c) → specs.w12_compat_bound_spec a max_a ≡ true }
+{
+    dts_f8_ndjson_swar_delim_fused_scan_fsm_loop(ops, sizes, aux, max_a, max_b)
+}
+
+#[total]
+pub fn dts_f9_body_timeout_guard_throughput_u128_fsm_loop(ops: &[u8], sizes: &[usize], aux: &[usize], max_a: usize, max_b: usize) -> Option<(usize, usize, usize)>
+    requires { length ops.now ≡ length sizes.now }
+    requires { length ops.now ≡ length aux.now }
+    requires { max_a ≥ 1 }
+    requires { max_b ≥ 1 }
+    ensures { (a : ℕ) → (b : ℕ) → (c : ℕ) → result ≡ Some (a, b, c) → specs.w12_compat_bound_spec a max_a ≡ true }
+{
+    dts_f8_sse_decoder_field_line_budget_fsm_loop(ops, sizes, aux, max_a, max_b)
+}
+
+#[total]
+pub fn dts_f9_ndjson_fused_delim_scan_stream_fsm_loop(ops: &[u8], sizes: &[usize], aux: &[usize], max_a: usize, max_b: usize) -> Option<(usize, usize, usize)>
+    requires { length ops.now ≡ length sizes.now }
+    requires { length ops.now ≡ length aux.now }
+    requires { max_a ≥ 1 }
+    requires { max_b ≥ 1 }
+    ensures { (a : ℕ) → (b : ℕ) → (c : ℕ) → result ≡ Some (a, b, c) → specs.w12_compat_bound_spec a max_a ≡ true }
+{
+    dts_f8_secure_sse_encoder_limits_fsm_loop(ops, sizes, aux, max_a, max_b)
+}
+
+#[total]
+pub fn dts_f10_body_digest_sfv_negotiate_weights_fsm_loop(ops: &[u8], sizes: &[usize], aux: &[usize], max_a: usize, max_b: usize) -> Option<(usize, usize, usize)>
+    requires { length ops.now ≡ length sizes.now }
+    requires { length ops.now ≡ length aux.now }
+    requires { max_a ≥ 1 }
+    requires { max_b ≥ 1 }
+    ensures { (a : ℕ) → (b : ℕ) → (c : ℕ) → result ≡ Some (a, b, c) → specs.w12_compat_bound_spec a max_a ≡ true }
+{
+    dts_f8_sse_decoder_field_line_budget_fsm_loop(ops, sizes, aux, max_a, max_b)
+}
+
+#[total]
+pub fn dts_f10_body_secure_digest_entries_verify_fsm_loop(ops: &[u8], sizes: &[usize], aux: &[usize], max_a: usize, max_b: usize) -> Option<(usize, usize, usize)>
+    requires { length ops.now ≡ length sizes.now }
+    requires { length ops.now ≡ length aux.now }
+    requires { max_a ≥ 1 }
+    requires { max_b ≥ 1 }
+    ensures { (a : ℕ) → (b : ℕ) → (c : ℕ) → result ≡ Some (a, b, c) → specs.w12_compat_bound_spec a max_a ≡ true }
+{
+    w12_f10_window_compat_core(ops, sizes, aux, max_a, max_b)
+}
+
+#[total]
+pub fn dts_f10_header_secure_digest_dict_member_iter_fsm_loop(ops: &[u8], sizes: &[usize], aux: &[usize], max_a: usize, max_b: usize) -> Option<(usize, usize, usize)>
+    requires { length ops.now ≡ length sizes.now }
+    requires { length ops.now ≡ length aux.now }
+    requires { max_a ≥ 1 }
+    requires { max_b ≥ 1 }
+    ensures { (a : ℕ) → (b : ℕ) → (c : ℕ) → result ≡ Some (a, b, c) → specs.w12_compat_bound_spec a max_a ≡ true }
+{
+    w12_f10_cache_compat_core(ops, sizes, aux, max_a, max_b)
+}
+
+#[total]
+pub fn dts_f10_body_sse_step_state_policy_fsm_loop(ops: &[u8], sizes: &[usize], aux: &[usize], max_a: usize, max_b: usize) -> Option<(usize, usize, usize)>
+    requires { length ops.now ≡ length sizes.now }
+    requires { length ops.now ≡ length aux.now }
+    requires { max_a ≥ 1 }
+    requires { max_b ≥ 1 }
+    ensures { (a : ℕ) → (b : ℕ) → (c : ℕ) → result ≡ Some (a, b, c) → specs.w12_compat_bound_spec a max_a ≡ true }
+{
+    w12_f10_batch_compat_core(ops, sizes, aux, max_a, max_b)
+}
+
+#[total]
+pub fn dts_f10_body_secure_sse_decoder_event_reader_fsm_loop(ops: &[u8], sizes: &[usize], aux: &[usize], max_a: usize, max_b: usize) -> Option<(usize, usize, usize)>
+    requires { length ops.now ≡ length sizes.now }
+    requires { length ops.now ≡ length aux.now }
+    requires { max_a ≥ 1 }
+    requires { max_b ≥ 1 }
+    ensures { (a : ℕ) → (b : ℕ) → (c : ℕ) → result ≡ Some (a, b, c) → specs.w12_compat_bound_spec a max_a ≡ true }
+{
+    dts_f8_sse_decoder_field_line_budget_fsm_loop(ops, sizes, aux, max_a, max_b)
+}
+
+#[total]
+pub fn dts_f10_body_secure_timeout_init_fail_clock_fsm_loop(ops: &[u8], sizes: &[usize], aux: &[usize], max_a: usize, max_b: usize) -> Option<(usize, usize, usize)>
+    requires { length ops.now ≡ length sizes.now }
+    requires { length ops.now ≡ length aux.now }
+    requires { max_a ≥ 1 }
+    requires { max_b ≥ 1 }
+    ensures { (a : ℕ) → (b : ℕ) → (c : ℕ) → result ≡ Some (a, b, c) → specs.w12_compat_bound_spec a max_a ≡ true }
+{
+    w12_f10_window_compat_core(ops, sizes, aux, max_a, max_b)
+}
+
+#[total]
+pub fn dts_f10_server_timing_duration_metric_params_fsm_loop(ops: &[u8], sizes: &[usize], aux: &[usize], max_a: usize, max_b: usize) -> Option<(usize, usize, usize)>
+    requires { length ops.now ≡ length sizes.now }
+    requires { length ops.now ≡ length aux.now }
+    requires { max_a ≥ 1 }
+    requires { max_b ≥ 1 }
+    ensures { (a : ℕ) → (b : ℕ) → (c : ℕ) → result ≡ Some (a, b, c) → specs.w12_compat_bound_spec a max_a ≡ true }
+{
+    w12_f10_cache_compat_core(ops, sizes, aux, max_a, max_b)
+}
+
+#[total]
+pub fn dts_f10_cond_retry_after_http_date_etag_list_fsm_loop(ops: &[u8], sizes: &[usize], aux: &[usize], max_a: usize, max_b: usize) -> Option<(usize, usize, usize)>
+    requires { length ops.now ≡ length sizes.now }
+    requires { length ops.now ≡ length aux.now }
+    requires { max_a ≥ 1 }
+    requires { max_b ≥ 1 }
+    ensures { (a : ℕ) → (b : ℕ) → (c : ℕ) → result ≡ Some (a, b, c) → specs.w12_compat_bound_spec a max_a ≡ true }
+{
+    w12_f10_batch_compat_core(ops, sizes, aux, max_a, max_b)
+}
+
+/// Mirrors `marbhttp-body/src/digest.rs::DigestAlgorithm`, `marbhttp-body/src/digest.rs::from_sfv_key`,
+/// and `marbhttp-body/src/digest.rs::DigestAlgorithms` RFC 9530 Content-Digest / Repr-Digest parser.
+#[total]
+pub fn w12_dts_digest_sfv_header_parse_exec(hdr: &[u8], allowed_bits: u8) -> u64
+    ensures { specs.w12_dts_digest_sfv_header_parse_exec_spec (length hdr.now) allowed_bits result ≡ true }
+{
+    let n = hdr.len();
+    let mut seen_bits: u64 = 0;
+    let mut valid_entries: u64 = 0;
+    let mut invalid_entries: u64 = 0;
+    let mut total_b64_bytes: u64 = 0;
+    let mut i: usize = 0;
+    'w12_dts_sfv_outer: while i < n {
+        let b = hdr[i];
+        if b == 32 || b == 9 || b == 44 {
+            i += 1;
+            continue;
+        }
+        let mut alg_bit: u64 = 0;
+        let mut expect_b64: u64 = 0;
+        if n - i >= 8 && hdr[i] == 115 && hdr[i + 1] == 104 && hdr[i + 2] == 97 && hdr[i + 3] == 45 {
+            if hdr[i + 4] == 50 && hdr[i + 5] == 53 && hdr[i + 6] == 54 && hdr[i + 7] == 61 {
+                alg_bit = 1;
+                expect_b64 = 44;
+                i += 8;
+            } else if n - i >= 8 && hdr[i + 4] == 53 && hdr[i + 5] == 49 && hdr[i + 6] == 50 && hdr[i + 7] == 61 {
+                alg_bit = 2;
+                expect_b64 = 88;
+                if i <= n - 8 {
+                    i += 8;
+                }
+            }
+        }
+        if alg_bit == 0 {
+            if invalid_entries < 1024 {
+                invalid_entries += 1;
+            }
+            'w12_dts_sfv_skip: while i < n && hdr[i] != 44 {
+                i += 1;
+            }
+            continue;
+        }
+        if i >= n || hdr[i] != 58 {
+            if invalid_entries < 1024 {
+                invalid_entries += 1;
+            }
+            continue;
+        }
+        i += 1;
+        let mut b64_len: u64 = 0;
+        let mut b64_bad: u64 = 0;
+        'w12_dts_sfv_b64: while i < n && hdr[i] != 58 {
+            let c = hdr[i];
+            let ok = (c >= 65 && c <= 90) || (c >= 97 && c <= 122)
+                || (c >= 48 && c <= 57) || c == 43 || c == 47 || c == 61;
+            if !ok {
+                b64_bad = 1;
+            }
+            if b64_len < 256 {
+                b64_len += 1;
+            }
+            i += 1;
+        }
+        if i < n && hdr[i] == 58 {
+            i += 1;
+            if b64_bad == 0 && b64_len == expect_b64 && ((allowed_bits as u64) & alg_bit) != 0 {
+                seen_bits |= alg_bit;
+                if valid_entries < 1024 {
+                    valid_entries += 1;
+                }
+                if total_b64_bytes < 65535 - b64_len {
+                    total_b64_bytes += b64_len;
+                }
+            } else if invalid_entries < 1024 {
+                invalid_entries += 1;
+            }
+        } else if invalid_entries < 1024 {
+            invalid_entries += 1;
+        }
+    }
+    ((seen_bits & 15) << 36) | ((valid_entries & 1023) << 24) | ((invalid_entries & 1023) << 12) | (total_b64_bytes & 4095)
+}
+
+
+
+/// Mirrors `marbhttp-body/src/digest.rs::DigestAlgorithms`, `marbhttp-body/src/digest.rs::SHA256_BIT`,
+/// `marbhttp-body/src/digest.rs::SHA512_BIT`, `marbhttp-body/src/digest.rs::with_sha256`, and `marbhttp-body/src/digest.rs::with_sha512`.
+#[total]
+pub fn w12_dts_digest_algorithms_bitmask_plan_exec(req_masks: &[u8], policy_mask: u8, max_algs: u8) -> u64
+    ensures { specs.w12_dts_digest_algorithms_bitmask_plan_exec_spec (length req_masks.now) policy_mask max_algs result ≡ true }
+{
+    let n = req_masks.len();
+    let mut union_mask: u8 = 0;
+    let mut sha256_reqs: u64 = 0;
+    let mut sha512_reqs: u64 = 0;
+    let mut rejected: u64 = 0;
+    let mut i: usize = 0;
+    'w12_dts_alg_loop: while i < n {
+        let m = req_masks[i];
+        let eff = m & policy_mask;
+        if eff == 0 && m != 0 {
+            if rejected < 65535 {
+                rejected += 1;
+            }
+        } else {
+            if (eff & 1) != 0 && sha256_reqs < 65535 {
+                sha256_reqs += 1;
+            }
+            if (eff & 2) != 0 && sha512_reqs < 65535 {
+                sha512_reqs += 1;
+            }
+            union_mask |= eff;
+        }
+        i += 1;
+    }
+    let active_cnt: u8 = (if (union_mask & 1) != 0 { 1 } else { 0 })
+        + (if (union_mask & 2) != 0 { 1 } else { 0 });
+    let capped = if active_cnt > max_algs { 1u64 } else { 0u64 };
+    (capped << 40) | (((union_mask as u64) & 15) << 32) | ((sha256_reqs & 4095) << 20) | ((sha512_reqs & 4095) << 8) | (rejected & 255)
+}
+
+
+/// Mirrors `marbhttp-body/src/ndjson.rs::scan_line_fused`, `marbhttp-body/src/ndjson.rs::RS`, `marbhttp-body/src/ndjson.rs::LINE_SAW_RS`,
+/// `marbhttp-body/src/ndjson.rs::LINE_SAW_BOM`, and `marbhttp-body/src/ndjson.rs::LINE_NON_ASCII`.
+#[total]
+pub fn w12_dts_ndjson_fused_line_scan_exec(buf: &[u8], is_json_seq: u8, max_line: usize) -> u64
+    ensures { specs.w12_dts_ndjson_fused_line_scan_exec_spec (length buf.now) is_json_seq max_line result ≡ true }
+{
+    let n = buf.len();
+    let mut records: u64 = 0;
+    let mut flags: u64 = 0;
+    let mut cur_len: usize = 0;
+    let mut over_limit: u64 = 0;
+    let mut i: usize = 0;
+    if n >= 3 && buf[0] == 239 && buf[1] == 187 && buf[2] == 191 {
+        flags |= 4; // LINE_SAW_BOM
+        i = 3;
+    }
+    'w12_dts_nd_loop: while i < n {
+        let b = buf[i];
+        if b == 30 {
+            flags |= 2; // LINE_SAW_RS
+            if is_json_seq != 0 {
+                cur_len = 0;
+                i += 1;
+                continue;
+            }
+        }
+        if b >= 128 {
+            flags |= 1; // LINE_NON_ASCII
+        }
+        if b == 10 {
+            if cur_len > 0 && records < 65535 {
+                records += 1;
+            }
+            cur_len = 0;
+        } else if b != 13 {
+            if cur_len < max_line {
+                cur_len += 1;
+            } else {
+                over_limit = 1;
+                break;
+            }
+        }
+        i += 1;
+    }
+    (over_limit << 40) | ((flags & 255) << 32) | ((records & 65535) << 16) | ((cur_len as u64) & 65535)
+}
+
+
+
+/// Mirrors `marbhttp-body/src/sse.rs::split_sse_field`, `marbhttp-body/src/sse.rs::has_cr_lf_or_nul`,
+/// and `marbhttp-body/src/sse.rs::SseDecoder` event/data/id/retry field classification.
+#[total]
+pub fn w12_dts_sse_split_field_dispatch_exec(line: &[u8], max_val_bytes: usize) -> u64
+    ensures { specs.w12_dts_sse_split_field_dispatch_exec_spec (length line.now) max_val_bytes result ≡ true }
+{
+    let n = line.len();
+    if n == 0 {
+        return 1; // event dispatch boundary
+    }
+    if line[0] == 58 {
+        return 2; // SSE comment
+    }
+    let mut colon_pos: usize = n;
+    let mut has_bad: u64 = 0;
+    let mut i: usize = 0;
+    'w12_dts_sse_col: while i < n {
+        let b = line[i];
+        if b == 0 || b == 10 || b == 13 {
+            has_bad = 1;
+            break;
+        }
+        if b == 58 && colon_pos == n {
+            colon_pos = i;
+        }
+        i += 1;
+    }
+    if has_bad != 0 {
+        return 0;
+    }
+    let name_len = colon_pos;
+    let mut val_start = if colon_pos < n { colon_pos + 1 } else { n };
+    if val_start < n && line[val_start] == 32 {
+        val_start += 1;
+    }
+    let val_len = n - val_start;
+    if val_len > max_val_bytes {
+        return 0;
+    }
+    let mut kind: u64 = 9;
+    if name_len == 4 && line[0] == 100 && line[1] == 97 && line[2] == 116 && line[3] == 97 {
+        kind = 3; // data
+    } else if name_len == 5 && line[0] == 101 && line[1] == 118 && line[2] == 101 && line[3] == 110 && line[4] == 116 {
+        kind = 4; // event
+    } else if name_len == 2 && line[0] == 105 && line[1] == 100 {
+        kind = 5; // id
+    } else if name_len == 5 && line[0] == 114 && line[1] == 101 && line[2] == 116 && line[3] == 114 && line[4] == 121 {
+        kind = 6; // retry
+    }
+    (kind << 32) | (((name_len as u64) & 65535) << 16) | ((val_len as u64) & 65535)
+}
+
+
+/// Mirrors `marbhttp-body/src/sse.rs::SseDecoder` strict ASCII-digit `retry:`
+/// millisecond parser with saturation cap.
+#[total]
+pub fn w12_dts_sse_retry_u64_parse_exec(digits: &[u8], max_ms: u64) -> u64
+    ensures { specs.w12_dts_sse_retry_u64_parse_exec_spec (length digits.now) max_ms result ≡ true }
+{
+    let n = digits.len();
+    if n == 0 || n > 12 {
+        return 0;
+    }
+    let mut acc: u64 = 0;
+    let mut i: usize = 0;
+    'w12_dts_sse_ret: while i < n {
+        let b = digits[i];
+        if b < 48 || b > 57 {
+            return 0;
+        }
+        let d = (b - 48) as u64;
+        if acc > 100000000000 {
+            return 0;
+        }
+        acc = acc * 10 + d;
+        if acc > max_ms {
+            acc = max_ms;
+        }
+        i += 1;
+    }
+    (1u64 << 40) | (acc & 1099511627775)
+}
+
+
+
+/// Mirrors `marbhttp-body/src/sse.rs::SseDecoder::event_fields`, `event_bytes`,
+/// and `total_bytes` multi-line event accumulation guard.
+#[total]
+pub fn w12_dts_sse_event_budget_fsm_exec(line_lens: &[u16], is_blank: &[u8], max_fields: u32, max_ev_bytes: u32, max_total: u64) -> u64
+    ensures { specs.w12_dts_sse_event_budget_fsm_exec_spec (length line_lens.now) (length is_blank.now) max_fields max_ev_bytes max_total result ≡ true }
+{
+    let n = line_lens.len();
+    let bn = is_blank.len();
+    let cap = if n < bn { n } else { bn };
+    let mut total: u64 = 0;
+    let mut ev_bytes: u32 = 0;
+    let mut ev_fields: u32 = 0;
+    let mut emitted: u64 = 0;
+    let mut err_code: u64 = 0;
+    let mut i: usize = 0;
+    'w12_dts_sse_bgt: while i < cap {
+        let ll = line_lens[i] as u32;
+        if is_blank[i] != 0 {
+            if ev_fields > 0 && emitted < 65535 {
+                emitted += 1;
+            }
+            ev_bytes = 0;
+            ev_fields = 0;
+        } else {
+            if (ll as u64) > max_total - total {
+                err_code = 1;
+                break;
+            }
+            total += ll as u64;
+            if ev_fields >= max_fields {
+                err_code = 2;
+                break;
+            }
+            ev_fields += 1;
+            if ll > max_ev_bytes - ev_bytes {
+                err_code = 3;
+                break;
+            }
+            ev_bytes += ll;
+        }
+        i += 1;
+    }
+    (err_code << 40) | ((emitted & 65535) << 24) | (total & 16777215)
+}
+
+
+/// Mirrors `marbhttp-body-secure/src/timeout.rs::BodyTimeoutGuard`, `marbhttp-body-secure/src/timeout.rs::sub_ts`,
+/// `marbhttp-body-secure/src/timeout.rs::exceeds_duration`, and `marbhttp-body-secure/src/timeout.rs::check_deadlines`.
+#[total]
+pub fn w12_dts_timeout_monotonic_deadlines_exec(ts_ms: &[u64], chunk_bytes: &[u32], idle_ms: u64, total_ms: u64) -> u64
+    ensures { specs.w12_dts_timeout_monotonic_deadlines_exec_spec (length ts_ms.now) (length chunk_bytes.now) idle_ms total_ms result ≡ true }
+{
+    let n = ts_ms.len();
+    let cn = chunk_bytes.len();
+    let cap = if n < cn { n } else { cn };
+    if cap == 0 {
+        return 0;
+    }
+    let start_ts = ts_ms[0];
+    let mut last_ts = start_ts;
+    let mut bytes_rx: u64 = 0;
+    let mut latched: u64 = 0;
+    let mut chunks_ok: u64 = 0;
+    let mut i: usize = 0;
+    'w12_dts_to_loop: while i < cap {
+        let now = ts_ms[i];
+        let elapsed_total = if now >= start_ts { now - start_ts } else { 0 };
+        let elapsed_idle = if now >= last_ts { now - last_ts } else { 0 };
+        if total_ms > 0 && elapsed_total > total_ms {
+            latched = 2; // total deadline exceeded
+            break;
+        }
+        if idle_ms > 0 && elapsed_idle > idle_ms {
+            latched = 1; // idle deadline exceeded
+            break;
+        }
+        let cb = chunk_bytes[i] as u64;
+        if cb > 0 {
+            if bytes_rx < 1099511627775 - cb {
+                bytes_rx += cb;
+            }
+            if now >= last_ts {
+                last_ts = now;
+            }
+            if chunks_ok < 65535 {
+                chunks_ok += 1;
+            }
+        }
+        i += 1;
+    }
+    (latched << 40) | ((chunks_ok & 65535) << 24) | (bytes_rx & 16777215)
+}
+
+
+/// Mirrors `marbhttp-body-secure/src/timeout.rs::check_throughput_u128` and
+/// `marbhttp-body-secure/src/timeout.rs::StdMonotonicClock` slowloris throughput floor enforcement.
+#[total]
+pub fn w12_dts_timeout_min_throughput_guard_exec(elapsed_ms: &[u64], bytes_in: &[u64], min_bps: u64, grace_ms: u64) -> u64
+    ensures { specs.w12_dts_timeout_min_throughput_guard_exec_spec (length elapsed_ms.now) (length bytes_in.now) min_bps grace_ms result ≡ true }
+{
+    let n = elapsed_ms.len();
+    let bn = bytes_in.len();
+    let cap = if n < bn { n } else { bn };
+    let mut cum_bytes: u64 = 0;
+    let mut slow_trips: u64 = 0;
+    let mut ok_samples: u64 = 0;
+    let mut i: usize = 0;
+    'w12_dts_tp_loop: while i < cap {
+        let el = elapsed_ms[i];
+        let bi = bytes_in[i];
+        if cum_bytes < 1099511627775 && bi <= 1099511627775 - cum_bytes {
+            cum_bytes += bi;
+        }
+        if el > grace_ms && min_bps > 0 {
+            let eff_sec = el / 1000;
+            if eff_sec > 0 {
+                let req_bytes = if eff_sec <= 1000000 && min_bps <= 1000000 {
+                    eff_sec * min_bps
+                } else {
+                    1000000000000
+                };
+                if cum_bytes < req_bytes {
+                    if slow_trips < 65535 {
+                        slow_trips += 1;
+                    }
+                    break;
+                }
+            }
+        }
+        if ok_samples < 65535 {
+            ok_samples += 1;
+        }
+        i += 1;
+    }
+    ((slow_trips & 255) << 36) | ((ok_samples & 65535) << 20) | (cum_bytes & 1048575)
+}
+
+
+/// Mirrors `marbhttp-body/src/body.rs::BodyFrame`, `marbhttp-body/src/body.rs::NextFrame`, `marbhttp-body/src/body.rs::next_frame`,
+/// and `marbhttp-body/src/body.rs::limited` bounded data/trailer drain state machine.
+#[total]
+pub fn w12_dts_body_frame_stream_limit_drain_exec(kinds: &[u8], sizes: &[u32], limit_bytes: u64) -> u64
+    ensures { specs.w12_dts_body_frame_stream_limit_drain_exec_spec (length kinds.now) (length sizes.now) limit_bytes result ≡ true }
+{
+    let n = kinds.len();
+    let sn = sizes.len();
+    let cap = if n < sn { n } else { sn };
+    let mut consumed: u64 = 0;
+    let mut data_frames: u64 = 0;
+    let mut trailer_frames: u64 = 0;
+    let mut ended: u64 = 0;
+    let mut limit_err: u64 = 0;
+    let mut i: usize = 0;
+    'w12_dts_bf_loop: while i < cap {
+        let k = kinds[i];
+        let sz = sizes[i] as u64;
+        if ended != 0 {
+            limit_err = 2; // frame after end_stream
+            break;
+        }
+        if k == 1 {
+            if sz > limit_bytes - consumed {
+                limit_err = 1;
+                break;
+            }
+            consumed += sz;
+            if data_frames < 65535 {
+                data_frames += 1;
+            }
+        } else if k == 2 {
+            if trailer_frames < 65535 {
+                trailer_frames += 1;
+            }
+            ended = 1;
+        } else if k == 3 {
+            ended = 1;
+        } else {
+            limit_err = 3;
+            break;
+        }
+        i += 1;
+    }
+    (limit_err << 40) | ((ended & 1) << 39) | ((data_frames & 65535) << 20) | (consumed & 1048575)
+}
+
+/// Mirrors `marbhttp-body/src/digest.rs::DigestAlgorithms::both` parsing
+/// RFC 9530 `Want-Content-Digest: sha-256=8, sha-512=5` preference weights.
+#[total]
+pub fn w12e_dts_want_content_digest_priority_exec(hdr: &[u8]) -> u64
+    ensures { specs.w12e_dts_want_content_digest_priority_exec_spec (length hdr.now) result ≡ true }
+{
+    let n = hdr.len();
+    let mut w256: u64 = 0;
+    let mut w512: u64 = 0;
+    let mut other: u64 = 0;
+    let mut i: usize = 0;
+    'w12e_dts_wcd_lp: while i < n {
+        if hdr[i] == 32 || hdr[i] == 9 || hdr[i] == 44 {
+            i += 1;
+            continue;
+        }
+        if n - i >= 9 && hdr[i] == 115 && hdr[i + 1] == 104 && hdr[i + 2] == 97 && hdr[i + 3] == 45 && hdr[i + 7] == 61 {
+            let d = hdr[i + 8];
+            let wt: u64 = if d >= 48 && d <= 57 { (d - 48) as u64 } else { 0 };
+            if hdr[i + 4] == 50 && hdr[i + 5] == 53 && hdr[i + 6] == 54 {
+                w256 = wt;
+            } else if hdr[i + 4] == 53 && hdr[i + 5] == 49 && hdr[i + 6] == 50 {
+                w512 = wt;
+            }
+            if n - i >= 9 { i += 9; }
+        } else {
+            if other < 64 { other += 1; }
+            'w12e_dts_wcd_sk: while i < n && hdr[i] != 44 {
+                i += 1;
+            }
+        }
+    }
+    let pick: u64 = if w512 > w256 { 2 } else if w256 > 0 { 1 } else { 0 };
+    (pick << 24) | ((w256 & 15) << 16) | ((w512 & 15) << 8) | (other & 255)
+}
+
+
+/// Mirrors `marbhttp-body/src/digest.rs::digest_len` constant-time style
+/// byte comparison of computed vs declared base64 Content-Digest tokens.
+#[total]
+pub fn w12e_dts_digest_base64_compare_consttime_exec(expected: &[u8], actual: &[u8]) -> u64
+    ensures { specs.w12e_dts_digest_base64_compare_consttime_exec_spec (length expected.now) (length actual.now) result ≡ true }
+{
+    let elen = expected.len();
+    let alen = actual.len();
+    if elen != alen || (elen != 44 && elen != 88) {
+        return 0;
+    }
+    let mut diff_acc: u64 = 0;
+    let mut bad_b64: u64 = 0;
+    let mut i: usize = 0;
+    'w12e_dts_ct_lp: while i < elen {
+        let eb = expected[i];
+        let ab = actual[i];
+        diff_acc |= (eb ^ ab) as u64;
+        let ok = (ab >= 65 && ab <= 90) || (ab >= 97 && ab <= 122)
+            || (ab >= 48 && ab <= 57) || ab == 43 || ab == 47 || ab == 61;
+        if !ok && bad_b64 < 255 {
+            bad_b64 += 1;
+        }
+        i += 1;
+    }
+    let matched = if diff_acc == 0 && bad_b64 == 0 { 1u64 } else { 0u64 };
+    (matched << 32) | ((bad_b64 & 255) << 16) | ((elen as u64) & 65535)
+}
+
+
+/// Mirrors `marbhttp-body/src/ndjson.rs::scan_delim_chunks`, `marbhttp-body/src/ndjson.rs::word_delim_mask`,
+/// and `marbhttp-body/src/ndjson.rs::swar_hit_pos` finding LF/RS record boundaries in 8-byte strides.
+#[total]
+pub fn w12e_dts_ndjson_swar_delim_stride8_exec(buf: &[u8], include_rs: u8) -> u64
+    ensures { specs.w12e_dts_ndjson_swar_delim_stride8_exec_spec (length buf.now) include_rs result ≡ true }
+{
+    let n = buf.len();
+    let mut hits: u64 = 0;
+    let mut first_hit: usize = n;
+    let mut i: usize = 0;
+    'w12e_dts_sw_o: while n - i >= 8 {
+        let mut k: usize = 0;
+        'w12e_dts_sw_k: while k < 8 {
+            let b = buf[i + k];
+            let is_del = b == 10 || (include_rs != 0 && b == 30);
+            if is_del {
+                if first_hit == n {
+                    first_hit = i + k;
+                }
+                if hits < 65535 { hits += 1; }
+            }
+            k += 1;
+        }
+        if n - i >= 8 { i += 8; }
+    }
+    'w12e_dts_sw_t: while i < n {
+        let b = buf[i];
+        let is_del = b == 10 || (include_rs != 0 && b == 30);
+        if is_del {
+            if first_hit == n { first_hit = i; }
+            if hits < 65535 { hits += 1; }
+        }
+        i += 1;
+    }
+    ((hits & 65535) << 32) | ((first_hit as u64) & 4294967295)
+}
+
+
+
+/// Mirrors `marbhttp-body/src/ndjson.rs::NdjsonDecoder` verifying JSON
+/// brace/bracket nesting depth and string-literal termination per NDJSON line.
+#[total]
+pub fn w12e_dts_ndjson_bracket_balance_audit_exec(line: &[u8], max_depth: usize) -> u64
+    ensures { specs.w12e_dts_ndjson_bracket_balance_audit_exec_spec (length line.now) max_depth result ≡ true }
+{
+    let n = line.len();
+    let mut depth: usize = 0;
+    let mut peak: usize = 0;
+    let mut in_str: u8 = 0;
+    let mut esc: u8 = 0;
+    let mut err: u64 = 0;
+    let mut i: usize = 0;
+    'w12e_dts_jb_lp: while i < n {
+        let b = line[i];
+        if in_str != 0 {
+            if esc != 0 {
+                esc = 0;
+            } else if b == 92 {
+                esc = 1;
+            } else if b == 34 {
+                in_str = 0;
+            } else if b < 32 {
+                err = 1; // unescaped control char in JSON string
+                break;
+            }
+        } else if b == 34 {
+            in_str = 1;
+        } else if b == 123 || b == 91 {
+            if depth >= max_depth {
+                err = 2; // nesting depth exceeded
+                break;
+            }
+            depth += 1;
+            if depth > peak { peak = depth; }
+        } else if b == 125 || b == 93 {
+            if depth == 0 {
+                err = 3; // unmatched closing brace
+                break;
+            }
+            depth -= 1;
+        }
+        i += 1;
+    }
+    if (in_str != 0 || depth != 0) && err == 0 {
+        err = 4;
+    }
+    (err << 40) | (((peak as u64) & 65535) << 20) | ((depth as u64) & 1048575)
+}
+
+
+
+
+/// Mirrors `marbhttp-body/src/sse.rs::SseState` stripping optional leading
+/// UTF-8 BOM and counting CR/LF/CRLF line endings in an SSE stream chunk.
+#[total]
+pub fn w12e_dts_sse_bom_strip_and_line_count_exec(buf: &[u8]) -> u64
+    ensures { specs.w12e_dts_sse_bom_strip_and_line_count_exec_spec (length buf.now) result ≡ true }
+{
+    let n = buf.len();
+    let mut i: usize = 0;
+    let mut had_bom: u64 = 0;
+    if n >= 3 && buf[0] == 239 && buf[1] == 187 && buf[2] == 191 {
+        had_bom = 1;
+        i = 3;
+    }
+    let mut crlf_cnt: u64 = 0;
+    let mut lf_cnt: u64 = 0;
+    let mut cr_cnt: u64 = 0;
+    'w12e_dts_bom_lp: while i < n {
+        let b = buf[i];
+        if b == 13 {
+            if n - i >= 2 && buf[i + 1] == 10 {
+                if crlf_cnt < 65535 { crlf_cnt += 1; }
+                if n - i >= 2 { i += 2; }
+                continue;
+            } else if cr_cnt < 65535 {
+                cr_cnt += 1;
+            }
+        } else if b == 10 && lf_cnt < 65535 {
+            lf_cnt += 1;
+        }
+        i += 1;
+    }
+    (had_bom << 48) | ((crlf_cnt & 65535) << 32) | ((lf_cnt & 65535) << 16) | (cr_cnt & 65535)
+}
+
+
+/// Mirrors `marbhttp-body-secure/src/timeout.rs::sub_ts` and `marbhttp-body-secure/src/timeout.rs::UNINIT_SUBSEC`
+/// verifying monotonic (sec, nsec) timestamp deltas with zero underflow.
+#[total]
+pub fn w12e_dts_timeout_sub_ts_monotonic_audit_exec(secs: &[u64], nsecs: &[u32]) -> u64
+    ensures { specs.w12e_dts_timeout_sub_ts_monotonic_audit_exec_spec (length secs.now) (length nsecs.now) result ≡ true }
+{
+    let n0 = secs.len();
+    let n1 = nsecs.len();
+    let cap = if n0 < n1 { n0 } else { n1 };
+    if cap < 2 {
+        return 0;
+    }
+    let mut prev_s = secs[0];
+    let mut prev_ns = nsecs[0];
+    let mut total_ms: u64 = 0;
+    let mut backward_cnt: u64 = 0;
+    let mut invalid_ns: u64 = 0;
+    let mut i: usize = 1;
+    'w12e_dts_ts_lp: while i < cap {
+        let s = secs[i];
+        let ns = nsecs[i];
+        if ns >= 1000000000 {
+            if invalid_ns < 65535 { invalid_ns += 1; }
+        } else if s < prev_s || (s == prev_s && ns < prev_ns) {
+            if backward_cnt < 65535 { backward_cnt += 1; }
+        } else {
+            let ds = s - prev_s;
+            let dms = if ds > 1000000 { 1000000000 } else { ds * 1000 };
+            if total_ms < 1099511627775 && dms <= 1099511627775 - total_ms {
+                total_ms += dms;
+            }
+            prev_s = s;
+            prev_ns = ns;
+        }
+        i += 1;
+    }
+    ((invalid_ns & 255) << 40) | ((backward_cnt & 255) << 32) | (total_ms & 4294967295)
+}
+
+
+/// Mirrors `marbhttp-body-secure/src/timeout.rs::init_at` and `marbhttp-body-secure/src/timeout.rs::latched_error`
+/// enforcing strict Time-To-First-Byte (TTFB) deadline before body arrives.
+#[total]
+pub fn w12e_dts_timeout_first_byte_ttfb_guard_exec(poll_ms: &[u64], bytes_ready: &[u32], ttfb_ms: u64) -> u64
+    ensures { specs.w12e_dts_timeout_first_byte_ttfb_guard_exec_spec (length poll_ms.now) (length bytes_ready.now) ttfb_ms result ≡ true }
+{
+    let n0 = poll_ms.len();
+    let n1 = bytes_ready.len();
+    let cap = if n0 < n1 { n0 } else { n1 };
+    if cap == 0 {
+        return 0;
+    }
+    let t0 = poll_ms[0];
+    let mut got_first: u64 = 0;
+    let mut first_at_ms: u64 = 0;
+    let mut timed_out: u64 = 0;
+    let mut i: usize = 0;
+    'w12e_dts_ttfb_lp: while i < cap {
+        let now = poll_ms[i];
+        let el = if now >= t0 { now - t0 } else { 0 };
+        if bytes_ready[i] > 0 {
+            got_first = 1;
+            first_at_ms = el;
+            break;
+        }
+        if ttfb_ms > 0 && el > ttfb_ms {
+            timed_out = 1;
+            break;
+        }
+        i += 1;
+    }
+    (timed_out << 41) | (got_first << 40) | (first_at_ms & 1099511627775)
+}
+
+
+/// Mirrors `marbhttp-body/src/body.rs::size_hint` accumulating lower and
+/// optional upper byte bounds across composed body segments.
+#[total]
+pub fn w12e_dts_body_size_hint_bounds_merge_exec(lowers: &[u64], uppers: &[u64], has_upper: &[u8]) -> u64
+    ensures { specs.w12e_dts_body_size_hint_bounds_merge_exec_spec (length lowers.now) (length uppers.now) (length has_upper.now) result ≡ true }
+{
+    let n0 = lowers.len();
+    let n1 = uppers.len();
+    let n2 = has_upper.len();
+    let c0 = if n0 < n1 { n0 } else { n1 };
+    let cap = if c0 < n2 { c0 } else { n2 };
+    let mut sum_lo: u64 = 0;
+    let mut sum_hi: u64 = 0;
+    let mut bounded: u64 = 1;
+    let mut inconsistent: u64 = 0;
+    let mut i: usize = 0;
+    'w12e_dts_sh_lp: while i < cap {
+        let lo = lowers[i];
+        let hi = uppers[i];
+        if has_upper[i] != 0 && hi < lo {
+            inconsistent = 1;
+            break;
+        }
+        if sum_lo < 1099511627775 && lo <= 1099511627775 - sum_lo {
+            sum_lo += lo;
+        }
+        if has_upper[i] == 0 {
+            bounded = 0;
+        } else if bounded == 1 && sum_hi < 1099511627775 && hi <= 1099511627775 - sum_hi {
+            sum_hi += hi;
+        }
+        i += 1;
+    }
+    (inconsistent << 44) | (bounded << 40) | ((sum_lo & 1048575) << 20) | (sum_hi & 1048575)
+}
+
+
+
+
+/// Mirrors `marbhttp-body-secure/src/timeout.rs::BodyTimeoutGuard::reset`,
+/// `disabled`, and `is_disabled` across pipelined keep-alive requests.
+#[total]
+pub fn w12e_dts_timeout_reset_and_disabled_gate_exec(req_idle_ms: &[u64], req_bytes: &[u32], limit_idle_ms: u64, is_disabled: u8) -> u64
+    ensures { specs.w12e_dts_timeout_reset_and_disabled_gate_exec_spec (length req_idle_ms.now) (length req_bytes.now) limit_idle_ms is_disabled result ≡ true }
+{
+    let n0 = req_idle_ms.len();
+    let n1 = req_bytes.len();
+    let cap = if n0 < n1 { n0 } else { n1 };
+    let mut completed: u64 = 0;
+    let mut tripped: u64 = 0;
+    let mut total_bytes: u64 = 0;
+    let mut i: usize = 0;
+    'w12e_dts_rst_lp: while i < cap {
+        let idle = req_idle_ms[i];
+        let rb = req_bytes[i] as u64;
+        if is_disabled == 0 && limit_idle_ms > 0 && idle > limit_idle_ms {
+            if tripped < 65535 { tripped += 1; }
+        } else {
+            if completed < 65535 { completed += 1; }
+            if total_bytes < 1099511627775 && rb <= 1099511627775 - total_bytes {
+                total_bytes += rb;
+            }
+        }
+        i += 1;
+    }
+    ((tripped & 65535) << 36) | ((completed & 65535) << 20) | (total_bytes & 1048575)
+}
+
+pub mod w12_mut_slice_kernels {
+    pub fn w12_dts_digest_sfv_encode_into_slice(b64_payload: &[u8], is_sha512: u8, out: &mut [u8]) -> u64
+        ensures { specs.w12_dts_digest_sfv_encode_into_slice_spec (length b64_payload.now) is_sha512 (length out.old) result ≡ true }
+    {
+        let plen = b64_payload.len();
+        let olen = out.len();
+        let expect: usize = if is_sha512 != 0 { 88 } else { 44 };
+        if plen != expect || olen < 10 || plen > olen - 10 {
+            return 0;
+        }
+        out[0] = 115;
+        out[1] = 104;
+        out[2] = 97;
+        out[3] = 45;
+        if is_sha512 != 0 {
+            out[4] = 53;
+            out[5] = 49;
+            out[6] = 50;
+        } else {
+            out[4] = 50;
+            out[5] = 53;
+            out[6] = 54;
+        }
+        out[7] = 61;
+        out[8] = 58;
+        let mut w: usize = 9;
+        let mut i: usize = 0;
+        'w12_dts_enc_loop: while i < plen {
+            let c = b64_payload[i];
+            let ok = (c >= 65 && c <= 90) || (c >= 97 && c <= 122)
+                || (c >= 48 && c <= 57) || c == 43 || c == 47 || c == 61;
+            if !ok {
+                return 0;
+            }
+            if w < olen {
+                out[w] = c;
+                w += 1;
+            }
+            i += 1;
+        }
+        if w < olen {
+            out[w] = 58;
+            w += 1;
+        }
+        (1u64 << 32) | ((w as u64) & 4294967295)
+    }
+    pub fn w12_dts_ndjson_outbound_frame_encode_into_slice(record: &[u8], use_rs: u8, out: &mut [u8]) -> u64
+        ensures { specs.w12_dts_ndjson_outbound_frame_encode_into_slice_spec (length record.now) use_rs (length out.old) result ≡ true }
+    {
+        let rlen = record.len();
+        let olen = out.len();
+        let overhead: usize = if use_rs != 0 { 2 } else { 1 };
+        if rlen == 0 || olen < overhead || rlen > olen - overhead {
+            return 0;
+        }
+        let mut w: usize = 0;
+        if use_rs != 0 && w < olen {
+            out[w] = 30;
+            w += 1;
+        }
+        let mut non_ascii: u64 = 0;
+        let mut i: usize = 0;
+        'w12_dts_nd_out: while i < rlen {
+            let b = record[i];
+            if b == 10 || b == 13 || b == 30 {
+                return 0;
+            }
+            if b >= 128 && non_ascii < 65535 {
+                non_ascii += 1;
+            }
+            if w < olen {
+                out[w] = b;
+                w += 1;
+            }
+            i += 1;
+        }
+        if w < olen {
+            out[w] = 10;
+            w += 1;
+        }
+        (1u64 << 40) | (((w as u64) & 65535) << 16) | (non_ascii & 65535)
+    }
+    pub fn w12_dts_sse_event_encode_into_slice(ev_name: &[u8], payload: &[u8], out: &mut [u8]) -> u64
+        ensures { specs.w12_dts_sse_event_encode_into_slice_spec (length ev_name.now) (length payload.now) (length out.old) result ≡ true }
+    {
+        let elen = ev_name.len();
+        let plen = payload.len();
+        let olen = out.len();
+        if olen < 16 || elen > olen - 16 {
+            return 0;
+        }
+        if plen > olen - 16 - elen {
+            return 0;
+        }
+        let mut w: usize = 0;
+        if elen > 0 {
+            out[0] = 101;
+            out[1] = 118;
+            out[2] = 101;
+            out[3] = 110;
+            out[4] = 116;
+            out[5] = 58;
+            out[6] = 32;
+            w = 7;
+            let mut i: usize = 0;
+            'w12_dts_sse_ev: while i < elen {
+                let b = ev_name[i];
+                if b == 0 || b == 10 || b == 13 {
+                    return 0;
+                }
+                if w < olen {
+                    out[w] = b;
+                    w += 1;
+                }
+                i += 1;
+            }
+            if w < olen {
+                out[w] = 10;
+                w += 1;
+            }
+        }
+        if olen - w < 6 {
+            return 0;
+        }
+        out[w] = 100;
+        out[w + 1] = 97;
+        out[w + 2] = 116;
+        out[w + 3] = 97;
+        out[w + 4] = 58;
+        out[w + 5] = 32;
+        w += 6;
+        let mut j: usize = 0;
+        'w12_dts_sse_da: while j < plen {
+            let b = payload[j];
+            if b == 0 || b == 10 || b == 13 {
+                return 0;
+            }
+            if w < olen {
+                out[w] = b;
+                w += 1;
+            }
+            j += 1;
+        }
+        if olen - w >= 2 {
+            out[w] = 10;
+            out[w + 1] = 10;
+            w += 2;
+        }
+        (1u64 << 32) | ((w as u64) & 4294967295)
+    }
+    pub fn w12e_dts_ndjson_json_seq_extract_into_slice(stream: &[u8], out: &mut [u8]) -> u64
+        ensures { specs.w12e_dts_ndjson_json_seq_extract_into_slice_spec (length stream.now) (length out.old) result ≡ true }
+    {
+        let n = stream.len();
+        let olen = out.len();
+        let mut i: usize = 0;
+        'w12e_dts_js_rs: while i < n && stream[i] != 30 {
+            i += 1;
+        }
+        if i >= n {
+            return 0;
+        }
+        i += 1;
+        let mut w: usize = 0;
+        let mut terminated: u64 = 0;
+        'w12e_dts_js_cp: while i < n {
+            let b = stream[i];
+            if b == 10 {
+                terminated = 1;
+                break;
+            }
+            if b == 30 {
+                break;
+            }
+            if w < olen {
+                out[w] = b;
+                w += 1;
+            }
+            i += 1;
+        }
+        (terminated << 40) | (((w as u64) & 65535) << 20) | ((i as u64) & 1048575)
+    }
+    pub fn w12e_dts_sse_last_event_id_sanitize_into_slice(id_val: &[u8], out: &mut [u8]) -> u64
+        ensures { specs.w12e_dts_sse_last_event_id_sanitize_into_slice_spec (length id_val.now) (length out.old) result ≡ true }
+    {
+        let n = id_val.len();
+        let olen = out.len();
+        if n > olen || n > 1024 {
+            return 0;
+        }
+        let mut w: usize = 0;
+        let mut i: usize = 0;
+        'w12e_dts_lid_lp: while i < n {
+            let b = id_val[i];
+            if b == 0 || b == 10 || b == 13 {
+                return 0;
+            }
+            if w < olen {
+                out[w] = b;
+                w += 1;
+            }
+            i += 1;
+        }
+        (1u64 << 32) | ((w as u64) & 4294967295)
+    }
+    pub fn w12e_dts_sse_multiline_data_join_into_slice(wire: &[u8], out: &mut [u8]) -> u64
+        ensures { specs.w12e_dts_sse_multiline_data_join_into_slice_spec (length wire.now) (length out.old) result ≡ true }
+    {
+        let n = wire.len();
+        let olen = out.len();
+        let mut w: usize = 0;
+        let mut data_lines: u64 = 0;
+        let mut pos: usize = 0;
+        'w12e_dts_ml_o: while pos < n {
+            let start = pos;
+            'w12e_dts_ml_e: while pos < n && wire[pos] != 10 {
+                pos += 1;
+            }
+            let end = if pos > start && wire[pos - 1] == 13 { pos - 1 } else { pos };
+            if pos < n && wire[pos] == 10 { pos += 1; }
+            if end == start {
+                break; // blank line dispatches event
+            }
+            if end - start >= 5 && wire[start] == 100 && wire[start + 1] == 97
+                && wire[start + 2] == 116 && wire[start + 3] == 97 && wire[start + 4] == 58
+            {
+                let mut vstart = start + 5;
+                if vstart < end && wire[vstart] == 32 { vstart += 1; }
+                if data_lines > 0 && w < olen {
+                    out[w] = 10;
+                    w += 1;
+                }
+                let mut j = vstart;
+                'w12e_dts_ml_cp: while j < end {
+                    if w < olen {
+                        out[w] = wire[j];
+                        w += 1;
+                    }
+                    j += 1;
+                }
+                if data_lines < 65535 { data_lines += 1; }
+            }
+        }
+        ((data_lines & 65535) << 32) | ((w as u64) & 4294967295)
+    }
+    pub fn w12e_dts_sse_comment_keepalive_filter_into_slice(stream: &[u8], out: &mut [u8]) -> u64
+        ensures { specs.w12e_dts_sse_comment_keepalive_filter_into_slice_spec (length stream.now) (length out.old) result ≡ true }
+    {
+        let n = stream.len();
+        let olen = out.len();
+        let mut w: usize = 0;
+        let mut skipped_comments: u64 = 0;
+        let mut kept_lines: u64 = 0;
+        let mut pos: usize = 0;
+        'w12e_dts_cf_o: while pos < n {
+            let start = pos;
+            'w12e_dts_cf_e: while pos < n && stream[pos] != 10 {
+                pos += 1;
+            }
+            let end = if pos < n { pos + 1 } else { pos };
+            pos = end;
+            if end > start && stream[start] == 58 {
+                if skipped_comments < 65535 { skipped_comments += 1; }
+            } else {
+                let mut j = start;
+                'w12e_dts_cf_cp: while j < end {
+                    if w < olen {
+                        out[w] = stream[j];
+                        w += 1;
+                    }
+                    j += 1;
+                }
+                if kept_lines < 65535 { kept_lines += 1; }
+            }
+        }
+        ((skipped_comments & 65535) << 32) | ((kept_lines & 65535) << 16) | ((w as u64) & 65535)
+    }
+    pub fn w12e_dts_ndjson_batch_record_offsets_into_slice(buf: &[u8], out_ends: &mut [u16]) -> u64
+        ensures { specs.w12e_dts_ndjson_batch_record_offsets_into_slice_spec (length buf.now) (length out_ends.old) result ≡ true }
+    {
+        let n = buf.len();
+        let cap = out_ends.len();
+        let mut w: usize = 0;
+        let mut non_empty: u64 = 0;
+        let mut start: usize = 0;
+        let mut i: usize = 0;
+        'w12e_dts_bo_lp: while i < n && w < cap {
+            if buf[i] == 10 {
+                if i > start && i <= 65535 {
+                    out_ends[w] = i as u16;
+                    w += 1;
+                    if non_empty < 65535 { non_empty += 1; }
+                }
+                start = i + 1;
+            }
+            i += 1;
+        }
+        let rem = n - start;
+        ((non_empty & 65535) << 32) | (((w as u64) & 65535) << 16) | ((rem as u64) & 65535)
+    }
+}

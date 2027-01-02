@@ -2,6 +2,15 @@ from RattleGenerated.Prelude use ThisTarget
 mod invariants ⦃this_target : ThisTarget⦄ where
 
 from Rattle.body_codecs_lz77_contracts.crate.given use
+    w12_zstd_block_header_pack_into-given, w12_zstd_literals_header_encode_into-given,
+    w12_zstd_skippable_frame_encode_into-given, w12_zstd_xxh64_digest_fold_kernel-given,
+    w12_brotli_uncompressed_metablock_encode_into-given, w12_brotli_dict_transform_apply_into-given,
+    w12_deflate_stored_block_encode_into-given, w12_gzip_header_trailer_encode_into-given,
+    w12_adler32_rolling_update_kernel-given
+
+from Rattle.body_codecs_lz77_contracts.crate.given use w12_f10_batch_compat_core-given, w12_f10_cache_compat_core-given, w12_f10_window_compat_core-given
+
+from Rattle.body_codecs_lz77_contracts.crate.given use
     zstd_fcs_field_decode_kernel-given, deflate_dyn_header_counts_kernel-given,
     zstd_window_exponent_scan_kernel-given, brotli_distance_extra_bits_kernel-given,
     deflate_huffman_max_depth_kernel-given, gzip_fextra_subfields_walk_kernel-given,
@@ -2179,4 +2188,86 @@ abbrev pub deflate_dyn_header_counts_kernel {𝓁} : deflate_dyn_header_counts_k
 deflate_dyn_header_counts_kernel = record {
   ddhc_loop = λ now. now.pos ≤ length now.triples.now;
   ddhc_loop-measure = λ now. length now.triples - now.pos;
+}
+
+abbrev pub w12_f10_batch_compat_core {𝓁} : w12_f10_batch_compat_core-given {𝓁, _}
+w12_f10_batch_compat_core = record {
+  w12_batch = λ now. (now.i ≤ length now.ops.now) × (now.used ≤ now.max_bytes) × (now.items ≤ now.max_items);
+  w12_batch-measure = λ now. length now.ops - now.i;
+}
+
+abbrev pub w12_f10_cache_compat_core {𝓁} : w12_f10_cache_compat_core-given {𝓁, _}
+w12_f10_cache_compat_core = record {
+  w12_cache = λ now. (now.i ≤ length now.ops.now) × (now.limit_bytes ≤ now.max_bytes) × (now.bytes ≤ now.limit_bytes) × (now.entries ≤ now.max_entries);
+  w12_cache-measure = λ now. length now.ops - now.i;
+}
+
+abbrev pub w12_f10_window_compat_core {𝓁} : w12_f10_window_compat_core-given {𝓁, _}
+w12_f10_window_compat_core = record {
+  w12_win = λ now. (now.i ≤ length now.ops.now) × (now.win ≤ now.max_window) × (now.items ≤ now.max_items);
+  w12_win-measure = λ now. length now.ops - now.i;
+}
+
+abbrev pub w12_zstd_block_header_pack_into {𝓁} : w12_zstd_block_header_pack_into-given {𝓁, _}
+w12_zstd_block_header_pack_into = record {
+  w12_zbh_cp = λ now. (now.i ≤ length now.payload.now) × (now.pos ≤ length now.out.old);
+  w12_zbh_cp-measure = λ now. length now.payload - now.i;
+}
+
+abbrev pub w12_zstd_literals_header_encode_into {𝓁} : w12_zstd_literals_header_encode_into-given {𝓁, _}
+w12_zstd_literals_header_encode_into = record {
+  w12_zlit_cp = λ now. (now.i ≤ length now.lits.now) × (now.pos ≤ length now.out.old);
+  w12_zlit_cp-measure = λ now. length now.lits - now.i;
+}
+
+abbrev pub w12_zstd_skippable_frame_encode_into {𝓁} : w12_zstd_skippable_frame_encode_into-given {𝓁, _}
+w12_zstd_skippable_frame_encode_into = record {
+  w12_zskip_cp = λ now. (now.i ≤ length now.user_data.now) × (now.pos ≤ length now.out.old);
+  w12_zskip_cp-measure = λ now. length now.user_data - now.i;
+}
+
+abbrev pub w12_zstd_xxh64_digest_fold_kernel {𝓁} : w12_zstd_xxh64_digest_fold_kernel-given {𝓁, _}
+w12_zstd_xxh64_digest_fold_kernel = record {
+  w12_xxh_lane = λ now. now.i ≤ length now.data.now;
+  w12_xxh_lane-measure = λ now. length now.data - now.i;
+  w12_xxh_tail = λ now. now.i ≤ length now.data.now;
+  w12_xxh_tail-measure = λ now. length now.data - now.i;
+}
+
+abbrev pub w12_brotli_uncompressed_metablock_encode_into {𝓁} : w12_brotli_uncompressed_metablock_encode_into-given {𝓁, _}
+w12_brotli_uncompressed_metablock_encode_into = record {
+  w12_brm_cp = λ now. (now.i ≤ length now.src.now) × (now.pos ≤ length now.out.old);
+  w12_brm_cp-measure = λ now. length now.src - now.i;
+}
+
+abbrev pub w12_brotli_dict_transform_apply_into {𝓁} : w12_brotli_dict_transform_apply_into-given {𝓁, _}
+w12_brotli_dict_transform_apply_into = record {
+  w12_brx_pre = λ now. (now.i ≤ length now.prefix.now) × (now.pos ≤ length now.out.old);
+  w12_brx_pre-measure = λ now. length now.prefix - now.i;
+  w12_brx_word = λ now. (now.j ≤ now.end_idx) × (now.pos ≤ length now.out.old);
+  w12_brx_word-measure = λ now. now.end_idx - now.j;
+  w12_brx_suf = λ now. (now.k ≤ length now.suffix.now) × (now.pos ≤ length now.out.old);
+  w12_brx_suf-measure = λ now. length now.suffix - now.k;
+}
+
+abbrev pub w12_deflate_stored_block_encode_into {𝓁} : w12_deflate_stored_block_encode_into-given {𝓁, _}
+w12_deflate_stored_block_encode_into = record {
+  w12_def_blk = λ now. (now.src_pos ≤ length now.src.now) × (now.out_pos ≤ length now.out.old);
+  w12_def_blk-measure = λ now. length now.src - now.src_pos;
+  w12_def_cp = λ now. (now.k ≤ now.chunk_len) × (now.out_pos ≤ length now.out.old);
+  w12_def_cp-measure = λ now. now.chunk_len - now.k;
+}
+
+abbrev pub w12_gzip_header_trailer_encode_into {𝓁} : w12_gzip_header_trailer_encode_into-given {𝓁, _}
+w12_gzip_header_trailer_encode_into = record {
+  w12_gz_name = λ now. (now.ni ≤ length now.fname.now) × (now.pos ≤ length now.out.old);
+  w12_gz_name-measure = λ now. length now.fname - now.ni;
+  w12_gz_body = λ now. (now.bi ≤ length now.body.now) × (now.pos ≤ length now.out.old);
+  w12_gz_body-measure = λ now. length now.body - now.bi;
+}
+
+abbrev pub w12_adler32_rolling_update_kernel {𝓁} : w12_adler32_rolling_update_kernel-given {𝓁, _}
+w12_adler32_rolling_update_kernel = record {
+  w12_adl_lp = λ now. (now.i ≤ length now.data.now) × (now.s1 < 65521) × (now.s2 < 65521);
+  w12_adl_lp-measure = λ now. length now.data - now.i;
 }

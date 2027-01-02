@@ -2,6 +2,55 @@ from RattleGenerated.Prelude use ThisTarget
 mod invariants ⦃this_target : ThisTarget⦄ where
 
 from Rattle.h3_transport_quic_contracts.crate.given use
+    w12_quic_path_migration_state_fsm_kernel-given,
+    w12_quic_bbr_pacing_gain_fsm_kernel-given
+
+from Rattle.h3_transport_quic_contracts.crate.given use
+    w12_quic_transport_params_block_decode_kernel-given,
+    w12_quic_cubic_congestion_epoch_kernel-given,
+    w12_quic_pn_space_ack_eliciting_tracker_kernel-given,
+    w12_quic_coalesced_datagram_split_kernel-given,
+    w12_h3_transport_frame_batch_encode_into-given
+
+from Rattle.h3_transport_quic_contracts.crate.given use
+    w12_quic_path_challenge_response_encode_into-given,
+    w12_quic_stream_frame_encode_into-given,
+    w12_quic_packet_threshold_loss_detect_kernel-given,
+    w12_quic_pacing_burst_token_bucket_kernel-given,
+    w12_quic_crypto_frame_reassembly_bounds_kernel-given,
+    w12_quic_ecn_counts_monotonic_validate_kernel-given
+
+from Rattle.h3_transport_quic_contracts.crate.given use
+    w12_quic_short_header_encode_into-given,
+    w12_quic_version_neg_packet_encode_into-given,
+    w12_quic_flow_control_credit_ledger_kernel-given,
+    w12_quic_stream_id_quota_ledger_kernel-given,
+    w12_quic_cid_rotation_pool_kernel-given,
+    w12_quic_pmtud_probe_fsm_kernel-given,
+    w12_quic_key_phase_update_tracker_kernel-given,
+    w12_quic_frame_stream_scan_kernel-given,
+    w12_h3_transport_out_err_retry_kernel-given,
+    w12_qlog_json_seq_header_encode_into-given,
+    w12_quic_alpn_h3_negotiate_kernel-given
+
+from Rattle.h3_transport_quic_contracts.crate.given use
+    w12_quic_long_header_encode_into-given,
+    w12_quic_conn_close_frame_encode_into-given,
+    w12_quic_anti_amplification_budget_kernel-given,
+    w12_quic_stateless_reset_verify_kernel-given,
+    w12_quic_transport_param_tlv_encode_into-given,
+    w12_quic_ack_ranges_validate_kernel-given,
+    w12_quic_rtt_pto_backoff_kernel-given,
+    w12_quic_newreno_cwnd_state_kernel-given,
+    w12_h3_transport_prio_flush_schedule_kernel-given,
+    w12_h3_qpack_decoder_buf_ring_into-given,
+    w12_qlog_json_escape_into-given,
+    w12_qlog_json_seq_record_encode_into-given,
+    w12_qlog_hot_cold_stats_fold_kernel-given
+
+from Rattle.h3_transport_quic_contracts.crate.given use w12_f10_batch_compat_core-given, w12_f10_cache_compat_core-given, w12_f10_window_compat_core-given
+
+from Rattle.h3_transport_quic_contracts.crate.given use
     quic_short_header_key_phase_kernel-given, quic_max_data_monotonic_kernel-given,
     quic_new_cid_retire_check_kernel-given, quic_crypto_frame_reassembly_bound_kernel-given,
     quic_path_challenge_response_match_kernel-given,
@@ -754,4 +803,252 @@ abbrev pub quic_path_challenge_response_match_kernel {𝓁} : quic_path_challeng
 quic_path_challenge_response_match_kernel = record {
   qtpcr_loop = λ now. now.i ≤ 8;
   qtpcr_loop-measure = λ now. 8 - now.i;
+}
+
+abbrev pub w12_f10_batch_compat_core {𝓁} : w12_f10_batch_compat_core-given {𝓁, _}
+w12_f10_batch_compat_core = record {
+  w12_batch = λ now. (now.i ≤ length now.ops.now) × (now.used ≤ now.max_bytes) × (now.items ≤ now.max_items);
+  w12_batch-measure = λ now. length now.ops - now.i;
+}
+
+abbrev pub w12_f10_cache_compat_core {𝓁} : w12_f10_cache_compat_core-given {𝓁, _}
+w12_f10_cache_compat_core = record {
+  w12_cache = λ now. (now.i ≤ length now.ops.now) × (now.limit_bytes ≤ now.max_bytes) × (now.bytes ≤ now.limit_bytes) × (now.entries ≤ now.max_entries);
+  w12_cache-measure = λ now. length now.ops - now.i;
+}
+
+abbrev pub w12_f10_window_compat_core {𝓁} : w12_f10_window_compat_core-given {𝓁, _}
+w12_f10_window_compat_core = record {
+  w12_win = λ now. (now.i ≤ length now.ops.now) × (now.win ≤ now.max_window) × (now.items ≤ now.max_items);
+  w12_win-measure = λ now. length now.ops - now.i;
+}
+
+abbrev pub w12_quic_long_header_encode_into {𝓁} : w12_quic_long_header_encode_into-given {𝓁, _}
+w12_quic_long_header_encode_into = record {
+  w12_qlh_d = λ now. (now.i ≤ length now.dcid.now) × (now.pos ≤ length now.out.old);
+  w12_qlh_d-measure = λ now. length now.dcid - now.i;
+  w12_qlh_s = λ now. (now.j ≤ length now.scid.now) × (now.pos ≤ length now.out.old);
+  w12_qlh_s-measure = λ now. length now.scid - now.j;
+}
+
+abbrev pub w12_quic_conn_close_frame_encode_into {𝓁} : w12_quic_conn_close_frame_encode_into-given {𝓁, _}
+w12_quic_conn_close_frame_encode_into = record {
+  w12_qcc_cp = λ now. (now.i ≤ length now.reason.now) × (now.pos ≤ length now.out.old);
+  w12_qcc_cp-measure = λ now. length now.reason - now.i;
+}
+
+abbrev pub w12_quic_anti_amplification_budget_kernel {𝓁} : w12_quic_anti_amplification_budget_kernel-given {𝓁, _}
+w12_quic_anti_amplification_budget_kernel = record {
+  w12_qamp_lp = λ now. now.i ≤ length now.ops.now;
+  w12_qamp_lp-measure = λ now. length now.ops - now.i;
+}
+
+abbrev pub w12_quic_stateless_reset_verify_kernel {𝓁} : w12_quic_stateless_reset_verify_kernel-given {𝓁, _}
+w12_quic_stateless_reset_verify_kernel = record {
+  w12_qsr_lp = λ now. now.i ≤ 16;
+  w12_qsr_lp-measure = λ now. 16 - now.i;
+}
+
+abbrev pub w12_quic_transport_param_tlv_encode_into {𝓁} : w12_quic_transport_param_tlv_encode_into-given {𝓁, _}
+w12_quic_transport_param_tlv_encode_into = record {
+  w12_qtp_cp = λ now. (now.i ≤ length now.val.now) × (now.pos ≤ length now.out.old);
+  w12_qtp_cp-measure = λ now. length now.val - now.i;
+}
+
+abbrev pub w12_quic_ack_ranges_validate_kernel {𝓁} : w12_quic_ack_ranges_validate_kernel-given {𝓁, _}
+w12_quic_ack_ranges_validate_kernel = record {
+  w12_qack_lp = λ now. now.i ≤ length now.gaps.now;
+  w12_qack_lp-measure = λ now. length now.gaps - now.i;
+}
+
+abbrev pub w12_quic_rtt_pto_backoff_kernel {𝓁} : w12_quic_rtt_pto_backoff_kernel-given {𝓁, _}
+w12_quic_rtt_pto_backoff_kernel = record {
+  w12_qrtt_lp = λ now. now.i ≤ length now.samples_us.now;
+  w12_qrtt_lp-measure = λ now. length now.samples_us - now.i;
+}
+
+abbrev pub w12_quic_newreno_cwnd_state_kernel {𝓁} : w12_quic_newreno_cwnd_state_kernel-given {𝓁, _}
+w12_quic_newreno_cwnd_state_kernel = record {
+  w12_qcwnd_lp = λ now. (now.i ≤ length now.events.now) × (now.cwnd ≤ now.max_cwnd);
+  w12_qcwnd_lp-measure = λ now. length now.events - now.i;
+}
+
+abbrev pub w12_h3_transport_prio_flush_schedule_kernel {𝓁} : w12_h3_transport_prio_flush_schedule_kernel-given {𝓁, _}
+w12_h3_transport_prio_flush_schedule_kernel = record {
+  w12_h3p_lp = λ now. (now.i ≤ length now.urgencies.now) × (now.sent ≤ now.budget);
+  w12_h3p_lp-measure = λ now. length now.urgencies - now.i;
+}
+
+abbrev pub w12_h3_qpack_decoder_buf_ring_into {𝓁} : w12_h3_qpack_decoder_buf_ring_into-given {𝓁, _}
+w12_h3_qpack_decoder_buf_ring_into = record {
+  w12_qdb_cp = λ now. (now.i ≤ length now.instr.now) × (now.pos ≤ length now.dst.old);
+  w12_qdb_cp-measure = λ now. length now.instr - now.i;
+}
+
+abbrev pub w12_qlog_json_escape_into {𝓁} : w12_qlog_json_escape_into-given {𝓁, _}
+w12_qlog_json_escape_into = record {
+  w12_qje_lp = λ now. (now.i ≤ length now.src.now) × (now.pos ≤ length now.out.old);
+  w12_qje_lp-measure = λ now. length now.src - now.i;
+}
+
+abbrev pub w12_qlog_json_seq_record_encode_into {𝓁} : w12_qlog_json_seq_record_encode_into-given {𝓁, _}
+w12_qlog_json_seq_record_encode_into = record {
+  w12_qjs_cp = λ now. (now.i ≤ length now.json_body.now) × (now.pos ≤ length now.out.old);
+  w12_qjs_cp-measure = λ now. length now.json_body - now.i;
+}
+
+abbrev pub w12_qlog_hot_cold_stats_fold_kernel {𝓁} : w12_qlog_hot_cold_stats_fold_kernel-given {𝓁, _}
+w12_qlog_hot_cold_stats_fold_kernel = record {
+  w12_qst_lp = λ now. now.i ≤ length now.event_kinds.now;
+  w12_qst_lp-measure = λ now. length now.event_kinds - now.i;
+}
+
+abbrev pub w12_quic_short_header_encode_into {𝓁} : w12_quic_short_header_encode_into-given {𝓁, _}
+w12_quic_short_header_encode_into = record {
+  w12_qsh_cp = λ now. (now.i ≤ length now.dcid.now) × (now.pos ≤ length now.out.old);
+  w12_qsh_cp-measure = λ now. length now.dcid - now.i;
+}
+
+abbrev pub w12_quic_version_neg_packet_encode_into {𝓁} : w12_quic_version_neg_packet_encode_into-given {𝓁, _}
+w12_quic_version_neg_packet_encode_into = record {
+  w12_qvn_d = λ now. (now.i ≤ length now.dcid.now) × (now.pos ≤ length now.out.old);
+  w12_qvn_d-measure = λ now. length now.dcid - now.i;
+  w12_qvn_s = λ now. (now.j ≤ length now.scid.now) × (now.pos ≤ length now.out.old);
+  w12_qvn_s-measure = λ now. length now.scid - now.j;
+  w12_qvn_v = λ now. (now.k ≤ length now.versions.now) × (now.pos ≤ length now.out.old);
+  w12_qvn_v-measure = λ now. length now.versions - now.k;
+}
+
+abbrev pub w12_quic_flow_control_credit_ledger_kernel {𝓁} : w12_quic_flow_control_credit_ledger_kernel-given {𝓁, _}
+w12_quic_flow_control_credit_ledger_kernel = record {
+  w12_qfc_lp = λ now. (now.i ≤ length now.ops.now) × (now.used ≤ now.max_data);
+  w12_qfc_lp-measure = λ now. length now.ops - now.i;
+}
+
+abbrev pub w12_quic_stream_id_quota_ledger_kernel {𝓁} : w12_quic_stream_id_quota_ledger_kernel-given {𝓁, _}
+w12_quic_stream_id_quota_ledger_kernel = record {
+  w12_qsid_lp = λ now. (now.i ≤ length now.stream_ids.now) × (now.opened ≤ now.max_streams);
+  w12_qsid_lp-measure = λ now. length now.stream_ids - now.i;
+}
+
+abbrev pub w12_quic_cid_rotation_pool_kernel {𝓁} : w12_quic_cid_rotation_pool_kernel-given {𝓁, _}
+w12_quic_cid_rotation_pool_kernel = record {
+  w12_qcid_lp = λ now. (now.i ≤ length now.ops.now) × (now.active ≤ now.active_limit);
+  w12_qcid_lp-measure = λ now. length now.ops - now.i;
+}
+
+abbrev pub w12_quic_pmtud_probe_fsm_kernel {𝓁} : w12_quic_pmtud_probe_fsm_kernel-given {𝓁, _}
+w12_quic_pmtud_probe_fsm_kernel = record {
+  w12_qpm_lp = λ now. (now.i ≤ length now.outcomes.now) × (1200 ≤ now.cur_mtu) × (now.cur_mtu ≤ now.max_mtu);
+  w12_qpm_lp-measure = λ now. length now.outcomes - now.i;
+}
+
+abbrev pub w12_quic_key_phase_update_tracker_kernel {𝓁} : w12_quic_key_phase_update_tracker_kernel-given {𝓁, _}
+w12_quic_key_phase_update_tracker_kernel = record {
+  w12_qkp_lp = λ now. now.i ≤ length now.phases.now;
+  w12_qkp_lp-measure = λ now. length now.phases - now.i;
+}
+
+abbrev pub w12_quic_frame_stream_scan_kernel {𝓁} : w12_quic_frame_stream_scan_kernel-given {𝓁, _}
+w12_quic_frame_stream_scan_kernel = record {
+  w12_qfs_lp = λ now. now.pos ≤ length now.wire.now;
+  w12_qfs_lp-measure = λ now. length now.wire - now.pos;
+}
+
+abbrev pub w12_h3_transport_out_err_retry_kernel {𝓁} : w12_h3_transport_out_err_retry_kernel-given {𝓁, _}
+w12_h3_transport_out_err_retry_kernel = record {
+  w12_qtx_lp = λ now. (now.i ≤ length now.statuses.now) × (now.retries ≤ now.max_retries);
+  w12_qtx_lp-measure = λ now. length now.statuses - now.i;
+}
+
+abbrev pub w12_qlog_json_seq_header_encode_into {𝓁} : w12_qlog_json_seq_header_encode_into-given {𝓁, _}
+w12_qlog_json_seq_header_encode_into = record {
+  w12_qlh_cp = λ now. (now.i ≤ length now.title.now) × (now.pos ≤ length now.out.old);
+  w12_qlh_cp-measure = λ now. length now.title - now.i;
+}
+
+abbrev pub w12_quic_alpn_h3_negotiate_kernel {𝓁} : w12_quic_alpn_h3_negotiate_kernel-given {𝓁, _}
+w12_quic_alpn_h3_negotiate_kernel = record {
+  w12_qal_lp = λ now. now.pos ≤ length now.wire.now;
+  w12_qal_lp-measure = λ now. length now.wire - now.pos;
+}
+
+abbrev pub w12_quic_path_challenge_response_encode_into {𝓁} : w12_quic_path_challenge_response_encode_into-given {𝓁, _}
+w12_quic_path_challenge_response_encode_into = record {
+  w12_qpc_cp = λ now. (now.i ≤ 8) × (now.pos ≤ length now.out.old);
+  w12_qpc_cp-measure = λ now. 8 - now.i;
+}
+
+abbrev pub w12_quic_stream_frame_encode_into {𝓁} : w12_quic_stream_frame_encode_into-given {𝓁, _}
+w12_quic_stream_frame_encode_into = record {
+  w12_qsf_cp = λ now. (now.i ≤ length now.data.now) × (now.pos ≤ length now.out.old);
+  w12_qsf_cp-measure = λ now. length now.data - now.i;
+}
+
+abbrev pub w12_quic_packet_threshold_loss_detect_kernel {𝓁} : w12_quic_packet_threshold_loss_detect_kernel-given {𝓁, _}
+w12_quic_packet_threshold_loss_detect_kernel = record {
+  w12_qld_lp = λ now. (now.i ≤ length now.sent_pns.now) × (now.lost ≤ length now.sent_pns.now);
+  w12_qld_lp-measure = λ now. length now.sent_pns - now.i;
+}
+
+abbrev pub w12_quic_pacing_burst_token_bucket_kernel {𝓁} : w12_quic_pacing_burst_token_bucket_kernel-given {𝓁, _}
+w12_quic_pacing_burst_token_bucket_kernel = record {
+  w12_qpb_lp = λ now. (now.i ≤ length now.pkt_sizes.now) × (now.tokens ≤ now.max_burst);
+  w12_qpb_lp-measure = λ now. length now.pkt_sizes - now.i;
+}
+
+abbrev pub w12_quic_crypto_frame_reassembly_bounds_kernel {𝓁} : w12_quic_crypto_frame_reassembly_bounds_kernel-given {𝓁, _}
+w12_quic_crypto_frame_reassembly_bounds_kernel = record {
+  w12_qcr_lp = λ now. (now.i ≤ length now.offs.now) × (now.contig ≤ now.max_buf);
+  w12_qcr_lp-measure = λ now. length now.offs - now.i;
+}
+
+abbrev pub w12_quic_ecn_counts_monotonic_validate_kernel {𝓁} : w12_quic_ecn_counts_monotonic_validate_kernel-given {𝓁, _}
+w12_quic_ecn_counts_monotonic_validate_kernel = record {
+  w12_qec_lp = λ now. now.i ≤ length now.ect0.now;
+  w12_qec_lp-measure = λ now. length now.ect0 - now.i;
+}
+
+abbrev pub w12_quic_transport_params_block_decode_kernel {𝓁} : w12_quic_transport_params_block_decode_kernel-given {𝓁, _}
+w12_quic_transport_params_block_decode_kernel = record {
+  w12_qtpd_lp = λ now. now.pos ≤ length now.wire.now;
+  w12_qtpd_lp-measure = λ now. length now.wire - now.pos;
+}
+
+abbrev pub w12_quic_cubic_congestion_epoch_kernel {𝓁} : w12_quic_cubic_congestion_epoch_kernel-given {𝓁, _}
+w12_quic_cubic_congestion_epoch_kernel = record {
+  w12_qcub_lp = λ now. (now.i ≤ length now.ops.now) × (now.cwnd ≤ now.max_cwnd);
+  w12_qcub_lp-measure = λ now. length now.ops - now.i;
+}
+
+abbrev pub w12_quic_pn_space_ack_eliciting_tracker_kernel {𝓁} : w12_quic_pn_space_ack_eliciting_tracker_kernel-given {𝓁, _}
+w12_quic_pn_space_ack_eliciting_tracker_kernel = record {
+  w12_qpns_lp = λ now. now.i ≤ length now.spaces.now;
+  w12_qpns_lp-measure = λ now. length now.spaces - now.i;
+}
+
+abbrev pub w12_quic_coalesced_datagram_split_kernel {𝓁} : w12_quic_coalesced_datagram_split_kernel-given {𝓁, _}
+w12_quic_coalesced_datagram_split_kernel = record {
+  w12_qcds_lp = λ now. now.pos ≤ length now.dgram.now;
+  w12_qcds_lp-measure = λ now. length now.dgram - now.pos;
+}
+
+abbrev pub w12_h3_transport_frame_batch_encode_into {𝓁} : w12_h3_transport_frame_batch_encode_into-given {𝓁, _}
+w12_h3_transport_frame_batch_encode_into = record {
+  w12_h3fb_o = λ now. (now.i ≤ length now.ftypes.now) × (now.pos ≤ length now.out.old);
+  w12_h3fb_o-measure = λ now. length now.ftypes - now.i;
+  w12_h3fb_c = λ now. (now.k ≤ now.flen) × (now.pos ≤ length now.out.old);
+  w12_h3fb_c-measure = λ now. now.flen - now.k;
+}
+
+abbrev pub w12_quic_path_migration_state_fsm_kernel {𝓁} : w12_quic_path_migration_state_fsm_kernel-given {𝓁, _}
+w12_quic_path_migration_state_fsm_kernel = record {
+  w12_qmig_lp = λ now. (now.i ≤ length now.ops.now) × (now.migrations ≤ length now.ops.now);
+  w12_qmig_lp-measure = λ now. length now.ops - now.i;
+}
+
+abbrev pub w12_quic_bbr_pacing_gain_fsm_kernel {𝓁} : w12_quic_bbr_pacing_gain_fsm_kernel-given {𝓁, _}
+w12_quic_bbr_pacing_gain_fsm_kernel = record {
+  w12_qbbr_lp = λ now. (now.i ≤ length now.delivered.now) × (now.cwnd ≤ now.max_cwnd);
+  w12_qbbr_lp-measure = λ now. length now.delivered - now.i;
 }

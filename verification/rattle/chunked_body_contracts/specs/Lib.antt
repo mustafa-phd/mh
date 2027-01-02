@@ -276,3 +276,108 @@ ch_ip_cap_spec cap = leb 0 cap
 
 abbrev pub ch_ip_res_spec : ℕ → ℕ → ℕ → ℕ → Bool
 ch_ip_res_spec tot len cnt cap = leb tot len && leb cnt cap
+
+abbrev pub w12_compat_bound_spec : ℕ → ℕ → Bool
+w12_compat_bound_spec v lim = leb v lim
+
+abbrev pub w12_chk_chunk_header_hex_encode_into_slice_spec : ℕ → ℕ → ℕ → Bool
+w12_chk_chunk_header_hex_encode_into_slice_spec a0 a1 out = leb out 18446744073709551615
+
+
+abbrev pub w12_chk_chunk_size_and_ext_strict_parse_exec_spec : ℕ → ℕ → ℕ → Bool
+w12_chk_chunk_size_and_ext_strict_parse_exec_spec a0 a1 out = leb out 18446744073709551615
+
+
+abbrev pub w12_chk_chunked_wire_copy_deframe_into_slice_spec : ℕ → ℕ → ℕ → ℕ → ℕ → Bool
+w12_chk_chunked_wire_copy_deframe_into_slice_spec a0 a1 a2 a3 out = leb out 18446744073709551615
+
+
+abbrev pub w12_chk_multi_chunk_stream_offsets_scan_exec_spec : ℕ → ℕ → ℕ → Bool
+w12_chk_multi_chunk_stream_offsets_scan_exec_spec a0 a1 out = leb out 18446744073709551615
+
+
+abbrev pub w12_chk_trailer_section_parse_and_cap_exec_spec : ℕ → ℕ → ℕ → ℕ → Bool
+w12_chk_trailer_section_parse_and_cap_exec_spec a0 a1 a2 out = leb out 18446744073709551615
+
+
+abbrev pub w12_chk_trailer_encode_into_slice_spec : ℕ → ℕ → ℕ → ℕ → Bool
+w12_chk_trailer_encode_into_slice_spec a0 a1 a2 out = leb out 18446744073709551615
+
+
+abbrev pub w12_chk_fixed_cl_remaining_drain_fsm_exec_spec : ℕ → ℕ → ℕ → Bool
+w12_chk_fixed_cl_remaining_drain_fsm_exec_spec a0 a1 out = leb out 18446744073709551615
+
+
+abbrev pub w12_chk_chunk_ext_quoted_val_scan_exec_spec : ℕ → ℕ → ℕ → Bool
+w12_chk_chunk_ext_quoted_val_scan_exec_spec a0 a1 out = leb out 18446744073709551615
+
+
+abbrev pub w12_chk_body_coalesce_small_chunks_into_slice_spec : ℕ → ℕ → ℕ → ℕ → ℕ → Bool
+w12_chk_body_coalesce_small_chunks_into_slice_spec a0 a1 a2 a3 out = leb out 18446744073709551615
+
+
+abbrev pub w12_chk_body_limited_window_budget_exec_spec : ℕ → ℕ → ℕ → ℕ → ℕ → Bool
+w12_chk_body_limited_window_budget_exec_spec a0 a1 a2 a3 out = leb out 18446744073709551615
+
+
+abbrev pub w12_chk_chunk_zero_terminator_verify_exec_spec : ℕ → ℕ → Bool
+w12_chk_chunk_zero_terminator_verify_exec_spec a0 out = leb out 18446744073709551615
+
+
+abbrev pub w12_chk_chunk_frame_complete_encode_into_slice_spec : ℕ → ℕ → ℕ → Bool
+w12_chk_chunk_frame_complete_encode_into_slice_spec a0 a1 out = leb out 18446744073709551615
+
+abbrev pub w12f_chk_chunk_size_overflow_hex_guard_exec_spec : ℕ → ℕ → Bool
+w12f_chk_chunk_size_overflow_hex_guard_exec_spec a0 out = leb out 18446744073709551615
+
+
+abbrev pub w12f_chk_body_ring_drain_plan_exec_spec : ℕ → ℕ → ℕ → ℕ → Bool
+w12f_chk_body_ring_drain_plan_exec_spec a0 a1 a2 out = leb out 18446744073709551615
+
+
+abbrev pub w12f_chk_final_zero_chunk_encode_into_slice_spec : ℕ → ℕ → ℕ → Bool
+w12f_chk_final_zero_chunk_encode_into_slice_spec a0 a1 out = leb out 18446744073709551615
+
+
+abbrev pub w12f_chk_trailer_header_declared_match_exec_spec : ℕ → ℕ → ℕ → Bool
+w12f_chk_trailer_header_declared_match_exec_spec a0 a1 out = leb out 18446744073709551615
+
+
+abbrev pub w12f_chk_body_backpressure_watermark_fsm_exec_spec : ℕ → ℕ → ℕ → ℕ → ℕ → Bool
+w12f_chk_body_backpressure_watermark_fsm_exec_spec a0 a1 a2 a3 out = leb out 18446744073709551615
+
+
+abbrev pub w12f_chk_chunk_split_mtu_plan_exec_spec : ℕ → ℕ → ℕ → Bool
+w12f_chk_chunk_split_mtu_plan_exec_spec a0 a1 out = leb out 18446744073709551615
+
+
+abbrev pub w12f_chk_partial_crlf_state_carry_exec_spec : ℕ → ℕ → ℕ → Bool
+w12f_chk_partial_crlf_state_carry_exec_spec a0 a1 out = leb out 18446744073709551615
+
+
+abbrev pub w12f_chk_body_xor_checksum_slice_exec_spec : ℕ → ℕ → ℕ → Bool
+w12f_chk_body_xor_checksum_slice_exec_spec a0 a1 out = leb out 18446744073709551615
+
+
+abbrev pub w12f_chk_body_empty_frame_skip_exec_spec : ℕ → ℕ → ℕ → Bool
+w12f_chk_body_empty_frame_skip_exec_spec a0 a1 out = leb out 18446744073709551615
+
+
+abbrev pub w12f_chk_chunk_ext_name_val_strip_into_slice_spec : ℕ → ℕ → ℕ → Bool
+w12f_chk_chunk_ext_name_val_strip_into_slice_spec a0 a1 out = leb out 18446744073709551615
+
+
+abbrev pub w12f_chk_eof_close_delimited_drain_exec_spec : ℕ → ℕ → ℕ → ℕ → Bool
+w12f_chk_eof_close_delimited_drain_exec_spec a0 a1 a2 out = leb out 18446744073709551615
+
+
+abbrev pub w12f_chk_body_error_latch_sticky_fsm_exec_spec : ℕ → ℕ → Bool
+w12f_chk_body_error_latch_sticky_fsm_exec_spec a0 out = leb out 18446744073709551615
+
+
+abbrev pub w12f_chk_chunk_scatter_iovec_plan_exec_spec : ℕ → ℕ → ℕ → Bool
+w12f_chk_chunk_scatter_iovec_plan_exec_spec a0 a1 out = leb out 18446744073709551615
+
+
+abbrev pub w12f_chk_trailer_fold_lowercase_into_slice_spec : ℕ → ℕ → ℕ → Bool
+w12f_chk_trailer_fold_lowercase_into_slice_spec a0 a1 out = leb out 18446744073709551615

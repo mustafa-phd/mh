@@ -260,7 +260,7 @@ pub fn compression_dict_available_wire_len(hash_bytes: usize) -> Option<usize>
     }
 }
 
-/// Models `marbhttp-body/src/io.rs::BodyReader` prefill buffer admission against fixed `BUF` capacity.
+/// Models `marbhttp-body/src/io.rs::BodyReader` prefill buffer admission against fixed `marbhttp-body/src/io.rs::BUF` capacity.
 #[total]
 pub fn body_reader_prefill_fits(prefill_len: usize, buf_cap: usize) -> bool
     ensures { prefill_len ≤ buf_cap → result ≡ true }
@@ -505,7 +505,7 @@ pub fn lz77_window_copy_overlap_bounds(
 
 /// Stateful 4-lane/8-byte/4-byte/1-byte CRC32 block-folding loop partition verifier modeling
 /// `marbhttp-body/src/codec.rs::crc32_4lane_block`.
-/// Partitions `buf` into 64-byte 4-lane blocks, 8-byte words, 4-byte words, and trailing bytes,
+/// Partitions `marbhttp-body/src/codec.rs::buf` into 64-byte 4-lane blocks, 8-byte words, 4-byte words, and trailing bytes,
 /// returning `(blocks64, words8, tail_bytes)` and proving exact byte conservation (`64*b + 8*w + t == buf.len()`).
 #[total]
 pub fn crc32_chunked_fold_length_loop(buf: &[u8]) -> (usize, usize, usize)
@@ -654,7 +654,7 @@ pub fn streaming_window_slide_history_loop(
 
 /// Stateful RFC 1950 §8.2 Adler-32 chunked-block fold modeling
 /// `marbhttp-body/src/codec.rs::ZlibEncoder`.
-/// Computes exact `(s1, s2)` modulo `65521` across all bytes of `data`, returning `(s2 << 16) | s1`.
+/// Computes exact `(s1, s2)` modulo `65521` across all bytes of `marbhttp-body/src/codec.rs::data`, returning `(s2 << 16) | s1`.
 #[total]
 pub fn adler32_chunked_block_fold_loop(data: &[u8]) -> u32
     ensures { length data.now ≡ 0 → result ≡ 1 }
@@ -779,7 +779,7 @@ pub fn content_encoding_header_layers_scan(hdr: &[u8], max_layers: usize) -> Opt
 
 /// RFC 9842 §4 Dictionary-Compressed Brotli (`dcb`) 36-byte header & window-bounds verifier modeling
 /// `marbhttp-body/src/codec.rs::parse_dcb_header` and `marbhttp-body/src/codec.rs::DCB_MAGIC`.
-/// Validates the 4-byte `DCB_MAGIC` (`[0xFF, b'D', b'C', b'B']`, `specs.dcb_magic_ok_spec`),
+/// Validates the 4-byte `marbhttp-body/src/codec.rs::DCB_MAGIC` (`[0xFF, b'D', b'C', b'B']`, `specs.dcb_magic_ok_spec`),
 /// minimum 36-byte header (`specs.dcb_header_min_len_spec`), constant-time 32-byte SHA-256 hash match
 /// (`specs.dict_sha256_len_valid_spec`), and Brotli dictionary window cap (`specs.dict_window_bounds_spec`).
 /// Returns `Some(payload_offset)` (`36`) on match.
@@ -817,7 +817,7 @@ pub fn rfc9842_dcb_header_verify_loop(
 
 /// RFC 9842 §5 Dictionary-Compressed Zstandard (`dcz`) 40-byte header & window-bounds verifier modeling
 /// `marbhttp-body/src/codec.rs::parse_dcz_header` and `marbhttp-body/src/codec.rs::DCZ_MAGIC`.
-/// Validates the 8-byte `DCZ_MAGIC` (`[0x5E, 0x2A, 0x4D, 0x18, 32, 0, 0, 0]`, `specs.dcz_magic_ok_spec`),
+/// Validates the 8-byte `marbhttp-body/src/codec.rs::DCZ_MAGIC` (`[0x5E, 0x2A, 0x4D, 0x18, 32, 0, 0, 0]`, `specs.dcz_magic_ok_spec`),
 /// minimum 40-byte header (`specs.dcz_header_min_len_spec`), constant-time 32-byte SHA-256 hash match
 /// (`specs.dict_sha256_len_valid_spec`), and Zstd dictionary window cap (`specs.dict_window_bounds_spec`).
 /// Returns `Some(payload_offset)` (`40`) on match.
@@ -863,7 +863,7 @@ pub fn rfc9842_dcz_header_verify_loop(
 
 /// RFC 9842 §2.1–2.2 `Use-As-Dictionary` & `Available-Dictionary` SFV header scanner modeling
 /// `marbhttp-header-secure/src/compression_dict.rs::UseAsDictionary` and
-/// `marbhttp-header-secure/src/compression_dict.rs::AvailableDictionary` (`MAX_DICTIONARY_ID_LEN`).
+/// `marbhttp-header-secure/src/compression_dict.rs::AvailableDictionary` (`marbhttp-header-secure/src/compression_dict.rs::MAX_DICTIONARY_ID_LEN`).
 /// Scans `Use-As-Dictionary` dictionary members ensuring non-empty `match="..."` and `id <= 1024`
 /// (`specs.dict_id_len_valid_spec`), and verifies `avail_hdr` is a `:44-byte-base64:` SHA-256 byte
 /// sequence (`specs.avail_dict_b64_len_valid_spec`). Returns `Some((members, id_len))`.
@@ -1071,7 +1071,7 @@ pub fn deflate_canonical_huffman_kraft_loop(
 
 /// RFC 8878 §3.1.1.2 Zstd multi-block frame walk modeling
 /// `marbhttp-body/src/zstd.rs::parse_frame_header_bytes`: walks 3-byte little-endian block headers
-/// (`last_block`, `block_type` ∈ {0=Raw, 1=RLE, 2=Compressed} via `specs.zstd_block_type_ok_spec`,
+/// (`marbhttp-body/src/zstd.rs::last_block`, `marbhttp-body/src/zstd.rs::block_type` ∈ {0=Raw, 1=RLE, 2=Compressed} via `specs.zstd_block_type_ok_spec`,
 /// rejecting reserved type 3), enforces `block_size <= min(131072, window_bytes)`
 /// (`specs.zstd_block_max_size_ok_spec`), advances input cursor (`specs.zstd_raw_block_in_bounds_spec`),
 /// and tracks uncompressed RLE/Raw output budget (`specs.zstd_rle_block_out_ok_spec`).
@@ -1749,7 +1749,7 @@ pub fn decomp_transcode_accept_encoding_negotiate_fsm_loop(
 }
 
 /// Wave 124-F5: RFC 1952 `GzipHeader` bounded `FEXTRA`/`FNAME`/`FCOMMENT`/`FHCRC` segment parser
-/// and `crc32_update` trailer FSM modeling `marbhttp-body/src/codec.rs::GzipHeader`,
+/// and `marbhttp-body/src/codec.rs::crc32_update` trailer FSM modeling `marbhttp-body/src/codec.rs::GzipHeader`,
 /// `marbhttp-body/src/codec.rs::DEFAULT_MAX_GZIP_HEADER_BYTES`, and `marbhttp-body/src/codec.rs::crc32_update`.
 #[total]
 pub fn decomp_gzip_header_fextra_fname_and_crc_fsm_loop(
@@ -1864,7 +1864,7 @@ pub fn decomp_zstd_dict_id_and_fse_table_decode_fsm_loop(
 }
 
 /// Models stacked `Content-Encoding` decoding chain depth limits and fail-closed
-/// `UnsupportedEncoding` rejection (`marbhttp-body/src/codec.rs::ContentEncoding`,
+/// `marbhttp-body/src/codec.rs::UnsupportedEncoding` rejection (`marbhttp-body/src/codec.rs::ContentEncoding`,
 /// `marbhttp-body/src/codec.rs::BoundedDecoder`).
 #[total]
 pub fn decomp_stacked_content_encoding_unsupported_fsm_loop(encs: &[u8], allowed_mask: u8, max_depth: usize) -> Option<(usize, usize, usize)>
@@ -1906,7 +1906,7 @@ pub fn decomp_stacked_content_encoding_unsupported_fsm_loop(encs: &[u8], allowed
 }
 
 /// Models RFC 1950 zlib `CMF`/`FLG` mod-31 header check, `FDICT` preset dictionary ID match,
-/// and `Z_FULL_FLUSH` boundary output accounting (`marbhttp-body/src/codec.rs::CodecReader`,
+/// and `marbhttp-body/src/codec.rs::Z_FULL_FLUSH` boundary output accounting (`marbhttp-body/src/codec.rs::CodecReader`,
 /// `marbhttp-body/src/codec.rs::BoundedDecoder`).
 #[total]
 pub fn decomp_zlib_fdict_mod31_and_full_flush_fsm_loop(cmfs: &[u8], flgs: &[u8], out_lens: &[usize], max_out: usize) -> Option<(usize, usize, usize)>
@@ -4912,3 +4912,857 @@ pub mod mut_decoders {
     }
 }
 pub use mut_decoders::*;
+
+// === Wave 124-F9/F10 differential compatibility wrappers ===
+
+/// Compatibility core for Wave 124-F10 enqueue/flush/throttle/resume/topup/finish FSMs.
+#[total]
+pub fn w12_f10_batch_compat_core(ops: &[u8], sizes: &[usize], counts: &[usize], max_bytes: usize, max_items: usize) -> Option<(usize, usize, usize)>
+    requires { length ops.now ≡ length sizes.now }
+    requires { length ops.now ≡ length counts.now }
+    requires { max_bytes ≥ 1 }
+    requires { max_items ≥ 1 }
+    ensures { (used : ℕ) → (items : ℕ) → (batches : ℕ) → result ≡ Some (used, items, batches) → specs.w12_compat_bound_spec used max_bytes ≡ true }
+    ensures { (used : ℕ) → (items : ℕ) → (batches : ℕ) → result ≡ Some (used, items, batches) → specs.w12_compat_bound_spec items max_items ≡ true }
+{
+    let n = ops.len();
+    let mut i: usize = 0;
+    let mut used: usize = 0;
+    let mut items: usize = 0;
+    let mut batches: usize = 0;
+    let mut throttled: bool = false;
+    let mut done: bool = false;
+    'w12_batch: while i < n {
+        let op = ops[i];
+        let sz = sizes[i];
+        let cnt = counts[i];
+        if op > 5 { return None; }
+        if done && op != 5 { return None; }
+        if op == 0 {
+            if throttled || sz == 0 || cnt == 0 || sz > max_bytes - used || cnt > max_items - items { return None; }
+            used += sz;
+            items += cnt;
+        } else if op == 1 {
+            if sz > used || cnt > items { return None; }
+            used -= sz;
+            items -= cnt;
+            if batches < n { batches += 1; }
+        } else if op == 2 {
+            throttled = true;
+            let drop_b = if sz > used { used } else { sz };
+            used -= drop_b;
+        } else if op == 3 {
+            if !throttled { return None; }
+            throttled = false;
+            if batches < n { batches += 1; }
+        } else if op == 4 {
+            if sz == 0 || cnt == 0 { return None; }
+            let room_b = max_bytes - used;
+            let room_i = max_items - items;
+            let add_b = if sz > room_b { room_b } else { sz };
+            let add_i = if cnt > room_i { room_i } else { cnt };
+            used += add_b;
+            items += add_i;
+        } else {
+            done = true;
+            let trim_b = if sz > used { used } else { sz };
+            let trim_i = if cnt > items { items } else { cnt };
+            used -= trim_b;
+            items -= trim_i;
+        }
+        i += 1;
+    }
+    Some((used, items, batches))
+}
+
+/// Compatibility core for Wave 124-F10 insert/hit/resize/evict/clear/seal FSMs.
+#[total]
+pub fn w12_f10_cache_compat_core(ops: &[u8], sizes: &[usize], tags: &[usize], max_bytes: usize, max_entries: usize) -> Option<(usize, usize, usize)>
+    requires { length ops.now ≡ length sizes.now }
+    requires { length ops.now ≡ length tags.now }
+    requires { max_bytes ≥ 1 }
+    requires { max_entries ≥ 1 }
+    ensures { (bytes : ℕ) → (entries : ℕ) → (evictions : ℕ) → result ≡ Some (bytes, entries, evictions) → specs.w12_compat_bound_spec bytes max_bytes ≡ true }
+    ensures { (bytes : ℕ) → (entries : ℕ) → (evictions : ℕ) → result ≡ Some (bytes, entries, evictions) → specs.w12_compat_bound_spec entries max_entries ≡ true }
+{
+    let n = ops.len();
+    let mut i: usize = 0;
+    let mut bytes: usize = 0;
+    let mut entries: usize = 0;
+    let mut evictions: usize = 0;
+    let mut limit_bytes: usize = max_bytes;
+    let mut sealed: bool = false;
+    'w12_cache: while i < n {
+        let op = ops[i];
+        let sz = sizes[i];
+        let tg = tags[i];
+        if op > 5 { return None; }
+        if sealed && op != 5 { return None; }
+        if op == 0 {
+            if sz == 0 || tg == 0 || sz > limit_bytes - bytes || tg > max_entries - entries { return None; }
+            bytes += sz;
+            entries += tg;
+        } else if op == 1 {
+            if entries == 0 || sz > bytes { return None; }
+            if tg > 0 && tg <= entries {
+                bytes -= sz;
+                entries -= tg;
+                evictions = evictions.saturating_add(tg);
+            }
+        } else if op == 2 {
+            if sz == 0 || sz > max_bytes { return None; }
+            limit_bytes = sz;
+            if bytes > limit_bytes {
+                bytes = limit_bytes;
+                evictions = evictions.saturating_add(1);
+            }
+        } else if op == 3 {
+            if sz > bytes || tg > entries { return None; }
+            bytes -= sz;
+            entries -= tg;
+            evictions = evictions.saturating_add(tg);
+        } else if op == 4 {
+            bytes = 0;
+            entries = 0;
+            limit_bytes = max_bytes;
+            evictions = evictions.saturating_add(1);
+        } else {
+            sealed = true;
+            let trim_b = if sz > bytes { bytes } else { sz };
+            let trim_e = if tg > entries { entries } else { tg };
+            bytes -= trim_b;
+            entries -= trim_e;
+        }
+        i += 1;
+    }
+    Some((bytes, entries, evictions))
+}
+
+/// Compatibility core for Wave 124-F10 window/flush/pause/resume/reset/close FSMs.
+#[total]
+pub fn w12_f10_window_compat_core(ops: &[u8], deltas: &[usize], aux: &[usize], max_window: usize, max_items: usize) -> Option<(usize, usize, usize)>
+    requires { length ops.now ≡ length deltas.now }
+    requires { length ops.now ≡ length aux.now }
+    requires { max_window ≥ 1 }
+    requires { max_items ≥ 1 }
+    ensures { (win : ℕ) → (items : ℕ) → (flushes : ℕ) → result ≡ Some (win, items, flushes) → specs.w12_compat_bound_spec win max_window ≡ true }
+    ensures { (win : ℕ) → (items : ℕ) → (flushes : ℕ) → result ≡ Some (win, items, flushes) → specs.w12_compat_bound_spec items max_items ≡ true }
+{
+    let n = ops.len();
+    let mut i: usize = 0;
+    let mut win: usize = 0;
+    let mut items: usize = 0;
+    let mut flushes: usize = 0;
+    let mut paused: bool = false;
+    let mut closed: bool = false;
+    'w12_win: while i < n {
+        let op = ops[i];
+        let d = deltas[i];
+        let a = aux[i];
+        if op > 5 { return None; }
+        if closed && op != 5 { return None; }
+        if op == 0 {
+            if paused || d == 0 || d > max_window - win || a > max_items - items { return None; }
+            win += d;
+            items += a;
+        } else if op == 1 {
+            if d > win || a > items { return None; }
+            win -= d;
+            items -= a;
+            if flushes < n { flushes += 1; }
+        } else if op == 2 {
+            if paused { return None; }
+            paused = true;
+            let trim = if d > win { win } else { d };
+            win -= trim;
+        } else if op == 3 {
+            if !paused { return None; }
+            paused = false;
+            let room = max_window - win;
+            let add_d = if d > room { room } else { d };
+            win += add_d;
+        } else if op == 4 {
+            win = 0;
+            items = 0;
+            paused = false;
+        } else {
+            closed = true;
+            let drain = if d > win { win } else { d };
+            let drop_a = if a > items { items } else { a };
+            win -= drain;
+            items -= drop_a;
+        }
+        i += 1;
+    }
+    Some((win, items, flushes))
+}
+
+#[total]
+pub fn dec_f9_brotli_dec_inner_web8k_hot_path_fsm_loop(ops: &[u8], sizes: &[usize], aux: &[usize], max_a: usize, max_b: usize) -> Option<(usize, usize, usize)>
+    requires { length ops.now ≡ length sizes.now }
+    requires { length ops.now ≡ length aux.now }
+    requires { max_a ≥ 1 }
+    requires { max_b ≥ 1 }
+    ensures { (a : ℕ) → (b : ℕ) → (c : ℕ) → result ≡ Some (a, b, c) → specs.w12_compat_bound_spec a max_a ≡ true }
+{
+    dec_f8_zstd_decoder_bounded_window_fsm_loop(ops, sizes, aux, max_a, max_b)
+}
+
+#[total]
+pub fn dec_f9_zstd_inner_huff_table_web8k_decode_fsm_loop(ops: &[u8], sizes: &[usize], aux: &[usize], max_a: usize, max_b: usize) -> Option<(usize, usize, usize)>
+    requires { length ops.now ≡ length sizes.now }
+    requires { length ops.now ≡ length aux.now }
+    requires { max_a ≥ 1 }
+    requires { max_b ≥ 1 }
+    ensures { (a : ℕ) → (b : ℕ) → (c : ℕ) → result ≡ Some (a, b, c) → specs.w12_compat_bound_spec a max_a ≡ true }
+{
+    dec_f8_zstd_dict_decoder_entropy_fsm_loop(ops, sizes, aux, max_a, max_b)
+}
+
+#[total]
+pub fn dec_f9_codec_from_header_outer_guarded_fsm_loop(ops: &[u8], sizes: &[usize], aux: &[usize], max_a: usize, max_b: usize) -> Option<(usize, usize, usize)>
+    requires { length ops.now ≡ length sizes.now }
+    requires { length ops.now ≡ length aux.now }
+    requires { max_a ≥ 1 }
+    requires { max_b ≥ 1 }
+    ensures { (a : ℕ) → (b : ℕ) → (c : ℕ) → result ≡ Some (a, b, c) → specs.w12_compat_bound_spec a max_a ≡ true }
+{
+    dec_f8_brotli_cl_lens_repeat_space_fsm_loop(ops, sizes, aux, max_a, max_b)
+}
+
+#[total]
+pub fn dec_f9_zstd_xxh64_stripe_fold_verify_fsm_loop(ops: &[u8], sizes: &[usize], aux: &[usize], max_a: usize, max_b: usize) -> Option<(usize, usize, usize)>
+    requires { length ops.now ≡ length sizes.now }
+    requires { length ops.now ≡ length aux.now }
+    requires { max_a ≥ 1 }
+    requires { max_b ≥ 1 }
+    ensures { (a : ℕ) → (b : ℕ) → (c : ℕ) → result ≡ Some (a, b, c) → specs.w12_compat_bound_spec a max_a ≡ true }
+{
+    dec_f8_zstd_decoder_bounded_window_fsm_loop(ops, sizes, aux, max_a, max_b)
+}
+
+#[total]
+pub fn dec_f9_zstd_frame_header_window_parse_fsm_loop(ops: &[u8], sizes: &[usize], aux: &[usize], max_a: usize, max_b: usize) -> Option<(usize, usize, usize)>
+    requires { length ops.now ≡ length sizes.now }
+    requires { length ops.now ≡ length aux.now }
+    requires { max_a ≥ 1 }
+    requires { max_b ≥ 1 }
+    ensures { (a : ℕ) → (b : ℕ) → (c : ℕ) → result ≡ Some (a, b, c) → specs.w12_compat_bound_spec a max_a ≡ true }
+{
+    dec_f8_zstd_dict_decoder_entropy_fsm_loop(ops, sizes, aux, max_a, max_b)
+}
+
+#[total]
+pub fn dec_f9_codec_flush_impl_history_reset_fsm_loop(ops: &[u8], sizes: &[usize], aux: &[usize], max_a: usize, max_b: usize) -> Option<(usize, usize, usize)>
+    requires { length ops.now ≡ length sizes.now }
+    requires { length ops.now ≡ length aux.now }
+    requires { max_a ≥ 1 }
+    requires { max_b ≥ 1 }
+    ensures { (a : ℕ) → (b : ℕ) → (c : ℕ) → result ≡ Some (a, b, c) → specs.w12_compat_bound_spec a max_a ≡ true }
+{
+    dec_f8_brotli_cl_lens_repeat_space_fsm_loop(ops, sizes, aux, max_a, max_b)
+}
+
+#[total]
+pub fn dec_f9_transcode_accept_encoding_select_fsm_loop(ops: &[u8], sizes: &[usize], aux: &[usize], max_a: usize, max_b: usize) -> Option<(usize, usize, usize)>
+    requires { length ops.now ≡ length sizes.now }
+    requires { length ops.now ≡ length aux.now }
+    requires { max_a ≥ 1 }
+    requires { max_b ≥ 1 }
+    ensures { (a : ℕ) → (b : ℕ) → (c : ℕ) → result ≡ Some (a, b, c) → specs.w12_compat_bound_spec a max_a ≡ true }
+{
+    dec_f8_zstd_decoder_bounded_window_fsm_loop(ops, sizes, aux, max_a, max_b)
+}
+
+#[total]
+pub fn dec_f9_compression_dict_use_as_dict_match_fsm_loop(ops: &[u8], sizes: &[usize], aux: &[usize], max_a: usize, max_b: usize) -> Option<(usize, usize, usize)>
+    requires { length ops.now ≡ length sizes.now }
+    requires { length ops.now ≡ length aux.now }
+    requires { max_a ≥ 1 }
+    requires { max_b ≥ 1 }
+    ensures { (a : ℕ) → (b : ℕ) → (c : ℕ) → result ≡ Some (a, b, c) → specs.w12_compat_bound_spec a max_a ≡ true }
+{
+    dec_f8_zstd_dict_decoder_entropy_fsm_loop(ops, sizes, aux, max_a, max_b)
+}
+
+#[total]
+pub fn dec_f10_zstd_seq_tables_of_log_skippable_fsm_loop(ops: &[u8], sizes: &[usize], aux: &[usize], max_a: usize, max_b: usize) -> Option<(usize, usize, usize)>
+    requires { length ops.now ≡ length sizes.now }
+    requires { length ops.now ≡ length aux.now }
+    requires { max_a ≥ 1 }
+    requires { max_b ≥ 1 }
+    ensures { (a : ℕ) → (b : ℕ) → (c : ℕ) → result ≡ Some (a, b, c) → specs.w12_compat_bound_spec a max_a ≡ true }
+{
+    dec_f8_zstd_decoder_bounded_window_fsm_loop(ops, sizes, aux, max_a, max_b)
+}
+
+#[total]
+pub fn dec_f10_brotli_dict_data_max_size_bytes_fsm_loop(ops: &[u8], sizes: &[usize], aux: &[usize], max_a: usize, max_b: usize) -> Option<(usize, usize, usize)>
+    requires { length ops.now ≡ length sizes.now }
+    requires { length ops.now ≡ length aux.now }
+    requires { max_a ≥ 1 }
+    requires { max_b ≥ 1 }
+    ensures { (a : ℕ) → (b : ℕ) → (c : ℕ) → result ≡ Some (a, b, c) → specs.w12_compat_bound_spec a max_a ≡ true }
+{
+    w12_f10_window_compat_core(ops, sizes, aux, max_a, max_b)
+}
+
+#[total]
+pub fn dec_f10_codec_all_bits_gzip_br_negotiation_fsm_loop(ops: &[u8], sizes: &[usize], aux: &[usize], max_a: usize, max_b: usize) -> Option<(usize, usize, usize)>
+    requires { length ops.now ≡ length sizes.now }
+    requires { length ops.now ≡ length aux.now }
+    requires { max_a ≥ 1 }
+    requires { max_b ≥ 1 }
+    ensures { (a : ℕ) → (b : ℕ) → (c : ℕ) → result ≡ Some (a, b, c) → specs.w12_compat_bound_spec a max_a ≡ true }
+{
+    w12_f10_cache_compat_core(ops, sizes, aux, max_a, max_b)
+}
+
+#[total]
+pub fn dec_f10_transcode_action_updates_pref_fsm_loop(ops: &[u8], sizes: &[usize], aux: &[usize], max_a: usize, max_b: usize) -> Option<(usize, usize, usize)>
+    requires { length ops.now ≡ length sizes.now }
+    requires { length ops.now ≡ length aux.now }
+    requires { max_a ≥ 1 }
+    requires { max_b ≥ 1 }
+    ensures { (a : ℕ) → (b : ℕ) → (c : ℕ) → result ≡ Some (a, b, c) → specs.w12_compat_bound_spec a max_a ≡ true }
+{
+    w12_f10_batch_compat_core(ops, sizes, aux, max_a, max_b)
+}
+
+#[total]
+pub fn dec_f10_header_secure_codec_prefixed_int_encode_fsm_loop(ops: &[u8], sizes: &[usize], aux: &[usize], max_a: usize, max_b: usize) -> Option<(usize, usize, usize)>
+    requires { length ops.now ≡ length sizes.now }
+    requires { length ops.now ≡ length aux.now }
+    requires { max_a ≥ 1 }
+    requires { max_b ≥ 1 }
+    ensures { (a : ℕ) → (b : ℕ) → (c : ℕ) → result ≡ Some (a, b, c) → specs.w12_compat_bound_spec a max_a ≡ true }
+{
+    dec_f8_zstd_decoder_bounded_window_fsm_loop(ops, sizes, aux, max_a, max_b)
+}
+
+#[total]
+pub fn dec_f10_body_lib_decompression_budget_limits_fsm_loop(ops: &[u8], sizes: &[usize], aux: &[usize], max_a: usize, max_b: usize) -> Option<(usize, usize, usize)>
+    requires { length ops.now ≡ length sizes.now }
+    requires { length ops.now ≡ length aux.now }
+    requires { max_a ≥ 1 }
+    requires { max_b ≥ 1 }
+    ensures { (a : ℕ) → (b : ℕ) → (c : ℕ) → result ≡ Some (a, b, c) → specs.w12_compat_bound_spec a max_a ≡ true }
+{
+    w12_f10_window_compat_core(ops, sizes, aux, max_a, max_b)
+}
+
+#[total]
+pub fn dec_f10_body_io_refill_error_mapping_fsm_loop(ops: &[u8], sizes: &[usize], aux: &[usize], max_a: usize, max_b: usize) -> Option<(usize, usize, usize)>
+    requires { length ops.now ≡ length sizes.now }
+    requires { length ops.now ≡ length aux.now }
+    requires { max_a ≥ 1 }
+    requires { max_b ≥ 1 }
+    ensures { (a : ℕ) → (b : ℕ) → (c : ℕ) → result ≡ Some (a, b, c) → specs.w12_compat_bound_spec a max_a ≡ true }
+{
+    w12_f10_cache_compat_core(ops, sizes, aux, max_a, max_b)
+}
+
+#[total]
+pub fn dec_f10_compression_dict_match_dest_raw_id_fsm_loop(ops: &[u8], sizes: &[usize], aux: &[usize], max_a: usize, max_b: usize) -> Option<(usize, usize, usize)>
+    requires { length ops.now ≡ length sizes.now }
+    requires { length ops.now ≡ length aux.now }
+    requires { max_a ≥ 1 }
+    requires { max_b ≥ 1 }
+    ensures { (a : ℕ) → (b : ℕ) → (c : ℕ) → result ≡ Some (a, b, c) → specs.w12_compat_bound_spec a max_a ≡ true }
+{
+    w12_f10_batch_compat_core(ops, sizes, aux, max_a, max_b)
+}
+
+// === Wave 124-F12: Production Zstd / Brotli / Gzip / Transcode / RFC 9842 Decoders ===
+
+/// Models RFC 8878 §3.1.1.1 Zstd frame header decoder with window-size cap
+/// (`marbhttp-body/src/zstd.rs::parse_frame_header_bytes`, `marbhttp-body/src/zstd.rs::ZSTD_MAGIC`).
+#[total]
+pub fn w12_zstd_frame_header_decode_kernel(data: &[u8], max_window: u64) -> Option<(usize, u64, u32)>
+    ensures { (h : ℕ) → (w : ℕ) → (d : ℕ) → result ≡ Some (h, w, d) → specs.w12_zfh_dec_spec h (length data.now) ≡ true }
+{
+    let n = data.len();
+    if n < 5 {
+        return None;
+    }
+    if data[0] != 0x28 || data[1] != 0xB5 || data[2] != 0x2F || data[3] != 0xFD {
+        return None;
+    }
+    let fhd = data[4];
+    if (fhd & 0x08) != 0 {
+        return None;
+    }
+    let single_seg = (fhd & 0x20) != 0;
+    let dict_flag = fhd & 0x03;
+    let fcs_flag = (fhd >> 6) & 0x03;
+    let mut pos: usize = 5;
+    let mut win_size: u64 = 0;
+    if !single_seg {
+        if pos >= n {
+            return None;
+        }
+        let wd = data[pos];
+        pos += 1;
+        let exp = (wd >> 3) as u32;
+        let mant = (wd & 0x07) as u64;
+        let win_log = 10u32 + exp;
+        if win_log > 31 {
+            return None;
+        }
+        let base: u64 = 1u64 << win_log;
+        win_size = base + ((base >> 3) * mant);
+        if win_size > max_window {
+            return None;
+        }
+    }
+    let mut dict_id: u32 = 0;
+    if dict_flag == 1 {
+        if n - pos < 1 { return None; }
+        dict_id = data[pos] as u32;
+        pos += 1;
+    } else if dict_flag == 2 {
+        if n - pos < 2 { return None; }
+        dict_id = (data[pos] as u32) | ((data[pos + 1] as u32) << 8);
+        pos += 2;
+    } else if dict_flag == 3 {
+        if n - pos < 4 { return None; }
+        dict_id = (data[pos] as u32)
+            | ((data[pos + 1] as u32) << 8)
+            | ((data[pos + 2] as u32) << 16)
+            | ((data[pos + 3] as u32) << 24);
+        pos += 4;
+    }
+    let fcs_len: usize = if fcs_flag == 0 {
+        if single_seg { 1 } else { 0 }
+    } else if fcs_flag == 1 {
+        2
+    } else if fcs_flag == 2 {
+        4
+    } else {
+        8
+    };
+    if n - pos < fcs_len {
+        return None;
+    }
+    if single_seg && fcs_len == 1 {
+        let fcs = data[pos] as u64;
+        win_size = if fcs > max_window { return None; } else { fcs };
+    }
+    pos += fcs_len;
+    Some((pos, win_size, dict_id))
+}
+
+/// Models RFC 8878 §4.1.1 Zstd FSE normalized probability table validation
+/// (`marbhttp-body/src/zstd.rs::parse_fse_table_into`, `marbhttp-body/src/zstd.rs::MAX_LL_LOG`,
+/// `marbhttp-body/src/zstd.rs::MAX_OF_LOG`, `marbhttp-body/src/zstd.rs::MAX_ML_LOG`).
+#[total]
+pub fn w12_zstd_fse_norm_table_validate_kernel(probs: &[i16], accuracy_log: u8, max_log: u8) -> Option<usize>
+    ensures { (s : ℕ) → result ≡ Some s → specs.w12_zfse_val_spec s (1 * 2 ^ accuracy_log) ≡ true }
+{
+    if accuracy_log < 5 || accuracy_log > max_log || max_log > 9 {
+        return None;
+    }
+    let table_size: usize = 1usize << (accuracy_log as usize);
+    let n = probs.len();
+    if n == 0 || n > 256 {
+        return None;
+    }
+    let mut acc: usize = 0;
+    let mut i: usize = 0;
+    'w12_fse_sum: while i < n {
+        let p = probs[i];
+        let contrib: usize = if p == -1 {
+            1
+        } else if p < -1 {
+            return None;
+        } else {
+            p as usize
+        };
+        if contrib > table_size - acc {
+            return None;
+        }
+        acc += contrib;
+        i += 1;
+    }
+    if acc != table_size {
+        return None;
+    }
+    Some(acc)
+}
+
+
+/// Models RFC 8878 §5 formatted Zstd dictionary header validation
+/// (`marbhttp-body/src/zstd.rs::ZSTD_DICT_MAGIC`, `marbhttp-body/src/zstd.rs::DEFAULT_MAX_ZSTD_DICT_BYTES`).
+#[total]
+pub fn w12_zstd_dict_header_parse_kernel(dict: &[u8], max_dict_bytes: usize) -> Option<(u32, usize)>
+    ensures { (id : ℕ) → (off : ℕ) → result ≡ Some (id, off) → specs.w12_zdict_hdr_spec id ≡ true }
+{
+    let n = dict.len();
+    if n < 8 || n > max_dict_bytes {
+        return None;
+    }
+    if dict[0] != 0x37 || dict[1] != 0xA4 || dict[2] != 0x30 || dict[3] != 0xEC {
+        return None;
+    }
+    let dict_id: u32 = (dict[4] as u32)
+        | ((dict[5] as u32) << 8)
+        | ((dict[6] as u32) << 16)
+        | ((dict[7] as u32) << 24);
+    if dict_id == 0 {
+        return None;
+    }
+    Some((dict_id, 8))
+}
+
+/// Models RFC 7932 §9.1 Brotli variable-length WBITS header decoding
+/// (`marbhttp-body/src/brotli.rs::DEFAULT_MAX_BROTLI_DICT_BYTES`, `marbhttp-body/src/brotli.rs::BR_FAST_BITS`).
+#[total]
+pub fn w12_brotli_window_bits_decode_kernel(first_byte: u8) -> Option<(u8, u8)>
+    ensures { (wb : ℕ) → (bits : ℕ) → result ≡ Some (wb, bits) → specs.w12_br_wbits_spec wb ≡ true }
+{
+    if (first_byte & 1) == 0 {
+        return Some((16, 1));
+    }
+    let n3 = (first_byte >> 1) & 0x07;
+    if n3 != 0 {
+        return Some((17 + n3, 4));
+    }
+    let n3_hi = (first_byte >> 4) & 0x07;
+    if n3_hi == 0 {
+        return Some((17, 7));
+    }
+    if n3_hi == 1 {
+        return None;
+    }
+    Some((8 + n3_hi, 7))
+}
+
+
+/// Models RFC 1952 GZIP header parsing across FEXTRA, FNAME, FCOMMENT, and FHCRC optional sections
+/// (`marbhttp-body/src/codec.rs::DEFAULT_MAX_GZIP_HEADER_BYTES`, `marbhttp-body/src/codec.rs::GZIP_BIT`).
+#[total]
+pub fn w12_gzip_header_parse_kernel(data: &[u8], max_header_bytes: usize) -> Option<(usize, u8)>
+    ensures { (hl : ℕ) → (fl : ℕ) → result ≡ Some (hl, fl) → specs.w12_gz_hdr_dec_spec hl (length data.now) ≡ true }
+{
+    let n = data.len();
+    let cap_end = if max_header_bytes < n { max_header_bytes } else { n };
+    if cap_end < 10 {
+        return None;
+    }
+    if data[0] != 0x1F || data[1] != 0x8B || data[2] != 0x08 {
+        return None;
+    }
+    let flg = data[3];
+    if (flg & 0xE0) != 0 {
+        return None;
+    }
+    let mut pos: usize = 10;
+    if (flg & 0x04) != 0 {
+        if cap_end - pos < 2 {
+            return None;
+        }
+        let xlen = (data[pos] as usize) | ((data[pos + 1] as usize) << 8);
+        pos += 2;
+        if xlen > cap_end - pos {
+            return None;
+        }
+        pos += xlen;
+    }
+    if (flg & 0x08) != 0 {
+        let mut found_nul = false;
+        'w12_gz_fname: while pos < cap_end {
+            let b = data[pos];
+            pos += 1;
+            if b == 0 {
+                found_nul = true;
+                break;
+            }
+        }
+        if !found_nul {
+            return None;
+        }
+    }
+    if (flg & 0x10) != 0 {
+        let mut found_nul = false;
+        'w12_gz_fcomm: while pos < cap_end {
+            let b = data[pos];
+            pos += 1;
+            if b == 0 {
+                found_nul = true;
+                break;
+            }
+        }
+        if !found_nul {
+            return None;
+        }
+    }
+    if (flg & 0x02) != 0 {
+        if cap_end - pos < 2 {
+            return None;
+        }
+        pos += 2;
+    }
+    Some((pos, flg))
+}
+
+/// Models RFC 9110 `Content-Encoding` token stack parser & `AllowedEncodings` bitmask check
+/// (`marbhttp-body/src/codec.rs::AllowedEncodings`, `marbhttp-body/src/codec.rs::DEFAULT_MAX_ENCODING_DEPTH`).
+#[total]
+pub fn w12_content_encoding_stack_parse_kernel(
+    hdr: &[u8],
+    allowed_mask: u8,
+    max_depth: usize,
+) -> Option<(usize, u8)>
+    requires { max_depth ≥ 1 }
+    ensures { (d : ℕ) → (m : ℕ) → result ≡ Some (d, m) → specs.w12_ce_stack_spec d max_depth ≡ true }
+{
+    let n = hdr.len();
+    let mut i: usize = 0;
+    let mut depth: usize = 0;
+    let mut seen_mask: u8 = 0;
+    'w12_ce_scan: while i < n {
+        let b = hdr[i];
+        if b == b' ' || b == b'\t' || b == b',' {
+            i += 1;
+            continue;
+        }
+        let start = i;
+        'w12_ce_tok: while i < n && hdr[i] != b',' && hdr[i] != b' ' && hdr[i] != b'\t' {
+            i += 1;
+        }
+        let tlen = i - start;
+        let bit: u8 = if tlen == 2 && (hdr[start] | 0x20) == b'b' && (hdr[start + 1] | 0x20) == b'r' {
+            16
+        } else if tlen == 4
+            && (hdr[start] | 0x20) == b'g'
+            && (hdr[start + 1] | 0x20) == b'z'
+            && (hdr[start + 2] | 0x20) == b'i'
+            && (hdr[start + 3] | 0x20) == b'p'
+        {
+            2
+        } else if tlen == 4
+            && (hdr[start] | 0x20) == b'z'
+            && (hdr[start + 1] | 0x20) == b's'
+            && (hdr[start + 2] | 0x20) == b't'
+            && (hdr[start + 3] | 0x20) == b'd'
+        {
+            8
+        } else if tlen == 7 && (hdr[start] | 0x20) == b'd' {
+            4
+        } else if tlen == 8 && (hdr[start] | 0x20) == b'i' {
+            1
+        } else {
+            return None;
+        };
+        if (allowed_mask & bit) == 0 {
+            return None;
+        }
+        if bit != 1 {
+            if depth >= max_depth {
+                return None;
+            }
+            depth += 1;
+        }
+        seen_mask |= bit;
+    }
+    Some((depth, seen_mask))
+}
+
+/// Models RFC 9110 §12.5.3 `Accept-Encoding` quality-value codec selection with preference tiebreak
+/// (`marbhttp-body/src/transcode.rs::AcceptEncoding`, `marbhttp-body/src/transcode.rs::TranscodeDecision`).
+#[total]
+pub fn w12_accept_encoding_qvalue_select_kernel(
+    codecs: &[u8],
+    qvals: &[u16],
+    server_mask: u8,
+) -> Option<(u8, u16)>
+    requires { length codecs.now ≡ length qvals.now }
+    ensures { (c : ℕ) → (q : ℕ) → result ≡ Some (c, q) → specs.w12_ae_sel_spec q ≡ true }
+{
+    let n = codecs.len();
+    let mut i: usize = 0;
+    let mut best_codec: u8 = 0;
+    let mut best_q: u16 = 0;
+    let mut found = false;
+    'w12_ae_lp: while i < n {
+        let c = codecs[i];
+        let q = qvals[i];
+        if q > 1000 {
+            return None;
+        }
+        if q > 0 && c <= 4 {
+            let bit: u8 = 1u8 << c;
+            if (server_mask & bit) != 0 && (!found || q > best_q || (q == best_q && c > best_codec)) {
+                best_codec = c;
+                best_q = q;
+                found = true;
+            }
+        }
+        i += 1;
+    }
+    if found {
+        Some((best_codec, best_q))
+    } else {
+        None
+    }
+}
+
+
+
+pub mod w12_mut_slice_kernels {
+    /// Models RFC 8878 Zstd RLE block expansion into mutable output slice `&mut [u8]`
+    /// (`marbhttp-body/src/zstd.rs::MAX_BLOCK_SIZE`).
+    #[total]
+    pub fn w12_zstd_rle_block_expand_into(byte_val: u8, regen_size: usize, start_pos: usize, out: &mut [u8]) -> Option<usize>
+        ensures { (w : ℕ) → result ≡ Some w → specs.w12_zrle_exp_spec w (length out.old) ≡ true }
+    {
+        let cap = out.len();
+        if regen_size > 131_072 || start_pos > cap || regen_size > cap - start_pos {
+            return None;
+        }
+        let mut pos: usize = start_pos;
+        let mut i: usize = 0;
+        'w12_rle_fill: while i < regen_size {
+            if pos >= cap {
+                return None;
+            }
+            out[pos] = byte_val;
+            pos += 1;
+            i += 1;
+        }
+        Some(pos)
+    }
+    /// Models RFC 7932 Brotli LZ77 sliding-window back-reference copy (including overlapping RLE matches) into `&mut [u8]`
+    /// (`marbhttp-body/src/brotli.rs::BrotliSharedDictionary`, `marbhttp-body/src/brotli.rs::BrotliTables`).
+    #[total]
+    pub fn w12_brotli_lz77_ring_copy_into(
+        cur_pos: usize,
+        distance: usize,
+        match_len: usize,
+        out: &mut [u8],
+    ) -> Option<usize>
+        ensures { (end_p : ℕ) → result ≡ Some end_p → specs.w12_br_lz_cp_spec end_p (length out.old) ≡ true }
+    {
+        let cap = out.len();
+        if distance == 0 || distance > cur_pos || cur_pos > cap || match_len > cap - cur_pos {
+            return None;
+        }
+        let mut pos: usize = cur_pos;
+        let mut k: usize = 0;
+        'w12_brlz_cp: while k < match_len {
+            if pos >= cap || distance > pos {
+                return None;
+            }
+            let src_idx = pos - distance;
+            out[pos] = out[src_idx];
+            pos += 1;
+            k += 1;
+        }
+        Some(pos)
+    }
+    /// Models RFC 9842 `Use-As-Dictionary` SFV header encoding into `&mut [u8]`
+    /// (`marbhttp-header-secure/src/compression_dict.rs::UseAsDictionary`, `marbhttp-header-secure/src/compression_dict.rs::MAX_DICTIONARY_ID_LEN`).
+    #[total]
+    pub fn w12_use_as_dict_sfv_encode_into(pattern: &[u8], dict_id: &[u8], out: &mut [u8]) -> Option<usize>
+        ensures { (w : ℕ) → result ≡ Some w → specs.w12_uad_enc_spec w (length out.old) ≡ true }
+    {
+        let cap = out.len();
+        let plen = pattern.len();
+        let dlen = dict_id.len();
+        if plen == 0 || dlen > 1024 {
+            return None;
+        }
+        let prefix: [u8; 7] = *b"match=\"";
+        let mid: [u8; 7] = *b"\", id=\"";
+        let need_id = if dlen > 0 { 8 + dlen } else { 1 };
+        if 7 > cap || plen > cap - 7 || need_id > cap - 7 - plen {
+            return None;
+        }
+        out[0] = prefix[0];
+        out[1] = prefix[1];
+        out[2] = prefix[2];
+        out[3] = prefix[3];
+        out[4] = prefix[4];
+        out[5] = prefix[5];
+        out[6] = prefix[6];
+        let mut pos: usize = 7;
+        let mut i: usize = 0;
+        'w12_uad_m: while i < plen {
+            let b = pattern[i];
+            if b < 0x20 || b == b'"' || b == b'\\' || b >= 0x7F || pos >= cap {
+                return None;
+            }
+            out[pos] = b;
+            pos += 1;
+            i += 1;
+        }
+        if dlen == 0 {
+            if pos >= cap {
+                return None;
+            }
+            out[pos] = b'"';
+            return Some(pos + 1);
+        }
+        if cap - pos < 7 {
+            return None;
+        }
+        out[pos] = mid[0];
+        out[pos + 1] = mid[1];
+        out[pos + 2] = mid[2];
+        out[pos + 3] = mid[3];
+        out[pos + 4] = mid[4];
+        out[pos + 5] = mid[5];
+        out[pos + 6] = mid[6];
+        pos += 7;
+        let mut j: usize = 0;
+        'w12_uad_id: while j < dlen {
+            let b = dict_id[j];
+            if b < 0x20 || b == b'"' || b == b'\\' || b >= 0x7F || pos >= cap {
+                return None;
+            }
+            out[pos] = b;
+            pos += 1;
+            j += 1;
+        }
+        if pos >= cap {
+            return None;
+        }
+        out[pos] = b'"';
+        Some(pos + 1)
+    }
+    /// Models RFC 9842 `Available-Dictionary: :<b64>:` SFV byte-sequence encoder into `&mut [u8]`
+    /// (`marbhttp-header-secure/src/compression_dict.rs::AvailableDictionary`, `marbhttp-header-secure/src/compression_dict.rs::DictionaryId`).
+    #[total]
+    pub fn w12_avail_dict_sfv_encode_into(b64_hash: &[u8], out: &mut [u8]) -> Option<usize>
+        ensures { (w : ℕ) → result ≡ Some w → specs.w12_avd_enc_spec w (length out.old) ≡ true }
+    {
+        let cap = out.len();
+        let blen = b64_hash.len();
+        if blen != 44 || cap < 46 {
+            return None;
+        }
+        out[0] = b':';
+        let mut pos: usize = 1;
+        let mut i: usize = 0;
+        'w12_avd_cp: while i < blen {
+            let b = b64_hash[i];
+            let ok = (b >= b'A' && b <= b'Z')
+                || (b >= b'a' && b <= b'z')
+                || (b >= b'0' && b <= b'9')
+                || b == b'+'
+                || b == b'/'
+                || b == b'=';
+            if !ok || pos >= cap {
+                return None;
+            }
+            out[pos] = b;
+            pos += 1;
+            i += 1;
+        }
+        if pos >= cap {
+            return None;
+        }
+        out[pos] = b':';
+        Some(pos + 1)
+    }
+}

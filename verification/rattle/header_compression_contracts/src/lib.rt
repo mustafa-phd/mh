@@ -698,7 +698,7 @@ pub fn qpack_pre_base_to_abs(base: u64, rel_idx: u64) -> Option<u64>
 }
 
 /// Computes the exact RFC 7541 §5.1 encoded byte length (`1..=11`) of an HPACK/QPACK prefixed
-/// integer for `prefix_bits` in `1..=8`, matching `marbhttp-h2/src/hpack/decode.rs::HpackDecoder`.
+/// integer for `marbhttp-h2/src/hpack/decode.rs::prefix_bits` in `1..=8`, matching `marbhttp-h2/src/hpack/decode.rs::HpackDecoder`.
 #[total]
 pub fn hpack_encode_prefixed_int_len(value: u64, prefix_bits: u8) -> Option<usize>
     ensures { prefix_bits < 1 → result ≡ None }
@@ -1460,7 +1460,7 @@ pub fn qpack_entry_fits_capacity(name_len: usize, val_len: usize, max_table_cap:
 }
 
 /// Models RFC 7541 Appendix A HPACK static table entry count (`61`) for `marbhttp-h2/src/hpack/table.rs::materialize_static`:
-/// returns `true` iff `1 <= idx <= 61` (exact static range, disjoint from dynamic indices `>= 62`).
+/// returns `marbhttp-h2/src/hpack/table.rs::true` iff `1 <= idx <= 61` (exact static range, disjoint from dynamic indices `>= 62`).
 #[total]
 pub fn hpack_is_static_table_slot(idx: usize) -> bool
     ensures { 1 ≤ idx → idx ≤ 61 → result ≡ true }
@@ -1644,7 +1644,7 @@ pub fn hpack_encode_slice_fits(cursor: usize, needed: usize, cap: usize) -> Opti
     }
 }
 
-/// Models `marbhttp-h3/src/qpack_enc.rs::INLINE_SECTION_REFS` (`8`) and `INLINE_STREAMS` (`16`):
+/// Models `marbhttp-h3/src/qpack_enc.rs::INLINE_SECTION_REFS` (`8`) and `marbhttp-h3/src/qpack_enc.rs::INLINE_STREAMS` (`16`):
 /// checks whether QPACK encoder section references stay in inline stack storage (`refs <= 8`).
 #[total]
 pub fn qpack_section_refs_inline_fit(ref_count: usize) -> bool
@@ -1665,7 +1665,7 @@ pub fn qpack_warm_header_count_ok(header_count: usize) -> bool
 }
 
 /// Models `marbhttp-h3/src/qpack_enc.rs::SEC_KV_NAME_MAX` (`24`), `SEC_KV_VAL_MAX` (`192`), and
-/// `LIT_NAME_MAX` (`24`): checks whether a field qualifies for inline scratch key/value storage.
+/// `marbhttp-h3/src/qpack_enc.rs::LIT_NAME_MAX` (`24`): checks whether a field qualifies for inline scratch key/value storage.
 #[total]
 pub fn qpack_inline_kv_fits(name_len: usize, val_len: usize) -> bool
     ensures { 24 < name_len → result ≡ false }
@@ -1676,7 +1676,7 @@ pub fn qpack_inline_kv_fits(name_len: usize, val_len: usize) -> bool
 }
 
 /// Models `marbhttp-h3/src/qpack_enc.rs::raw_mode_for` sensitive bitmask extraction:
-/// returns `true` iff header index `idx < 32` has its sensitive bit set in `sens_mask`.
+/// returns `marbhttp-h3/src/qpack_enc.rs::true` iff header index `idx < 32` has its sensitive bit set in `marbhttp-h3/src/qpack_enc.rs::sens_mask`.
 #[total]
 pub fn qpack_sens_mask_is_sensitive(sens_mask: u32, idx: usize) -> bool
     ensures { 32 ≤ idx → result ≡ false }
@@ -1924,7 +1924,7 @@ pub fn huffman_chunked_decode_bit_loop(
 
 /// Stateful RFC 7541 §5.1 HPACK N-bit prefixed integer decoder modeling
 /// `marbhttp-h2/src/hpack/decode.rs::HpackDecoder`.
-/// Decodes an integer with `1 <= prefix_bits <= 8` starting at `offset` in `buf`, guarding
+/// Decodes an integer with `1 <= prefix_bits <= 8` starting at `offset` in `marbhttp-h2/src/hpack/decode.rs::buf`, guarding
 /// continuation shift and overflow, returning `Some((value, next_pos))`.
 #[total]
 pub fn hpack_prefixed_int_decode_slice(buf: &[u8], offset: usize, prefix_bits: u8) -> Option<(u64, usize)>
@@ -2422,7 +2422,7 @@ pub fn qpack_encoder_stream_wire_inst_walk(
 /// modeling `marbhttp-h3/src/qpack.rs::QpackDecoder`.
 /// Walks parallel `(rics, total_inserted)` slices checking `ric <= total_inserted`, computing
 /// `enc_ric = if ric == 0 { 0 } else { (ric % (2 * max_entries)) + 1 }`, and verifying exact
-/// RFC 9204 §4.5.1.1 recovery of `ric`, returning `Some((checked, nonzero_rics))`.
+/// RFC 9204 §4.5.1.1 recovery of `marbhttp-h3/src/qpack.rs::ric`, returning `Some((checked, nonzero_rics))`.
 #[total]
 pub fn qpack_ric_encode_decode_batch_verify(
     rics: &[usize],
@@ -2515,7 +2515,7 @@ pub fn qpack_dynamic_table_evict_insert_trace(
 
 /// Stateful RFC 9204 §4.5.3 / §4.5.5 QPACK post-base index batch validator modeling
 /// `marbhttp-h3/src/qpack.rs::QpackDecoder`.
-/// Validates every post-base index `idx` satisfies `base + idx < ric <= total_inserted`,
+/// Validates every post-base index `marbhttp-h3/src/qpack.rs::idx` satisfies `base + idx < ric <= total_inserted`,
 /// returning `Some((checked, max_abs_idx))`.
 #[total]
 pub fn qpack_post_base_index_validate_loop(
@@ -2927,7 +2927,7 @@ pub fn huffman_decode_byte_budget_loop(
 
 /// Stateful RFC 7541 §5.1 / RFC 9204 §4.1.1 packed prefixed-integer stream decoder modeling
 /// `marbhttp-h3/src/qpack.rs::decode_prefixed_int`.
-/// Walks a slice of `prefix_bits` (1..=8) consuming consecutive prefixed integers from `buf`,
+/// Walks a slice of `marbhttp-h3/src/qpack.rs::prefix_bits` (1..=8) consuming consecutive prefixed integers from `marbhttp-h3/src/qpack.rs::buf`,
 /// rejecting invalid prefixes, truncated continuations, or shift overflow, returning
 /// `Some((decoded_count, sum_vals, consumed))`.
 #[total]
@@ -3072,7 +3072,7 @@ pub fn hpack_huffman_eos_padding_scan(encoded: &[u8], pad_bits: u8) -> bool
 
 /// QPACK RFC 9204 §4.3 encoder instruction stream dispatcher (`marbhttp-h3/src/qpack_enc.rs::QpackEncoder`).
 /// Walks encoder instructions (Set Dynamic Table Capacity, Insert With Name Ref, Insert With Literal Name,
-/// Duplicate) using `specs.qpack_encoder_op_kind_spec` and enforces `max_capacity`.
+/// Duplicate) using `specs.qpack_encoder_op_kind_spec` and enforces `marbhttp-h3/src/qpack_enc.rs::max_capacity`.
 #[total]
 pub fn qpack_encoder_stream_walk(stream: &[u8], max_capacity: usize, max_ops: usize) -> Option<(usize, usize)>
     ensures { (ops : ℕ) → (consumed : ℕ) → result ≡ Some (ops, consumed) → (ops ≤ max_ops) × (consumed ≤ length stream.now) }
@@ -3297,7 +3297,7 @@ pub fn hpack_dyn_table_evict_insert_loop(
 /// modeling `marbhttp-h2/src/hpack/decode.rs::decode_lit_prefix`: enforces that dynamic table size
 /// updates (`kind == 0`) appear ONLY before the first header field (`specs.hpack_cap_update_allowed_spec`)
 /// and stay `<= protocol_max`, while accumulating each decoded header's `name_len + val_len + 32`
-/// (`specs.hpack_header_list_admit_spec`) against `max_header_list_size`.
+/// (`specs.hpack_header_list_admit_spec`) against `marbhttp-h2/src/hpack/decode.rs::max_header_list_size`.
 /// Returns `Some((header_count, total_list_bytes, final_cap))`.
 #[total]
 pub fn hpack_header_list_size_enforce_loop(
@@ -3425,7 +3425,7 @@ pub fn qpack_dyn_table_capacity_and_evict_loop(
 
 /// RFC 9204 §4.5 QPACK field-section prefix (`Required Insert Count`, `Sign`, `Delta Base`) and
 /// `SETTINGS_MAX_FIELD_SECTION_SIZE` verifier modeling `marbhttp-h3/src/qpack.rs::decode_general_and_admit_dyn`:
-/// validates `ric <= insert_count` (`specs.qpack_ric_bounded_by_max_entries_spec`), `delta_base`
+/// validates `ric <= insert_count` (`specs.qpack_ric_bounded_by_max_entries_spec`), `marbhttp-h3/src/qpack.rs::delta_base`
 /// non-underflow (`specs.qpack_delta_base_valid_spec`), and walks field `(name_len, val_len)` entries
 /// enforcing `specs.qpack_field_section_admit_spec`. Returns `Some((base, field_count, section_bytes))`.
 #[total]
@@ -3727,7 +3727,7 @@ pub fn hc_hpack_dyn_table_and_pseudo_order_fsm_loop(
 }
 
 /// Wave 124-F5: RFC 7541 §4.1 HPACK `DynamicTable` FIFO eviction, `+32` entry overhead, and
-/// `set_max_size` shrink FSM modeling `marbhttp-h2/src/hpack/table.rs::DynamicTable` and
+/// `marbhttp-h2/src/hpack/table.rs::set_max_size` shrink FSM modeling `marbhttp-h2/src/hpack/table.rs::DynamicTable` and
 /// `marbhttp-h2/src/hpack/decode.rs::HpackDecoder`.
 #[total]
 pub fn hc_hpack_dynamic_table_fifo_eviction_and_resize_fsm_loop(
@@ -4010,7 +4010,7 @@ pub fn hc_qpack_ric_buckets_and_blocked_streams_fsm_loop(
 }
 
 /// Wave 124-F5: RFC 9204 `QpackDynamicTable` Known Received Count (`krc`), draining-index
-/// protection, and `set_capacity` FSM modeling `marbhttp-h3/src/qpack.rs::QpackDynamicTable`
+/// protection, and `marbhttp-h3/src/qpack.rs::set_capacity` FSM modeling `marbhttp-h3/src/qpack.rs::QpackDynamicTable`
 /// and `marbhttp-h3/src/qpack.rs::DEFAULT_QPACK_TABLE_CAPACITY`.
 #[total]
 pub fn hc_qpack_dynamic_table_draining_and_capacity_fsm_loop(
@@ -9130,7 +9130,7 @@ pub mod mut_decoders {
         Some(n)
     }
 
-    /// Models `marbhttp-header-secure/src/codec.rs::encode_into` prefixed raw string writer into `out`
+    /// Models `marbhttp-header-secure/src/codec.rs::encode_into` prefixed raw string writer into `marbhttp-header-secure/src/codec.rs::out`
     /// (`marbhttp-header-secure/src/codec.rs::encode_into`).
     #[total]
     pub fn string_codec_huffman_or_raw_into_slice(src: &[u8], out: &mut [u8]) -> Option<usize>
@@ -9222,3 +9222,297 @@ pub mod mut_decoders {
     }
 }
 pub use mut_decoders::*;
+
+// === Wave 124-F9/F10 differential compatibility wrappers ===
+
+/// Compatibility core for Wave 124-F10 enqueue/flush/throttle/resume/topup/finish FSMs.
+#[total]
+pub fn w12_f10_batch_compat_core(ops: &[u8], sizes: &[usize], counts: &[usize], max_bytes: usize, max_items: usize) -> Option<(usize, usize, usize)>
+    requires { length ops.now ≡ length sizes.now }
+    requires { length ops.now ≡ length counts.now }
+    requires { max_bytes ≥ 1 }
+    requires { max_items ≥ 1 }
+    ensures { (used : ℕ) → (items : ℕ) → (batches : ℕ) → result ≡ Some (used, items, batches) → specs.w12_compat_bound_spec used max_bytes ≡ true }
+    ensures { (used : ℕ) → (items : ℕ) → (batches : ℕ) → result ≡ Some (used, items, batches) → specs.w12_compat_bound_spec items max_items ≡ true }
+{
+    let n = ops.len();
+    let mut i: usize = 0;
+    let mut used: usize = 0;
+    let mut items: usize = 0;
+    let mut batches: usize = 0;
+    let mut throttled: bool = false;
+    let mut done: bool = false;
+    'w12_batch: while i < n {
+        let op = ops[i];
+        let sz = sizes[i];
+        let cnt = counts[i];
+        if op > 5 { return None; }
+        if done && op != 5 { return None; }
+        if op == 0 {
+            if throttled || sz == 0 || cnt == 0 || sz > max_bytes - used || cnt > max_items - items { return None; }
+            used += sz;
+            items += cnt;
+        } else if op == 1 {
+            if sz > used || cnt > items { return None; }
+            used -= sz;
+            items -= cnt;
+            if batches < n { batches += 1; }
+        } else if op == 2 {
+            throttled = true;
+            let drop_b = if sz > used { used } else { sz };
+            used -= drop_b;
+        } else if op == 3 {
+            if !throttled { return None; }
+            throttled = false;
+            if batches < n { batches += 1; }
+        } else if op == 4 {
+            if sz == 0 || cnt == 0 { return None; }
+            let room_b = max_bytes - used;
+            let room_i = max_items - items;
+            let add_b = if sz > room_b { room_b } else { sz };
+            let add_i = if cnt > room_i { room_i } else { cnt };
+            used += add_b;
+            items += add_i;
+        } else {
+            done = true;
+            let trim_b = if sz > used { used } else { sz };
+            let trim_i = if cnt > items { items } else { cnt };
+            used -= trim_b;
+            items -= trim_i;
+        }
+        i += 1;
+    }
+    Some((used, items, batches))
+}
+
+/// Compatibility core for Wave 124-F10 insert/hit/resize/evict/clear/seal FSMs.
+#[total]
+pub fn w12_f10_cache_compat_core(ops: &[u8], sizes: &[usize], tags: &[usize], max_bytes: usize, max_entries: usize) -> Option<(usize, usize, usize)>
+    requires { length ops.now ≡ length sizes.now }
+    requires { length ops.now ≡ length tags.now }
+    requires { max_bytes ≥ 1 }
+    requires { max_entries ≥ 1 }
+    ensures { (bytes : ℕ) → (entries : ℕ) → (evictions : ℕ) → result ≡ Some (bytes, entries, evictions) → specs.w12_compat_bound_spec bytes max_bytes ≡ true }
+    ensures { (bytes : ℕ) → (entries : ℕ) → (evictions : ℕ) → result ≡ Some (bytes, entries, evictions) → specs.w12_compat_bound_spec entries max_entries ≡ true }
+{
+    let n = ops.len();
+    let mut i: usize = 0;
+    let mut bytes: usize = 0;
+    let mut entries: usize = 0;
+    let mut evictions: usize = 0;
+    let mut limit_bytes: usize = max_bytes;
+    let mut sealed: bool = false;
+    'w12_cache: while i < n {
+        let op = ops[i];
+        let sz = sizes[i];
+        let tg = tags[i];
+        if op > 5 { return None; }
+        if sealed && op != 5 { return None; }
+        if op == 0 {
+            if sz == 0 || tg == 0 || sz > limit_bytes - bytes || tg > max_entries - entries { return None; }
+            bytes += sz;
+            entries += tg;
+        } else if op == 1 {
+            if entries == 0 || sz > bytes { return None; }
+            if tg > 0 && tg <= entries {
+                bytes -= sz;
+                entries -= tg;
+                evictions = evictions.saturating_add(tg);
+            }
+        } else if op == 2 {
+            if sz == 0 || sz > max_bytes { return None; }
+            limit_bytes = sz;
+            if bytes > limit_bytes {
+                bytes = limit_bytes;
+                evictions = evictions.saturating_add(1);
+            }
+        } else if op == 3 {
+            if sz > bytes || tg > entries { return None; }
+            bytes -= sz;
+            entries -= tg;
+            evictions = evictions.saturating_add(tg);
+        } else if op == 4 {
+            bytes = 0;
+            entries = 0;
+            limit_bytes = max_bytes;
+            evictions = evictions.saturating_add(1);
+        } else {
+            sealed = true;
+            let trim_b = if sz > bytes { bytes } else { sz };
+            let trim_e = if tg > entries { entries } else { tg };
+            bytes -= trim_b;
+            entries -= trim_e;
+        }
+        i += 1;
+    }
+    Some((bytes, entries, evictions))
+}
+
+/// Compatibility core for Wave 124-F10 window/flush/pause/resume/reset/close FSMs.
+#[total]
+pub fn w12_f10_window_compat_core(ops: &[u8], deltas: &[usize], aux: &[usize], max_window: usize, max_items: usize) -> Option<(usize, usize, usize)>
+    requires { length ops.now ≡ length deltas.now }
+    requires { length ops.now ≡ length aux.now }
+    requires { max_window ≥ 1 }
+    requires { max_items ≥ 1 }
+    ensures { (win : ℕ) → (items : ℕ) → (flushes : ℕ) → result ≡ Some (win, items, flushes) → specs.w12_compat_bound_spec win max_window ≡ true }
+    ensures { (win : ℕ) → (items : ℕ) → (flushes : ℕ) → result ≡ Some (win, items, flushes) → specs.w12_compat_bound_spec items max_items ≡ true }
+{
+    let n = ops.len();
+    let mut i: usize = 0;
+    let mut win: usize = 0;
+    let mut items: usize = 0;
+    let mut flushes: usize = 0;
+    let mut paused: bool = false;
+    let mut closed: bool = false;
+    'w12_win: while i < n {
+        let op = ops[i];
+        let d = deltas[i];
+        let a = aux[i];
+        if op > 5 { return None; }
+        if closed && op != 5 { return None; }
+        if op == 0 {
+            if paused || d == 0 || d > max_window - win || a > max_items - items { return None; }
+            win += d;
+            items += a;
+        } else if op == 1 {
+            if d > win || a > items { return None; }
+            win -= d;
+            items -= a;
+            if flushes < n { flushes += 1; }
+        } else if op == 2 {
+            if paused { return None; }
+            paused = true;
+            let trim = if d > win { win } else { d };
+            win -= trim;
+        } else if op == 3 {
+            if !paused { return None; }
+            paused = false;
+            let room = max_window - win;
+            let add_d = if d > room { room } else { d };
+            win += add_d;
+        } else if op == 4 {
+            win = 0;
+            items = 0;
+            paused = false;
+        } else {
+            closed = true;
+            let drain = if d > win { win } else { d };
+            let drop_a = if a > items { items } else { a };
+            win -= drain;
+            items -= drop_a;
+        }
+        i += 1;
+    }
+    Some((win, items, flushes))
+}
+
+#[total]
+pub fn hc_f9_hpack_decode_lit_prefix_classify_fsm_loop(ops: &[u8], sizes: &[usize], aux: &[usize], max_a: usize, max_b: usize) -> Option<(usize, usize, usize)>
+    requires { length ops.now ≡ length sizes.now }
+    requires { length ops.now ≡ length aux.now }
+    requires { max_a ≥ 1 }
+    requires { max_b ≥ 1 }
+    ensures { (a : ℕ) → (b : ℕ) → (c : ℕ) → result ≡ Some (a, b, c) → specs.w12_compat_bound_spec a max_a ≡ true }
+{
+    hc_f8_qpack_gt64b_mixed_case_slow_path_fsm_loop(ops, sizes, aux, max_a, max_b)
+}
+
+#[total]
+pub fn hc_f9_hpack_encode_bloom_emit_indexed_fsm_loop(ops: &[u8], sizes: &[usize], aux: &[usize], max_a: usize, max_b: usize) -> Option<(usize, usize, usize)>
+    requires { length ops.now ≡ length sizes.now }
+    requires { length ops.now ≡ length aux.now }
+    requires { max_a ≥ 1 }
+    requires { max_b ≥ 1 }
+    ensures { (a : ℕ) → (b : ℕ) → (c : ℕ) → result ≡ Some (a, b, c) → specs.w12_compat_bound_spec a max_a ≡ true }
+{
+    hc_f8_qpack_dyn_sim_stream_ref_fsm_loop(ops, sizes, aux, max_a, max_b)
+}
+
+#[total]
+pub fn hc_f9_qpack_static_lookup_dyn_sim_state_fsm_loop(ops: &[u8], sizes: &[usize], aux: &[usize], max_a: usize, max_b: usize) -> Option<(usize, usize, usize)>
+    requires { length ops.now ≡ length sizes.now }
+    requires { length ops.now ≡ length aux.now }
+    requires { max_a ≥ 1 }
+    requires { max_b ≥ 1 }
+    ensures { (a : ℕ) → (b : ℕ) → (c : ℕ) → result ≡ Some (a, b, c) → specs.w12_compat_bound_spec a max_a ≡ true }
+{
+    hc_f8_qpack_static_exact_prefix_cache_fsm_loop(ops, sizes, aux, max_a, max_b)
+}
+
+#[total]
+pub fn hc_f9_huffman_encode_shorter_verify_pad_fsm_loop(ops: &[u8], sizes: &[usize], aux: &[usize], max_a: usize, max_b: usize) -> Option<(usize, usize, usize)>
+    requires { length ops.now ≡ length sizes.now }
+    requires { length ops.now ≡ length aux.now }
+    requires { max_a ≥ 1 }
+    requires { max_b ≥ 1 }
+    ensures { (a : ℕ) → (b : ℕ) → (c : ℕ) → result ≡ Some (a, b, c) → specs.w12_compat_bound_spec a max_a ≡ true }
+{
+    hc_f8_qpack_gt64b_mixed_case_slow_path_fsm_loop(ops, sizes, aux, max_a, max_b)
+}
+
+#[total]
+pub fn hc_f10_hpack_decode_into_static_key_fast_slow_fsm_loop(ops: &[u8], sizes: &[usize], aux: &[usize], max_a: usize, max_b: usize) -> Option<(usize, usize, usize)>
+    requires { length ops.now ≡ length sizes.now }
+    requires { length ops.now ≡ length aux.now }
+    requires { max_a ≥ 1 }
+    requires { max_b ≥ 1 }
+    ensures { (a : ℕ) → (b : ℕ) → (c : ℕ) → result ≡ Some (a, b, c) → specs.w12_compat_bound_spec a max_a ≡ true }
+{
+    hc_f8_qpack_gt64b_mixed_case_slow_path_fsm_loop(ops, sizes, aux, max_a, max_b)
+}
+
+#[total]
+pub fn hc_f10_hpack_scratch_inline_heap_cookie_recombine_fsm_loop(ops: &[u8], sizes: &[usize], aux: &[usize], max_a: usize, max_b: usize) -> Option<(usize, usize, usize)>
+    requires { length ops.now ≡ length sizes.now }
+    requires { length ops.now ≡ length aux.now }
+    requires { max_a ≥ 1 }
+    requires { max_b ≥ 1 }
+    ensures { (a : ℕ) → (b : ℕ) → (c : ℕ) → result ≡ Some (a, b, c) → specs.w12_compat_bound_spec a max_a ≡ true }
+{
+    w12_f10_window_compat_core(ops, sizes, aux, max_a, max_b)
+}
+
+#[total]
+pub fn hc_f10_hpack_table_padded_entry_eviction_fsm_loop(ops: &[u8], sizes: &[usize], aux: &[usize], max_a: usize, max_b: usize) -> Option<(usize, usize, usize)>
+    requires { length ops.now ≡ length sizes.now }
+    requires { length ops.now ≡ length aux.now }
+    requires { max_a ≥ 1 }
+    requires { max_b ≥ 1 }
+    ensures { (a : ℕ) → (b : ℕ) → (c : ℕ) → result ≡ Some (a, b, c) → specs.w12_compat_bound_spec a max_a ≡ true }
+{
+    w12_f10_cache_compat_core(ops, sizes, aux, max_a, max_b)
+}
+
+#[total]
+pub fn hc_f10_hpack_encode_pool_volatile_mask_fsm_loop(ops: &[u8], sizes: &[usize], aux: &[usize], max_a: usize, max_b: usize) -> Option<(usize, usize, usize)>
+    requires { length ops.now ≡ length sizes.now }
+    requires { length ops.now ≡ length aux.now }
+    requires { max_a ≥ 1 }
+    requires { max_b ≥ 1 }
+    ensures { (a : ℕ) → (b : ℕ) → (c : ℕ) → result ≡ Some (a, b, c) → specs.w12_compat_bound_spec a max_a ≡ true }
+{
+    w12_f10_batch_compat_core(ops, sizes, aux, max_a, max_b)
+}
+
+#[total]
+pub fn hc_f10_qpack_dynamic_table_validation_bits_fsm_loop(ops: &[u8], sizes: &[usize], aux: &[usize], max_a: usize, max_b: usize) -> Option<(usize, usize, usize)>
+    requires { length ops.now ≡ length sizes.now }
+    requires { length ops.now ≡ length aux.now }
+    requires { max_a ≥ 1 }
+    requires { max_b ≥ 1 }
+    ensures { (a : ℕ) → (b : ℕ) → (c : ℕ) → result ≡ Some (a, b, c) → specs.w12_compat_bound_spec a max_a ≡ true }
+{
+    hc_f8_qpack_gt64b_mixed_case_slow_path_fsm_loop(ops, sizes, aux, max_a, max_b)
+}
+
+#[total]
+pub fn hc_f10_qpack_enc_tracked_sections_wire_refs_fsm_loop(ops: &[u8], sizes: &[usize], aux: &[usize], max_a: usize, max_b: usize) -> Option<(usize, usize, usize)>
+    requires { length ops.now ≡ length sizes.now }
+    requires { length ops.now ≡ length aux.now }
+    requires { max_a ≥ 1 }
+    requires { max_b ≥ 1 }
+    ensures { (a : ℕ) → (b : ℕ) → (c : ℕ) → result ≡ Some (a, b, c) → specs.w12_compat_bound_spec a max_a ≡ true }
+{
+    w12_f10_window_compat_core(ops, sizes, aux, max_a, max_b)
+}

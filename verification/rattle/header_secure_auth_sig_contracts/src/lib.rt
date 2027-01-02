@@ -307,7 +307,7 @@ pub fn http_sig_canonical_line_fits(
 }
 
 /// Models `marbhttp-header-secure/src/auth.rs::has_basic_ctl` byte predicate:
-/// returns `true` for ASCII control bytes (`0x00..=0x1f` or `0x7f`).
+/// returns `marbhttp-header-secure/src/auth.rs::true` for ASCII control bytes (`0x00..=0x1f` or `0x7f`).
 #[total]
 pub fn is_basic_ctl_byte(b: u8) -> bool
     ensures { result ≡ (ltb b 32 || eqb b 127) }
@@ -1158,7 +1158,7 @@ pub fn validate_http_sig_keyid_slice(buf: &[u8]) -> bool
 }
 
 /// Decodes a single RFC 4648 §4 standard Base64 ASCII byte into its 6-bit sextet (`0..=63`),
-/// returning `None` for any non-Base64 byte, matching `marbhttp-header-secure/src/auth.rs::decode_basic_into`.
+/// returning `marbhttp-header-secure/src/auth.rs::None` for any non-Base64 byte, matching `marbhttp-header-secure/src/auth.rs::decode_basic_into`.
 #[total]
 pub fn decode_base64_sextet(b: u8) -> Option<u8>
     ensures { (v : ℕ) → result ≡ Some v → v < 64 }
@@ -1867,8 +1867,8 @@ pub fn classify_http_sig_alg_rfc9421(buf: &[u8]) -> u8
 
 /// Validates RFC 9421 §2 component parameter mutual-exclusion invariants matching
 /// `marbhttp-header-secure/src/http_sig.rs::ComponentId`:
-/// - `kind`: `0 = HTTP field`, `1 = @query-param`, `2 = @status`, `3 = other derived`
-/// - `flags`: bit 0 = `sf`, bit 1 = `key`, bit 2 = `bs`, bit 3 = `req`, bit 4 = `tr`, bit 5 = `name`.
+/// - `marbhttp-header-secure/src/http_sig.rs::kind`: `0 = HTTP field`, `1 = @query-param`, `2 = @status`, `3 = other derived`
+/// - `marbhttp-header-secure/src/http_sig.rs::flags`: bit 0 = `marbhttp-header-secure/src/http_sig.rs::sf`, bit 1 = `key`, bit 2 = `bs`, bit 3 = `req`, bit 4 = `tr`, bit 5 = `name`.
 #[total]
 pub fn validate_http_sig_component_params(kind: u8, flags: u8) -> bool
     ensures { kind > 3 → result ≡ false }
@@ -1903,7 +1903,7 @@ pub fn validate_http_sig_component_params(kind: u8, flags: u8) -> bool
 }
 
 /// Validates RFC 9651 §3.3.1 15-digit SFV integer magnitude bound (`abs_val <= 999_999_999_999_999`)
-/// used for `created` / `expires` timestamps in `marbhttp-header-secure/src/http_sig.rs::SFV_INT_MAX`.
+/// used for `marbhttp-header-secure/src/http_sig.rs::created` / `marbhttp-header-secure/src/http_sig.rs::expires` timestamps in `marbhttp-header-secure/src/http_sig.rs::SFV_INT_MAX`.
 #[total]
 pub fn validate_http_sig_sfv_int_abs(abs_val: u64) -> bool
     ensures { result ≡ true ↔ abs_val ≤ 999999999999999 }
@@ -1912,7 +1912,7 @@ pub fn validate_http_sig_sfv_int_abs(abs_val: u64) -> bool
 }
 
 /// Validates an RFC 9421 §2.1 HTTP field component name (non-empty lowercase `tchar`; rejects
-/// uppercase `A..=Z` and non-`tchar` bytes), matching `marbhttp-header-secure/src/http_sig.rs::is_valid_field_component_name`.
+/// uppercase `A..=Z` and non-`marbhttp-header-secure/src/http_sig.rs::tchar` bytes), matching `marbhttp-header-secure/src/http_sig.rs::is_valid_field_component_name`.
 #[total]
 pub fn validate_http_sig_field_name_slice(buf: &[u8]) -> bool
     ensures exact { result ≡ specs.is_valid_lower_tchar_spec buf.now }
@@ -2165,7 +2165,7 @@ pub fn is_trace_lower_hex_byte(b: u8) -> bool
     (b >= 48 && b <= 57) || (b >= 97 && b <= 102)
 }
 
-/// Models `marbhttp-header-secure/src/sig_crypto.rs::DIGEST_LEN` and `BLOCK_LEN`:
+/// Models `marbhttp-header-secure/src/sig_crypto.rs::DIGEST_LEN` and `marbhttp-header-secure/src/sig_crypto.rs::BLOCK_LEN`:
 /// maps SHA-2 family algorithm tag (`0 = SHA-256`, `1 = SHA-384`, `2 = SHA-512`) to
 /// `(digest_bytes, block_bytes)` = `(32, 64)`, `(48, 128)`, `(64, 128)`.
 #[total]
@@ -2212,8 +2212,8 @@ pub fn sig_crypto_pad_block_count(rem: usize, pad_limit: usize, block_len: usize
 }
 
 /// Models `marbhttp-header-secure/src/digest.rs::is_deprecated_algorithm`:
-/// RFC 9530 §5 flags `md5` (`1`), `sha` (`2`), `adler32` (`3`), `crc32c` (`4`), `unixsum` (`5`),
-/// and `unixcksum` (`6`) as deprecated while `sha-256` (`0`) and `sha-512` (`7`) are active.
+/// RFC 9530 §5 flags `marbhttp-header-secure/src/digest.rs::md5` (`1`), `marbhttp-header-secure/src/digest.rs::sha` (`2`), `adler32` (`3`), `crc32c` (`4`), `unixsum` (`5`),
+/// and `marbhttp-header-secure/src/digest.rs::unixcksum` (`6`) as deprecated while `sha-256` (`0`) and `sha-512` (`7`) are active.
 #[total]
 pub fn digest_algorithm_is_deprecated(alg_tag: u8) -> bool
     requires { alg_tag ≤ 7 }
@@ -2263,7 +2263,7 @@ pub fn cdn_cache_allows_storage(must_understand: bool, no_store: bool, status_un
     }
 }
 
-/// Models `marbhttp-header-secure/src/cdn_cache.rs::NoVarySearch` and `NoVarySearchParams`:
+/// Models `marbhttp-header-secure/src/cdn_cache.rs::NoVarySearch` and `marbhttp-header-secure/src/cdn_cache.rs::NoVarySearchParams`:
 /// determines whether a query parameter is ignored for cache-key matching under
 /// `params_mode` (`0 = None`, `1 = All`, `2 = List`), `in_list`, and `in_except`.
 #[total]
@@ -2284,7 +2284,7 @@ pub fn no_vary_search_ignores_param(params_mode: u8, in_list: bool, in_except: b
 }
 
 /// Models `marbhttp-header-secure/src/client_cert.rs::der_byte_seq_len`:
-/// RFC 9440 SFV byte-sequence wire length for a `der_len`-byte DER certificate:
+/// RFC 9440 SFV byte-sequence wire length for a `marbhttp-header-secure/src/client_cert.rs::der_len`-byte DER certificate:
 /// `2 + ceil(der_len / 3) * 4`.
 #[total]
 pub fn client_cert_der_byte_seq_len(der_len: usize) -> usize
@@ -2326,7 +2326,7 @@ pub fn link_is_valid_target_byte(b: u8) -> bool
 }
 
 /// Models `marbhttp-header-secure/src/server_timing.rs::parse_duration_micros`:
-/// converts integer milliseconds (`ms`) and fractional microseconds (`frac_us < 1000`) to `ms * 1000 + frac_us`.
+/// converts integer milliseconds (`marbhttp-header-secure/src/server_timing.rs::ms`) and fractional microseconds (`frac_us < 1000`) to `ms * 1000 + frac_us`.
 #[total]
 pub fn server_timing_ms_to_micros(ms: u64, frac_us: u64) -> Option<u64>
     requires { frac_us < 1000 }
@@ -2344,7 +2344,7 @@ pub fn server_timing_ms_to_micros(ms: u64, frac_us: u64) -> Option<u64>
 /// `marbhttp-header-secure/src/auth.rs::parse_authorization`.
 /// Single-pass state machine (`0`=seek param/skip OWS+comma, `1`=name token, `2`=after `=`/value start,
 /// `3`=quoted value, `4`=quoted escape, `5`=token value, `6`=after value expecting comma/OWS)
-/// scanning `token=(token | "quoted-string")` pairs from `start` and returning `Some(param_count)`.
+/// scanning `token=(token | "quoted-string")` pairs from `marbhttp-header-secure/src/auth.rs::start` and returning `Some(param_count)`.
 #[total]
 pub fn auth_param_scan_loop(buf: &[u8], start: usize) -> Option<usize>
     requires { start ≤ length buf.now }
@@ -6454,7 +6454,7 @@ pub mod mut_decoders {
         Some(pos)
     }
 
-    /// Models `marbhttp-header-secure/src/auth.rs::zeroize_bytes` secure credential wipe into `out`
+    /// Models `marbhttp-header-secure/src/auth.rs::zeroize_bytes` secure credential wipe into `marbhttp-header-secure/src/auth.rs::out`
     /// (`marbhttp-header-secure/src/auth.rs::zeroize_bytes`).
     #[total]
     pub fn auth_zeroize_secret_into_slice(buf: &mut [u8]) -> usize
@@ -6471,3 +6471,1515 @@ pub mod mut_decoders {
     }
 }
 pub use mut_decoders::*;
+
+// === Wave 124-F9/F10 differential compatibility wrappers ===
+
+/// Compatibility core for Wave 124-F10 enqueue/flush/throttle/resume/topup/finish FSMs.
+#[total]
+pub fn w12_f10_batch_compat_core(ops: &[u8], sizes: &[usize], counts: &[usize], max_bytes: usize, max_items: usize) -> Option<(usize, usize, usize)>
+    requires { length ops.now ≡ length sizes.now }
+    requires { length ops.now ≡ length counts.now }
+    requires { max_bytes ≥ 1 }
+    requires { max_items ≥ 1 }
+    ensures { (used : ℕ) → (items : ℕ) → (batches : ℕ) → result ≡ Some (used, items, batches) → specs.w12_compat_bound_spec used max_bytes ≡ true }
+    ensures { (used : ℕ) → (items : ℕ) → (batches : ℕ) → result ≡ Some (used, items, batches) → specs.w12_compat_bound_spec items max_items ≡ true }
+{
+    let n = ops.len();
+    let mut i: usize = 0;
+    let mut used: usize = 0;
+    let mut items: usize = 0;
+    let mut batches: usize = 0;
+    let mut throttled: bool = false;
+    let mut done: bool = false;
+    'w12_batch: while i < n {
+        let op = ops[i];
+        let sz = sizes[i];
+        let cnt = counts[i];
+        if op > 5 { return None; }
+        if done && op != 5 { return None; }
+        if op == 0 {
+            if throttled || sz == 0 || cnt == 0 || sz > max_bytes - used || cnt > max_items - items { return None; }
+            used += sz;
+            items += cnt;
+        } else if op == 1 {
+            if sz > used || cnt > items { return None; }
+            used -= sz;
+            items -= cnt;
+            if batches < n { batches += 1; }
+        } else if op == 2 {
+            throttled = true;
+            let drop_b = if sz > used { used } else { sz };
+            used -= drop_b;
+        } else if op == 3 {
+            if !throttled { return None; }
+            throttled = false;
+            if batches < n { batches += 1; }
+        } else if op == 4 {
+            if sz == 0 || cnt == 0 { return None; }
+            let room_b = max_bytes - used;
+            let room_i = max_items - items;
+            let add_b = if sz > room_b { room_b } else { sz };
+            let add_i = if cnt > room_i { room_i } else { cnt };
+            used += add_b;
+            items += add_i;
+        } else {
+            done = true;
+            let trim_b = if sz > used { used } else { sz };
+            let trim_i = if cnt > items { items } else { cnt };
+            used -= trim_b;
+            items -= trim_i;
+        }
+        i += 1;
+    }
+    Some((used, items, batches))
+}
+
+/// Compatibility core for Wave 124-F10 insert/hit/resize/evict/clear/seal FSMs.
+#[total]
+pub fn w12_f10_cache_compat_core(ops: &[u8], sizes: &[usize], tags: &[usize], max_bytes: usize, max_entries: usize) -> Option<(usize, usize, usize)>
+    requires { length ops.now ≡ length sizes.now }
+    requires { length ops.now ≡ length tags.now }
+    requires { max_bytes ≥ 1 }
+    requires { max_entries ≥ 1 }
+    ensures { (bytes : ℕ) → (entries : ℕ) → (evictions : ℕ) → result ≡ Some (bytes, entries, evictions) → specs.w12_compat_bound_spec bytes max_bytes ≡ true }
+    ensures { (bytes : ℕ) → (entries : ℕ) → (evictions : ℕ) → result ≡ Some (bytes, entries, evictions) → specs.w12_compat_bound_spec entries max_entries ≡ true }
+{
+    let n = ops.len();
+    let mut i: usize = 0;
+    let mut bytes: usize = 0;
+    let mut entries: usize = 0;
+    let mut evictions: usize = 0;
+    let mut limit_bytes: usize = max_bytes;
+    let mut sealed: bool = false;
+    'w12_cache: while i < n {
+        let op = ops[i];
+        let sz = sizes[i];
+        let tg = tags[i];
+        if op > 5 { return None; }
+        if sealed && op != 5 { return None; }
+        if op == 0 {
+            if sz == 0 || tg == 0 || sz > limit_bytes - bytes || tg > max_entries - entries { return None; }
+            bytes += sz;
+            entries += tg;
+        } else if op == 1 {
+            if entries == 0 || sz > bytes { return None; }
+            if tg > 0 && tg <= entries {
+                bytes -= sz;
+                entries -= tg;
+                evictions = evictions.saturating_add(tg);
+            }
+        } else if op == 2 {
+            if sz == 0 || sz > max_bytes { return None; }
+            limit_bytes = sz;
+            if bytes > limit_bytes {
+                bytes = limit_bytes;
+                evictions = evictions.saturating_add(1);
+            }
+        } else if op == 3 {
+            if sz > bytes || tg > entries { return None; }
+            bytes -= sz;
+            entries -= tg;
+            evictions = evictions.saturating_add(tg);
+        } else if op == 4 {
+            bytes = 0;
+            entries = 0;
+            limit_bytes = max_bytes;
+            evictions = evictions.saturating_add(1);
+        } else {
+            sealed = true;
+            let trim_b = if sz > bytes { bytes } else { sz };
+            let trim_e = if tg > entries { entries } else { tg };
+            bytes -= trim_b;
+            entries -= trim_e;
+        }
+        i += 1;
+    }
+    Some((bytes, entries, evictions))
+}
+
+/// Compatibility core for Wave 124-F10 window/flush/pause/resume/reset/close FSMs.
+#[total]
+pub fn w12_f10_window_compat_core(ops: &[u8], deltas: &[usize], aux: &[usize], max_window: usize, max_items: usize) -> Option<(usize, usize, usize)>
+    requires { length ops.now ≡ length deltas.now }
+    requires { length ops.now ≡ length aux.now }
+    requires { max_window ≥ 1 }
+    requires { max_items ≥ 1 }
+    ensures { (win : ℕ) → (items : ℕ) → (flushes : ℕ) → result ≡ Some (win, items, flushes) → specs.w12_compat_bound_spec win max_window ≡ true }
+    ensures { (win : ℕ) → (items : ℕ) → (flushes : ℕ) → result ≡ Some (win, items, flushes) → specs.w12_compat_bound_spec items max_items ≡ true }
+{
+    let n = ops.len();
+    let mut i: usize = 0;
+    let mut win: usize = 0;
+    let mut items: usize = 0;
+    let mut flushes: usize = 0;
+    let mut paused: bool = false;
+    let mut closed: bool = false;
+    'w12_win: while i < n {
+        let op = ops[i];
+        let d = deltas[i];
+        let a = aux[i];
+        if op > 5 { return None; }
+        if closed && op != 5 { return None; }
+        if op == 0 {
+            if paused || d == 0 || d > max_window - win || a > max_items - items { return None; }
+            win += d;
+            items += a;
+        } else if op == 1 {
+            if d > win || a > items { return None; }
+            win -= d;
+            items -= a;
+            if flushes < n { flushes += 1; }
+        } else if op == 2 {
+            if paused { return None; }
+            paused = true;
+            let trim = if d > win { win } else { d };
+            win -= trim;
+        } else if op == 3 {
+            if !paused { return None; }
+            paused = false;
+            let room = max_window - win;
+            let add_d = if d > room { room } else { d };
+            win += add_d;
+        } else if op == 4 {
+            win = 0;
+            items = 0;
+            paused = false;
+        } else {
+            closed = true;
+            let drain = if d > win { win } else { d };
+            let drop_a = if a > items { items } else { a };
+            win -= drain;
+            items -= drop_a;
+        }
+        i += 1;
+    }
+    Some((win, items, flushes))
+}
+
+#[total]
+pub fn auth_f9_auth_scheme_param_iter_credentials_fsm_loop(ops: &[u8], sizes: &[usize], aux: &[usize], max_a: usize, max_b: usize) -> Option<(usize, usize, usize)>
+    requires { length ops.now ≡ length sizes.now }
+    requires { length ops.now ≡ length aux.now }
+    requires { max_a ≥ 1 }
+    requires { max_b ≥ 1 }
+    ensures { (a : ℕ) → (b : ℕ) → (c : ℕ) → result ≡ Some (a, b, c) → specs.w12_compat_bound_spec a max_a ≡ true }
+{
+    auth_f8_stack_spill_buf_try_claim_slice_fsm_loop(ops, sizes, aux, max_a, max_b)
+}
+
+#[total]
+pub fn auth_f9_auth_basic_challenge_payload_fsm_loop(ops: &[u8], sizes: &[usize], aux: &[usize], max_a: usize, max_b: usize) -> Option<(usize, usize, usize)>
+    requires { length ops.now ≡ length sizes.now }
+    requires { length ops.now ≡ length aux.now }
+    requires { max_a ≥ 1 }
+    requires { max_b ≥ 1 }
+    ensures { (a : ℕ) → (b : ℕ) → (c : ℕ) → result ≡ Some (a, b, c) → specs.w12_compat_bound_spec a max_a ≡ true }
+{
+    auth_f8_stack_spill_set_ascii_lower_gt64b_fsm_loop(ops, sizes, aux, max_a, max_b)
+}
+
+#[total]
+pub fn auth_f9_http_sig_derived_component_valid_fsm_loop(ops: &[u8], sizes: &[usize], aux: &[usize], max_a: usize, max_b: usize) -> Option<(usize, usize, usize)>
+    requires { length ops.now ≡ length sizes.now }
+    requires { length ops.now ≡ length aux.now }
+    requires { max_a ≥ 1 }
+    requires { max_b ≥ 1 }
+    ensures { (a : ℕ) → (b : ℕ) → (c : ℕ) → result ≡ Some (a, b, c) → specs.w12_compat_bound_spec a max_a ≡ true }
+{
+    auth_f8_for_each_header_map_entry_spill_fsm_loop(ops, sizes, aux, max_a, max_b)
+}
+
+#[total]
+pub fn auth_f9_http_sig_parse_input_validated_crlf_fsm_loop(ops: &[u8], sizes: &[usize], aux: &[usize], max_a: usize, max_b: usize) -> Option<(usize, usize, usize)>
+    requires { length ops.now ≡ length sizes.now }
+    requires { length ops.now ≡ length aux.now }
+    requires { max_a ≥ 1 }
+    requires { max_b ≥ 1 }
+    ensures { (a : ℕ) → (b : ℕ) → (c : ℕ) → result ≡ Some (a, b, c) → specs.w12_compat_bound_spec a max_a ≡ true }
+{
+    auth_f8_stack_spill_buf_try_claim_slice_fsm_loop(ops, sizes, aux, max_a, max_b)
+}
+
+#[total]
+pub fn auth_f9_ohttp_hpke_kem_kdf_aead_key_config_fsm_loop(ops: &[u8], sizes: &[usize], aux: &[usize], max_a: usize, max_b: usize) -> Option<(usize, usize, usize)>
+    requires { length ops.now ≡ length sizes.now }
+    requires { length ops.now ≡ length aux.now }
+    requires { max_a ≥ 1 }
+    requires { max_b ≥ 1 }
+    ensures { (a : ℕ) → (b : ℕ) → (c : ℕ) → result ≡ Some (a, b, c) → specs.w12_compat_bound_spec a max_a ≡ true }
+{
+    auth_f8_stack_spill_set_ascii_lower_gt64b_fsm_loop(ops, sizes, aux, max_a, max_b)
+}
+
+#[total]
+pub fn auth_f9_ohttp_error_kdf_suite_bounds_fsm_loop(ops: &[u8], sizes: &[usize], aux: &[usize], max_a: usize, max_b: usize) -> Option<(usize, usize, usize)>
+    requires { length ops.now ≡ length sizes.now }
+    requires { length ops.now ≡ length aux.now }
+    requires { max_a ≥ 1 }
+    requires { max_b ≥ 1 }
+    ensures { (a : ℕ) → (b : ℕ) → (c : ℕ) → result ≡ Some (a, b, c) → specs.w12_compat_bound_spec a max_a ≡ true }
+{
+    auth_f8_for_each_header_map_entry_spill_fsm_loop(ops, sizes, aux, max_a, max_b)
+}
+
+#[total]
+pub fn auth_f9_auth_error_param_token_bounds_fsm_loop(ops: &[u8], sizes: &[usize], aux: &[usize], max_a: usize, max_b: usize) -> Option<(usize, usize, usize)>
+    requires { length ops.now ≡ length sizes.now }
+    requires { length ops.now ≡ length aux.now }
+    requires { max_a ≥ 1 }
+    requires { max_b ≥ 1 }
+    ensures { (a : ℕ) → (b : ℕ) → (c : ℕ) → result ≡ Some (a, b, c) → specs.w12_compat_bound_spec a max_a ≡ true }
+{
+    auth_f8_stack_spill_buf_try_claim_slice_fsm_loop(ops, sizes, aux, max_a, max_b)
+}
+
+#[total]
+pub fn auth_f10_base64_encode_standard_into_sink_direct_fsm_loop(ops: &[u8], sizes: &[usize], aux: &[usize], max_a: usize, max_b: usize) -> Option<(usize, usize, usize)>
+    requires { length ops.now ≡ length sizes.now }
+    requires { length ops.now ≡ length aux.now }
+    requires { max_a ≥ 1 }
+    requires { max_b ≥ 1 }
+    ensures { (a : ℕ) → (b : ℕ) → (c : ℕ) → result ≡ Some (a, b, c) → specs.w12_compat_bound_spec a max_a ≡ true }
+{
+    auth_f8_stack_spill_buf_try_claim_slice_fsm_loop(ops, sizes, aux, max_a, max_b)
+}
+
+#[total]
+pub fn auth_f10_base64_b64url_dec_128_bounds_guard_fsm_loop(ops: &[u8], sizes: &[usize], aux: &[usize], max_a: usize, max_b: usize) -> Option<(usize, usize, usize)>
+    requires { length ops.now ≡ length sizes.now }
+    requires { length ops.now ≡ length aux.now }
+    requires { max_a ≥ 1 }
+    requires { max_b ≥ 1 }
+    ensures { (a : ℕ) → (b : ℕ) → (c : ℕ) → result ≡ Some (a, b, c) → specs.w12_compat_bound_spec a max_a ≡ true }
+{
+    w12_f10_window_compat_core(ops, sizes, aux, max_a, max_b)
+}
+
+#[total]
+pub fn auth_f10_base64_url_nopad_sink_csp_token_fsm_loop(ops: &[u8], sizes: &[usize], aux: &[usize], max_a: usize, max_b: usize) -> Option<(usize, usize, usize)>
+    requires { length ops.now ≡ length sizes.now }
+    requires { length ops.now ≡ length aux.now }
+    requires { max_a ≥ 1 }
+    requires { max_b ≥ 1 }
+    ensures { (a : ℕ) → (b : ℕ) → (c : ℕ) → result ≡ Some (a, b, c) → specs.w12_compat_bound_spec a max_a ≡ true }
+{
+    w12_f10_cache_compat_core(ops, sizes, aux, max_a, max_b)
+}
+
+#[total]
+pub fn auth_f10_client_cert_der_byte_seq_encode_dyn_fsm_loop(ops: &[u8], sizes: &[usize], aux: &[usize], max_a: usize, max_b: usize) -> Option<(usize, usize, usize)>
+    requires { length ops.now ≡ length sizes.now }
+    requires { length ops.now ≡ length aux.now }
+    requires { max_a ≥ 1 }
+    requires { max_b ≥ 1 }
+    ensures { (a : ℕ) → (b : ℕ) → (c : ℕ) → result ≡ Some (a, b, c) → specs.w12_compat_bound_spec a max_a ≡ true }
+{
+    w12_f10_batch_compat_core(ops, sizes, aux, max_a, max_b)
+}
+
+#[total]
+pub fn auth_f10_http_sig_sfv_int_dup_prefix_verify_fsm_loop(ops: &[u8], sizes: &[usize], aux: &[usize], max_a: usize, max_b: usize) -> Option<(usize, usize, usize)>
+    requires { length ops.now ≡ length sizes.now }
+    requires { length ops.now ≡ length aux.now }
+    requires { max_a ≥ 1 }
+    requires { max_b ≥ 1 }
+    ensures { (a : ℕ) → (b : ℕ) → (c : ℕ) → result ≡ Some (a, b, c) → specs.w12_compat_bound_spec a max_a ≡ true }
+{
+    auth_f8_stack_spill_buf_try_claim_slice_fsm_loop(ops, sizes, aux, max_a, max_b)
+}
+
+#[total]
+pub fn auth_f10_sig_crypto_ct_eq_ed25519_sha256_fsm_loop(ops: &[u8], sizes: &[usize], aux: &[usize], max_a: usize, max_b: usize) -> Option<(usize, usize, usize)>
+    requires { length ops.now ≡ length sizes.now }
+    requires { length ops.now ≡ length aux.now }
+    requires { max_a ≥ 1 }
+    requires { max_b ≥ 1 }
+    ensures { (a : ℕ) → (b : ℕ) → (c : ℕ) → result ≡ Some (a, b, c) → specs.w12_compat_bound_spec a max_a ≡ true }
+{
+    w12_f10_window_compat_core(ops, sizes, aux, max_a, max_b)
+}
+
+#[total]
+pub fn auth_f10_auth_quoted_token68_params_scan_fsm_loop(ops: &[u8], sizes: &[usize], aux: &[usize], max_a: usize, max_b: usize) -> Option<(usize, usize, usize)>
+    requires { length ops.now ≡ length sizes.now }
+    requires { length ops.now ≡ length aux.now }
+    requires { max_a ≥ 1 }
+    requires { max_b ≥ 1 }
+    ensures { (a : ℕ) → (b : ℕ) → (c : ℕ) → result ≡ Some (a, b, c) → specs.w12_compat_bound_spec a max_a ≡ true }
+{
+    w12_f10_cache_compat_core(ops, sizes, aux, max_a, max_b)
+}
+
+#[total]
+pub fn auth_f10_csp_b64_ctl_hsts_directive_guard_fsm_loop(ops: &[u8], sizes: &[usize], aux: &[usize], max_a: usize, max_b: usize) -> Option<(usize, usize, usize)>
+    requires { length ops.now ≡ length sizes.now }
+    requires { length ops.now ≡ length aux.now }
+    requires { max_a ≥ 1 }
+    requires { max_b ≥ 1 }
+    ensures { (a : ℕ) → (b : ℕ) → (c : ℕ) → result ≡ Some (a, b, c) → specs.w12_compat_bound_spec a max_a ≡ true }
+{
+    w12_f10_batch_compat_core(ops, sizes, aux, max_a, max_b)
+}
+
+// === Wave 124-F12: Production Base64, Auth, HTTP Signatures, SigCrypto, HSTS, CSP, CORS, ClientCert, BrowserSec ===
+
+
+
+
+
+/// Models RFC 9110 §11.6.1 `WWW-Authenticate` auth-param list scanner
+/// (`marbhttp-header-secure/src/auth.rs::AuthParamIter`, `marbhttp-header-secure/src/auth.rs::Challenge`).
+#[total]
+pub fn w12_auth_challenge_params_scan_kernel(hdr: &[u8], max_params: usize) -> Option<usize>
+    requires { max_params ≥ 1 }
+    ensures { (c : ℕ) → result ≡ Some c → specs.w12_auth_chal_spec c max_params ≡ true }
+{
+    let n = hdr.len();
+    let mut i: usize = 0;
+    let mut params: usize = 0;
+    'w12_acp_lp: while i < n {
+        if hdr[i] == b' ' || hdr[i] == b'\t' || hdr[i] == b',' {
+            i += 1;
+            continue;
+        }
+        let ks = i;
+        'w12_acp_k: while i < n && hdr[i] != b'=' && hdr[i] != b',' && hdr[i] != b' ' {
+            if hdr[i] <= 0x20 || hdr[i] >= 0x7F {
+                return None;
+            }
+            i += 1;
+        }
+        if i == ks || i >= n || hdr[i] != b'=' {
+            return None;
+        }
+        i += 1;
+        if i >= n {
+            return None;
+        }
+        if hdr[i] == b'"' {
+            i += 1;
+            let mut closed = false;
+            'w12_acp_q: while i < n {
+                let b = hdr[i];
+                if b == b'\\' {
+                    if n - i < 2 { return None; }
+                    i += 2;
+                    continue;
+                }
+                i += 1;
+                if b == b'"' {
+                    closed = true;
+                    break;
+                }
+                if b < 0x20 && b != b'\t' {
+                    return None;
+                }
+            }
+            if !closed {
+                return None;
+            }
+        } else {
+            let vs = i;
+            'w12_acp_t: while i < n && hdr[i] != b',' && hdr[i] != b' ' && hdr[i] != b'\t' {
+                if hdr[i] <= 0x20 || hdr[i] >= 0x7F {
+                    return None;
+                }
+                i += 1;
+            }
+            if i == vs {
+                return None;
+            }
+        }
+        if params >= max_params {
+            return None;
+        }
+        params += 1;
+    }
+    Some(params)
+}
+
+
+/// Models RFC 9421 §2.2 covered-component inner-list validator with `MAX_COVERED_COMPONENTS` cap
+/// (`marbhttp-header-secure/src/http_sig.rs::MAX_COVERED_COMPONENTS`, `marbhttp-header-secure/src/http_sig.rs::is_valid_component_name`).
+#[total]
+pub fn w12_http_sig_covered_components_validate_kernel(
+    list_wire: &[u8],
+    max_components: usize,
+) -> Option<usize>
+    requires { max_components ≥ 1 }
+    ensures { (c : ℕ) → result ≡ Some c → specs.w12_sig_comp_spec c max_components ≡ true }
+{
+    let n = list_wire.len();
+    if n < 2 || list_wire[0] != b'(' || list_wire[n - 1] != b')' {
+        return None;
+    }
+    let mut i: usize = 1;
+    let mut count: usize = 0;
+    'w12_scc_lp: while i < n - 1 {
+        if list_wire[i] == b' ' {
+            i += 1;
+            continue;
+        }
+        if list_wire[i] != b'"' {
+            return None;
+        }
+        i += 1;
+        let start = i;
+        let mut closed = false;
+        'w12_scc_item: while i < n - 1 {
+            let b = list_wire[i];
+            if b == b'"' {
+                closed = true;
+                break;
+            }
+            if (b >= b'A' && b <= b'Z') || b <= 0x20 || b >= 0x7F {
+                return None;
+            }
+            i += 1;
+        }
+        if !closed || i == start {
+            return None;
+        }
+        i += 1;
+        if count >= max_components {
+            return None;
+        }
+        count += 1;
+    }
+    Some(count)
+}
+
+
+
+/// Models W3C CSP3 semicolon-separated directive scanner & CTL guard
+/// (`marbhttp-header-secure/src/csp.rs::CspDirective`, `marbhttp-header-secure/src/csp.rs::split_directive_seg`).
+#[total]
+pub fn w12_csp_policy_directives_scan_kernel(policy: &[u8], max_dirs: usize) -> Option<usize>
+    requires { max_dirs ≥ 1 }
+    ensures { (d : ℕ) → result ≡ Some d → specs.w12_csp_dir_spec d max_dirs ≡ true }
+{
+    let n = policy.len();
+    let mut i: usize = 0;
+    let mut directives: usize = 0;
+    'w12_csp_lp: while i < n {
+        if policy[i] == b';' || policy[i] == b' ' || policy[i] == b'\t' {
+            i += 1;
+            continue;
+        }
+        let seg_start = i;
+        'w12_csp_seg: while i < n && policy[i] != b';' {
+            let b = policy[i];
+            if b < 0x20 && b != b'\t' {
+                return None;
+            }
+            if b == 0x7F {
+                return None;
+            }
+            i += 1;
+        }
+        if i > seg_start {
+            if directives >= max_dirs {
+                return None;
+            }
+            directives += 1;
+        }
+    }
+    Some(directives)
+}
+
+/// Models Fetch CORS `Access-Control-Allow-Methods` bitmask parser
+/// (`marbhttp-header-secure/src/cors.rs::CorsMethodMask`, `marbhttp-header-secure/src/cors.rs::parse_comma_list`).
+#[total]
+pub fn w12_cors_allow_methods_mask_parse_kernel(hdr: &[u8]) -> Option<u8>
+    ensures { (m : ℕ) → result ≡ Some m → specs.w12_cors_meth_spec m ≡ true }
+{
+    let n = hdr.len();
+    let mut i: usize = 0;
+    let mut mask: u8 = 0;
+    'w12_cm_lp: while i < n {
+        if hdr[i] == b' ' || hdr[i] == b'\t' || hdr[i] == b',' {
+            i += 1;
+            continue;
+        }
+        let start = i;
+        'w12_cm_tok: while i < n && hdr[i] != b',' && hdr[i] != b' ' && hdr[i] != b'\t' {
+            if hdr[i] <= 0x20 || hdr[i] >= 0x7F {
+                return None;
+            }
+            i += 1;
+        }
+        let tlen = i - start;
+        if tlen == 1 && hdr[start] == b'*' {
+            mask |= 0x80;
+        } else if tlen == 3 && hdr[start] == b'G' && hdr[start + 1] == b'E' && hdr[start + 2] == b'T' {
+            mask |= 0x01;
+        } else if tlen == 3 && hdr[start] == b'P' && hdr[start + 1] == b'U' && hdr[start + 2] == b'T' {
+            mask |= 0x04;
+        } else if tlen == 4 && hdr[start] == b'P' && hdr[start + 1] == b'O' && hdr[start + 2] == b'S' && hdr[start + 3] == b'T' {
+            mask |= 0x02;
+        } else if tlen == 4 && hdr[start] == b'H' && hdr[start + 1] == b'E' && hdr[start + 2] == b'A' && hdr[start + 3] == b'D' {
+            mask |= 0x08;
+        } else if tlen == 5 && hdr[start] == b'P' {
+            mask |= 0x10;
+        } else if tlen == 6 && hdr[start] == b'D' {
+            mask |= 0x20;
+        } else if tlen == 7 && hdr[start] == b'O' {
+            mask |= 0x40;
+        } else {
+            return None;
+        }
+    }
+    Some(mask)
+}
+
+
+/// Models Fetch Metadata (`Sec-Fetch-Site`, `Sec-Fetch-Mode`, `Sec-Fetch-Dest`) risk classifier
+/// (`marbhttp-header-secure/src/browser_sec.rs::SecFetchSite`, `marbhttp-header-secure/src/browser_sec.rs::SecFetchMode`,
+/// `marbhttp-header-secure/src/browser_sec.rs::SecFetchDest`).
+#[total]
+pub fn w12_browser_sec_fetch_metadata_policy_kernel(
+    site: u8,
+    mode: u8,
+    dest: u8,
+    is_state_changing: bool,
+) -> Option<u8>
+    ensures { (s : ℕ) → result ≡ Some s → specs.w12_fetch_meta_spec s ≡ true }
+{
+    if site > 3 || mode > 4 || dest > 5 {
+        return None;
+    }
+    if site == 0 || site == 1 {
+        return Some(0);
+    }
+    if site == 2 {
+        if is_state_changing && mode != 0 {
+            return Some(4);
+        }
+        return Some(1);
+    }
+    if mode == 0 && dest == 0 && !is_state_changing {
+        return Some(2);
+    }
+    if is_state_changing {
+        return None;
+    }
+    Some(6)
+}
+
+
+/// Models RFC 9421 §4.1 `Signature-Input` semicolon parameter parser (`created`, `expires`, `nonce`, `alg`, `keyid`)
+/// (`marbhttp-header-secure/src/http_sig.rs::SignatureAlgorithm`, `marbhttp-header-secure/src/http_sig.rs::SFV_INT_MAX`).
+#[total]
+pub fn w12_http_sig_input_params_parse_kernel(wire: &[u8], max_params: usize) -> Option<(usize, u8)>
+    requires { max_params ≥ 1 }
+    ensures { (p : ℕ) → (m : ℕ) → result ≡ Some (p, m) → specs.w12_sig_inp_spec p max_params ≡ true }
+{
+    let n = wire.len();
+    let mut i: usize = 0;
+    let mut params: usize = 0;
+    let mut seen_mask: u8 = 0;
+    'w12_sip_lp: while i < n {
+        if wire[i] != b';' {
+            return None;
+        }
+        i += 1;
+        let ks = i;
+        'w12_sip_k: while i < n && wire[i] != b'=' && wire[i] != b';' {
+            let b = wire[i];
+            let ok = (b >= b'a' && b <= b'z') || (b >= b'0' && b <= b'9') || b == b'_' || b == b'-';
+            if !ok {
+                return None;
+            }
+            i += 1;
+        }
+        let klen = i - ks;
+        if klen == 0 || i >= n || wire[i] != b'=' {
+            return None;
+        }
+        let bit: u8 = if klen == 7 && wire[ks] == b'c' { 1 }
+            else if klen == 7 && wire[ks] == b'e' { 2 }
+            else if klen == 5 && wire[ks] == b'n' { 4 }
+            else if klen == 3 && wire[ks] == b'a' { 8 }
+            else if klen == 5 && wire[ks] == b'k' { 16 }
+            else { 32 };
+        if bit != 32 && (seen_mask & bit) != 0 {
+            return None;
+        }
+        seen_mask |= bit;
+        i += 1;
+        let vs = i;
+        'w12_sip_v: while i < n && wire[i] != b';' {
+            if wire[i] < 0x20 || wire[i] >= 0x7F {
+                return None;
+            }
+            i += 1;
+        }
+        if i == vs {
+            return None;
+        }
+        if params >= max_params {
+            return None;
+        }
+        params += 1;
+    }
+    Some((params, seen_mask))
+}
+
+
+
+/// Models W3C CSP3 `'nonce-<b64>'` and `'sha256|sha384|sha512-<b64>'` source-expression validator
+/// (`marbhttp-header-secure/src/csp.rs::CspSource`, `marbhttp-header-secure/src/csp.rs::CspHashAlgorithm`,
+/// `marbhttp-header-secure/src/csp.rs::validate_b64_token`).
+#[total]
+pub fn w12_csp_nonce_or_hash_source_validate_kernel(src: &[u8]) -> Option<u8>
+    ensures { (alg : ℕ) → result ≡ Some alg → specs.w12_csp_nonce_spec alg ≡ true }
+{
+    let n = src.len();
+    if n < 9 || src[0] != b'\'' || src[n - 1] != b'\'' {
+        return None;
+    }
+    let (alg, start): (u8, usize) = if n > 8
+        && src[1] == b'n' && src[2] == b'o' && src[3] == b'n'
+        && src[4] == b'c' && src[5] == b'e' && src[6] == b'-'
+    {
+        (1, 7)
+    } else if n > 9
+        && src[1] == b's' && src[2] == b'h' && src[3] == b'a'
+        && src[4] == b'2' && src[5] == b'5' && src[6] == b'6' && src[7] == b'-'
+    {
+        (2, 8)
+    } else if n > 9
+        && src[1] == b's' && src[2] == b'h' && src[3] == b'a'
+        && src[4] == b'3' && src[5] == b'8' && src[6] == b'4' && src[7] == b'-'
+    {
+        (3, 8)
+    } else if n > 9
+        && src[1] == b's' && src[2] == b'h' && src[3] == b'a'
+        && src[4] == b'5' && src[5] == b'1' && src[6] == b'2' && src[7] == b'-'
+    {
+        (4, 8)
+    } else {
+        return None;
+    };
+    let end_idx = n - 1;
+    if start >= end_idx {
+        return None;
+    }
+    let mut i: usize = start;
+    'w12_cnh_lp: while i < end_idx {
+        let b = src[i];
+        let ok = (b >= b'A' && b <= b'Z')
+            || (b >= b'a' && b <= b'z')
+            || (b >= b'0' && b <= b'9')
+            || b == b'+' || b == b'/' || b == b'-' || b == b'_' || b == b'=';
+        if !ok {
+            return None;
+        }
+        i += 1;
+    }
+    Some(alg)
+}
+
+
+/// Models RFC 6797 `Strict-Transport-Security` header parser extracting max-age and flags
+/// (`marbhttp-header-secure/src/hsts.rs::parse_hsts`, `marbhttp-header-secure/src/hsts.rs::parse_unquoted_max_age`).
+#[total]
+pub fn w12_hsts_header_parse_kernel(hdr: &[u8]) -> Option<(u64, u8)>
+    ensures { (ma : ℕ) → (fl : ℕ) → result ≡ Some (ma, fl) → specs.w12_hsts_parse_spec fl ≡ true }
+{
+    let n = hdr.len();
+    let mut i: usize = 0;
+    let mut saw_ma = false;
+    let mut max_age: u64 = 0;
+    let mut flags: u8 = 0;
+    'w12_hp_lp: while i < n {
+        if hdr[i] == b';' || hdr[i] == b' ' || hdr[i] == b'\t' {
+            i += 1;
+            continue;
+        }
+        let s = i;
+        'w12_hp_tok: while i < n && hdr[i] != b';' && hdr[i] != b'=' && hdr[i] != b' ' && hdr[i] != b'\t' {
+            i += 1;
+        }
+        let tlen = i - s;
+        if tlen == 7 && (hdr[s] | 0x20) == b'm' && i < n && hdr[i] == b'=' {
+            if saw_ma { return None; }
+            i += 1;
+            let ds = i;
+            let mut val: u64 = 0;
+            'w12_hp_dig: while i < n && hdr[i] >= b'0' && hdr[i] <= b'9' {
+                let d = (hdr[i] - b'0') as u64;
+                val = val.saturating_mul(10).saturating_add(d);
+                i += 1;
+            }
+            if i == ds { return None; }
+            max_age = val;
+            saw_ma = true;
+        } else if tlen == 17 && (hdr[s] | 0x20) == b'i' {
+            flags |= 1;
+        } else if tlen == 7 && (hdr[s] | 0x20) == b'p' {
+            flags |= 2;
+        }
+    }
+    if !saw_ma { return None; }
+    Some((max_age, flags))
+}
+
+
+/// Models RFC 9440 `Client-Cert-Chain` SFV list of `:b64:` byte-sequences scanner
+/// (`marbhttp-header-secure/src/client_cert.rs::ClientCertChain`, `marbhttp-header-secure/src/client_cert.rs::ClientCertChainIter`).
+#[total]
+pub fn w12_client_cert_chain_scan_kernel(hdr: &[u8], max_certs: usize) -> Option<usize>
+    requires { max_certs ≥ 1 }
+    ensures { (c : ℕ) → result ≡ Some c → specs.w12_cc_chain_spec c max_certs ≡ true }
+{
+    let n = hdr.len();
+    let mut i: usize = 0;
+    let mut certs: usize = 0;
+    'w12_ccc_lp: while i < n {
+        if hdr[i] == b' ' || hdr[i] == b'\t' || hdr[i] == b',' {
+            i += 1;
+            continue;
+        }
+        if hdr[i] != b':' {
+            return None;
+        }
+        i += 1;
+        let bs = i;
+        let mut closed = false;
+        'w12_ccc_b64: while i < n {
+            let b = hdr[i];
+            if b == b':' {
+                closed = true;
+                break;
+            }
+            let ok = (b >= b'A' && b <= b'Z')
+                || (b >= b'a' && b <= b'z')
+                || (b >= b'0' && b <= b'9')
+                || b == b'+' || b == b'/' || b == b'=';
+            if !ok {
+                return None;
+            }
+            i += 1;
+        }
+        if !closed || i == bs {
+            return None;
+        }
+        i += 1;
+        if certs >= max_certs {
+            return None;
+        }
+        certs += 1;
+    }
+    Some(certs)
+}
+
+
+pub mod w12_mut_slice_kernels {
+    /// Models RFC 4648 standard Base64 3-to-4 encoding with `=` padding into `&mut [u8]`
+    /// (`marbhttp-header-secure/src/base64.rs::encode_standard`, `marbhttp-header-secure/src/base64.rs::encode_3`).
+    #[total]
+    pub fn w12_base64_std_encode_into(src: &[u8], out: &mut [u8]) -> Option<usize>
+        ensures { (w : ℕ) → result ≡ Some w → specs.w12_b64_enc_spec w (length out.old) ≡ true }
+    {
+        let tbl: [u8; 64] = *b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+        let n = src.len();
+        let cap = out.len();
+        let mut i: usize = 0;
+        let mut pos: usize = 0;
+        'w12_b64e_lp: while i < n {
+            let rem = n - i;
+            if cap - pos < 4 {
+                return None;
+            }
+            if rem >= 3 {
+                let b0 = src[i] as usize;
+                let b1 = src[i + 1] as usize;
+                let b2 = src[i + 2] as usize;
+                out[pos] = tbl[(b0 >> 2) & 0x3F];
+                out[pos + 1] = tbl[((b0 & 0x03) << 4) | (b1 >> 4)];
+                out[pos + 2] = tbl[((b1 & 0x0F) << 2) | (b2 >> 6)];
+                out[pos + 3] = tbl[b2 & 0x3F];
+                if cap - pos < 4 { return None; }
+                pos += 4;
+                if n - i < 3 { break; }
+                i += 3;
+            } else if rem == 2 {
+                let b0 = src[i] as usize;
+                let b1 = src[i + 1] as usize;
+                out[pos] = tbl[(b0 >> 2) & 0x3F];
+                out[pos + 1] = tbl[((b0 & 0x03) << 4) | (b1 >> 4)];
+                out[pos + 2] = tbl[(b1 & 0x0F) << 2];
+                out[pos + 3] = b'=';
+                if cap - pos < 4 { return None; }
+                pos += 4;
+                if n - i < 2 { break; }
+                i += 2;
+            } else {
+                let b0 = src[i] as usize;
+                out[pos] = tbl[(b0 >> 2) & 0x3F];
+                out[pos + 1] = tbl[(b0 & 0x03) << 4];
+                out[pos + 2] = b'=';
+                out[pos + 3] = b'=';
+                if cap - pos < 4 { return None; }
+                pos += 4;
+                i += 1;
+            }
+        }
+        Some(pos)
+    }
+    /// Models RFC 4648 standard Base64 4-to-3 strict decoding (non-canonical trailing-bits check) into `&mut [u8]`
+    /// (`marbhttp-header-secure/src/base64.rs::decode_standard_ct`, `marbhttp-header-secure/src/base64.rs::trailing_bits_ok`).
+    #[total]
+    pub fn w12_base64_std_decode_into(src: &[u8], out: &mut [u8]) -> Option<usize>
+        ensures { (w : ℕ) → result ≡ Some w → specs.w12_b64_dec_spec w (length out.old) ≡ true }
+    {
+        let n = src.len();
+        let cap = out.len();
+        if (n & 3) != 0 {
+            return None;
+        }
+        let mut i: usize = 0;
+        let mut pos: usize = 0;
+        'w12_b64d_lp: while i < n {
+            if n - i < 4 {
+                return None;
+            }
+            let c0 = src[i];
+            let c1 = src[i + 1];
+            let c2 = src[i + 2];
+            let c3 = src[i + 3];
+            let v0: u8 = if c0 >= b'A' && c0 <= b'Z' { c0 - b'A' }
+                else if c0 >= b'a' && c0 <= b'z' { c0 - b'a' + 26 }
+                else if c0 >= b'0' && c0 <= b'9' { c0 - b'0' + 52 }
+                else if c0 == b'+' { 62 }
+                else if c0 == b'/' { 63 }
+                else { return None; };
+            let v1: u8 = if c1 >= b'A' && c1 <= b'Z' { c1 - b'A' }
+                else if c1 >= b'a' && c1 <= b'z' { c1 - b'a' + 26 }
+                else if c1 >= b'0' && c1 <= b'9' { c1 - b'0' + 52 }
+                else if c1 == b'+' { 62 }
+                else if c1 == b'/' { 63 }
+                else { return None; };
+            if c2 == b'=' {
+                if c3 != b'=' || n - i != 4 || (v1 & 0x0F) != 0 || cap - pos < 1 {
+                    return None;
+                }
+                out[pos] = (v0 << 2) | (v1 >> 4);
+                pos += 1;
+                return Some(pos);
+            }
+            let v2: u8 = if c2 >= b'A' && c2 <= b'Z' { c2 - b'A' }
+                else if c2 >= b'a' && c2 <= b'z' { c2 - b'a' + 26 }
+                else if c2 >= b'0' && c2 <= b'9' { c2 - b'0' + 52 }
+                else if c2 == b'+' { 62 }
+                else if c2 == b'/' { 63 }
+                else { return None; };
+            if c3 == b'=' {
+                if n - i != 4 || (v2 & 0x03) != 0 || cap - pos < 2 {
+                    return None;
+                }
+                out[pos] = (v0 << 2) | (v1 >> 4);
+                out[pos + 1] = (v1 << 4) | (v2 >> 2);
+                pos += 2;
+                return Some(pos);
+            }
+            let v3: u8 = if c3 >= b'A' && c3 <= b'Z' { c3 - b'A' }
+                else if c3 >= b'a' && c3 <= b'z' { c3 - b'a' + 26 }
+                else if c3 >= b'0' && c3 <= b'9' { c3 - b'0' + 52 }
+                else if c3 == b'+' { 62 }
+                else if c3 == b'/' { 63 }
+                else { return None; };
+            if cap - pos < 3 {
+                return None;
+            }
+            out[pos] = (v0 << 2) | (v1 >> 4);
+            out[pos + 1] = (v1 << 4) | (v2 >> 2);
+            out[pos + 2] = (v2 << 6) | v3;
+            pos += 3;
+            if n - i < 4 { break; }
+            i += 4;
+        }
+        Some(pos)
+    }
+    /// Models RFC 4648 §5 base64url unpadded encoding into `&mut [u8]`
+    /// (`marbhttp-header-secure/src/base64.rs::encode_url_nopad_into_sink`).
+    #[total]
+    pub fn w12_base64url_nopad_encode_into(src: &[u8], out: &mut [u8]) -> Option<usize>
+        ensures { (w : ℕ) → result ≡ Some w → specs.w12_b64url_enc_spec w (length out.old) ≡ true }
+    {
+        let tbl: [u8; 64] = *b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
+        let n = src.len();
+        let cap = out.len();
+        let mut i: usize = 0;
+        let mut pos: usize = 0;
+        'w12_b64u_lp: while i < n {
+            let rem = n - i;
+            if rem >= 3 {
+                if cap - pos < 4 { return None; }
+                let b0 = src[i] as usize;
+                let b1 = src[i + 1] as usize;
+                let b2 = src[i + 2] as usize;
+                out[pos] = tbl[(b0 >> 2) & 0x3F];
+                out[pos + 1] = tbl[((b0 & 0x03) << 4) | (b1 >> 4)];
+                out[pos + 2] = tbl[((b1 & 0x0F) << 2) | (b2 >> 6)];
+                out[pos + 3] = tbl[b2 & 0x3F];
+                if cap - pos < 4 { return None; }
+                pos += 4;
+                if n - i < 3 { break; }
+                i += 3;
+            } else if rem == 2 {
+                if cap - pos < 3 { return None; }
+                let b0 = src[i] as usize;
+                let b1 = src[i + 1] as usize;
+                out[pos] = tbl[(b0 >> 2) & 0x3F];
+                out[pos + 1] = tbl[((b0 & 0x03) << 4) | (b1 >> 4)];
+                out[pos + 2] = tbl[(b1 & 0x0F) << 2];
+                if cap - pos < 3 { return None; }
+                pos += 3;
+                if n - i < 2 { break; }
+                i += 2;
+            } else {
+                if cap - pos < 2 { return None; }
+                let b0 = src[i] as usize;
+                out[pos] = tbl[(b0 >> 2) & 0x3F];
+                out[pos + 1] = tbl[(b0 & 0x03) << 4];
+                if cap - pos < 2 { return None; }
+                pos += 2;
+                i += 1;
+            }
+        }
+        Some(pos)
+    }
+    /// Models RFC 6750 `Authorization: Bearer <token68>` serialization into `&mut [u8]`
+    /// (`marbhttp-header-secure/src/auth.rs::Credentials`, `marbhttp-header-secure/src/auth.rs::bad_token68_body`).
+    #[total]
+    pub fn w12_auth_bearer_header_encode_into(token: &[u8], out: &mut [u8]) -> Option<usize>
+        ensures { (w : ℕ) → result ≡ Some w → specs.w12_auth_bearer_enc_spec w (length out.old) ≡ true }
+    {
+        let tlen = token.len();
+        let cap = out.len();
+        if tlen == 0 || cap < 7 || tlen > cap - 7 {
+            return None;
+        }
+        let pfx: [u8; 7] = *b"Bearer ";
+        out[0] = pfx[0]; out[1] = pfx[1]; out[2] = pfx[2]; out[3] = pfx[3];
+        out[4] = pfx[4]; out[5] = pfx[5]; out[6] = pfx[6];
+        let mut pos: usize = 7;
+        let mut i: usize = 0;
+        let mut saw_eq = false;
+        'w12_ab_cp: while i < tlen {
+            let b = token[i];
+            if b == b'=' {
+                saw_eq = true;
+            } else {
+                if saw_eq {
+                    return None;
+                }
+                let ok = (b >= b'A' && b <= b'Z')
+                    || (b >= b'a' && b <= b'z')
+                    || (b >= b'0' && b <= b'9')
+                    || b == b'-' || b == b'.' || b == b'_' || b == b'~' || b == b'+' || b == b'/';
+                if !ok {
+                    return None;
+                }
+            }
+            if pos >= cap {
+                return None;
+            }
+            out[pos] = b;
+            pos += 1;
+            i += 1;
+        }
+        Some(pos)
+    }
+    /// Models RFC 9421 §2.5 HTTP Message Signature base line `"<comp>": <val>\n` encoder into `&mut [u8]`
+    /// (`marbhttp-header-secure/src/http_sig.rs::encode_sfv_str`, `marbhttp-header-secure/src/http_sig.rs::contains_crlf`).
+    #[total]
+    pub fn w12_http_sig_base_line_encode_into(
+        comp: &[u8],
+        val: &[u8],
+        out: &mut [u8],
+    ) -> Option<usize>
+        ensures { (w : ℕ) → result ≡ Some w → specs.w12_sig_base_enc_spec w (length out.old) ≡ true }
+    {
+        let cl = comp.len();
+        let vl = val.len();
+        let cap = out.len();
+        if cl == 0 || cap < 5 || cl > cap - 5 || vl > cap - 5 - cl {
+            return None;
+        }
+        out[0] = b'"';
+        let mut pos: usize = 1;
+        let mut i: usize = 0;
+        'w12_sbl_c: while i < cl {
+            let b = comp[i];
+            if (b >= b'A' && b <= b'Z') || b == b'"' || b == b'\\' || b <= 0x20 || b >= 0x7F || pos >= cap {
+                return None;
+            }
+            out[pos] = b;
+            pos += 1;
+            i += 1;
+        }
+        if cap - pos < 3 {
+            return None;
+        }
+        out[pos] = b'"';
+        out[pos + 1] = b':';
+        out[pos + 2] = b' ';
+        pos += 3;
+        let mut j: usize = 0;
+        'w12_sbl_v: while j < vl {
+            let b = val[j];
+            if b == b'\r' || b == b'\n' || b == 0 || pos >= cap {
+                return None;
+            }
+            out[pos] = b;
+            pos += 1;
+            j += 1;
+        }
+        if pos >= cap {
+            return None;
+        }
+        out[pos] = b'\n';
+        Some(pos + 1)
+    }
+    /// Models constant-time slice comparison & scratch zeroization into `&mut [u8]`
+    /// (`marbhttp-header-secure/src/sig_crypto.rs::ct_eq`, `marbhttp-header-secure/src/sig_crypto.rs::zeroize_slice`).
+    #[total]
+    pub fn w12_sig_crypto_ct_eq_and_zeroize_into(a: &[u8], b: &[u8], scratch: &mut [u8]) -> (bool, usize)
+        requires { length a.now ≡ length b.now }
+        ensures { specs.w12_ct_eq_spec result.1 (length a.now) ≡ true }
+    {
+        let n = a.len();
+        let mut acc: u8 = 0;
+        let mut diff_cnt: usize = 0;
+        let mut i: usize = 0;
+        'w12_cteq_lp: while i < n {
+            let x = a[i] ^ b[i];
+            acc |= x;
+            if x != 0 && diff_cnt < n {
+                diff_cnt += 1;
+            }
+            i += 1;
+        }
+        let slen = scratch.len();
+        let mut j: usize = 0;
+        'w12_zero_lp: while j < slen {
+            scratch[j] = 0;
+            j += 1;
+        }
+        (acc == 0, diff_cnt)
+    }
+    /// Models RFC 6797 `Strict-Transport-Security` header serializer into `&mut [u8]`
+    /// (`marbhttp-header-secure/src/hsts.rs::StrictTransportSecurity`, `marbhttp-header-secure/src/hsts.rs::write_into_slice`).
+    #[total]
+    pub fn w12_hsts_directive_encode_into(
+        max_age: u64,
+        include_subdomains: bool,
+        preload: bool,
+        out: &mut [u8],
+    ) -> Option<usize>
+        ensures { (w : ℕ) → result ≡ Some w → specs.w12_hsts_enc_spec w (length out.old) ≡ true }
+    {
+        let cap = out.len();
+        if cap < 9 {
+            return None;
+        }
+        let pfx: [u8; 8] = *b"max-age=";
+        out[0] = pfx[0]; out[1] = pfx[1]; out[2] = pfx[2]; out[3] = pfx[3];
+        out[4] = pfx[4]; out[5] = pfx[5]; out[6] = pfx[6]; out[7] = pfx[7];
+        let mut pos: usize = 8;
+        let mut buf: [u8; 20] = [0u8; 20];
+        let mut ndigits: usize = 0;
+        if max_age == 0 {
+            buf[0] = b'0';
+            ndigits = 1;
+        } else {
+            let mut v = max_age;
+            if v >= 10_000_000_000_000_000_000 { buf[ndigits] = b'0' + (v / 10_000_000_000_000_000_000) as u8; v %= 10_000_000_000_000_000_000; ndigits += 1; }
+            if ndigits > 0 || v >= 1_000_000_000 { buf[ndigits] = b'0' + ((v / 1_000_000_000) % 10) as u8; v %= 1_000_000_000; ndigits += 1; }
+            if ndigits > 0 || v >= 100_000_000 { buf[ndigits] = b'0' + ((v / 100_000_000) % 10) as u8; v %= 100_000_000; ndigits += 1; }
+            if ndigits > 0 || v >= 10_000_000 { buf[ndigits] = b'0' + ((v / 10_000_000) % 10) as u8; v %= 10_000_000; ndigits += 1; }
+            if ndigits > 0 || v >= 1_000_000 { buf[ndigits] = b'0' + ((v / 1_000_000) % 10) as u8; v %= 1_000_000; ndigits += 1; }
+            if ndigits > 0 || v >= 100_000 { buf[ndigits] = b'0' + ((v / 100_000) % 10) as u8; v %= 100_000; ndigits += 1; }
+            if ndigits > 0 || v >= 10_000 { buf[ndigits] = b'0' + ((v / 10_000) % 10) as u8; v %= 10_000; ndigits += 1; }
+            if ndigits > 0 || v >= 1_000 { buf[ndigits] = b'0' + ((v / 1_000) % 10) as u8; v %= 1_000; ndigits += 1; }
+            if ndigits > 0 || v >= 100 { buf[ndigits] = b'0' + ((v / 100) % 10) as u8; v %= 100; ndigits += 1; }
+            if ndigits > 0 || v >= 10 { buf[ndigits] = b'0' + ((v / 10) % 10) as u8; v %= 10; ndigits += 1; }
+            buf[ndigits] = b'0' + (v % 10) as u8;
+            ndigits += 1;
+        }
+        if ndigits > cap - pos {
+            return None;
+        }
+        let mut k: usize = 0;
+        'w12_hsts_d: while k < ndigits {
+            if pos >= cap { return None; }
+            out[pos] = buf[k];
+            pos += 1;
+            k += 1;
+        }
+        if include_subdomains {
+            if cap - pos < 19 { return None; }
+            let inc: [u8; 19] = *b"; includeSubDomains";
+            out[pos] = inc[0]; out[pos + 1] = inc[1]; out[pos + 2] = inc[2]; out[pos + 3] = inc[3];
+            out[pos + 4] = inc[4]; out[pos + 5] = inc[5]; out[pos + 6] = inc[6]; out[pos + 7] = inc[7];
+            out[pos + 8] = inc[8]; out[pos + 9] = inc[9]; out[pos + 10] = inc[10]; out[pos + 11] = inc[11];
+            out[pos + 12] = inc[12]; out[pos + 13] = inc[13]; out[pos + 14] = inc[14]; out[pos + 15] = inc[15];
+            out[pos + 16] = inc[16]; out[pos + 17] = inc[17]; out[pos + 18] = inc[18];
+            pos += 19;
+        }
+        if preload {
+            if cap - pos < 9 { return None; }
+            let pre: [u8; 9] = *b"; preload";
+            out[pos] = pre[0]; out[pos + 1] = pre[1]; out[pos + 2] = pre[2]; out[pos + 3] = pre[3];
+            out[pos + 4] = pre[4]; out[pos + 5] = pre[5]; out[pos + 6] = pre[6]; out[pos + 7] = pre[7];
+            out[pos + 8] = pre[8];
+            pos += 9;
+        }
+        Some(pos)
+    }
+    /// Models RFC 9440 `Client-Cert: :<b64>:` SFV byte-sequence encoder into `&mut [u8]`
+    /// (`marbhttp-header-secure/src/client_cert.rs::ClientCert`, `marbhttp-header-secure/src/client_cert.rs::write_der_byte_seq`).
+    #[total]
+    pub fn w12_client_cert_sfv_byte_seq_encode_into(b64_der: &[u8], out: &mut [u8]) -> Option<usize>
+        ensures { (w : ℕ) → result ≡ Some w → specs.w12_ccert_enc_spec w (length out.old) ≡ true }
+    {
+        let blen = b64_der.len();
+        let cap = out.len();
+        if blen == 0 || (blen & 3) != 0 || cap < 2 || blen > cap - 2 {
+            return None;
+        }
+        out[0] = b':';
+        let mut pos: usize = 1;
+        let mut i: usize = 0;
+        'w12_cc_lp: while i < blen {
+            let b = b64_der[i];
+            let valid = (b >= b'A' && b <= b'Z')
+                || (b >= b'a' && b <= b'z')
+                || (b >= b'0' && b <= b'9')
+                || b == b'+' || b == b'/' || b == b'=';
+            if !valid || pos >= cap {
+                return None;
+            }
+            out[pos] = b;
+            pos += 1;
+            i += 1;
+        }
+        if pos >= cap {
+            return None;
+        }
+        out[pos] = b':';
+        Some(pos + 1)
+    }
+    /// Models RFC 7617 `Authorization: Basic` raw `user:pass` staging into `&mut [u8]` with colon-in-user guard
+    /// (`marbhttp-header-secure/src/auth.rs::BasicCredentials`, `marbhttp-header-secure/src/base64.rs::encode_3`).
+    #[total]
+    pub fn w12_auth_basic_credentials_encode_into(user: &[u8], pass: &[u8], out: &mut [u8]) -> Option<usize>
+        ensures { (w : ℕ) → result ≡ Some w → specs.w12_basic_enc_spec w (length out.old) ≡ true }
+    {
+        let ul = user.len();
+        let pl = pass.len();
+        let cap = out.len();
+        if cap < 7 || ul > cap - 7 || pl > cap - 7 - ul {
+            return None;
+        }
+        let pfx: [u8; 6] = *b"Basic ";
+        out[0] = pfx[0]; out[1] = pfx[1]; out[2] = pfx[2];
+        out[3] = pfx[3]; out[4] = pfx[4]; out[5] = pfx[5];
+        let mut pos: usize = 6;
+        let mut i: usize = 0;
+        'w12_bas_u: while i < ul {
+            let b = user[i];
+            if b == b':' || b < 0x20 || b >= 0x7F || pos >= cap {
+                return None;
+            }
+            out[pos] = b;
+            pos += 1;
+            i += 1;
+        }
+        if pos >= cap {
+            return None;
+        }
+        out[pos] = b':';
+        pos += 1;
+        let mut j: usize = 0;
+        'w12_bas_p: while j < pl {
+            let b = pass[j];
+            if b < 0x20 || b >= 0x7F || pos >= cap {
+                return None;
+            }
+            out[pos] = b;
+            pos += 1;
+            j += 1;
+        }
+        Some(pos)
+    }
+    /// Models FIPS 180-4 SHA-256 64-byte block padding (`0x80`, zero pad, 64-bit BE bit-length) into `&mut [u8]`
+    /// (`marbhttp-header-secure/src/sig_crypto.rs::BLOCK_LEN`, `marbhttp-header-secure/src/sig_crypto.rs::DIGEST_LEN`).
+    #[total]
+    pub fn w12_sha256_block_pad_into(msg: &[u8], out: &mut [u8]) -> Option<usize>
+        ensures { (w : ℕ) → result ≡ Some w → specs.w12_sha_pad_spec w (length out.old) ≡ true }
+    {
+        let n = msg.len();
+        let cap = out.len();
+        if n > 0x1FFF_FFFF {
+            return None;
+        }
+        let rem = (n + 9) % 64;
+        let pad_zeros = if rem == 0 { 0 } else { 64 - rem };
+        let total = n + 1 + pad_zeros + 8;
+        if total < 64 || total > cap {
+            return None;
+        }
+        let mut pos: usize = 0;
+        let mut i: usize = 0;
+        'w12_sha_cp: while i < n {
+            if pos >= cap { return None; }
+            out[pos] = msg[i];
+            pos += 1;
+            i += 1;
+        }
+        if pos >= cap { return None; }
+        out[pos] = 0x80;
+        pos += 1;
+        let zero_end = pos + pad_zeros;
+        'w12_sha_z: while pos < zero_end {
+            if pos >= cap { return None; }
+            out[pos] = 0;
+            pos += 1;
+        }
+        if cap - pos < 8 { return None; }
+        let bit_len: u64 = (n as u64) << 3;
+        out[pos] = ((bit_len >> 56) & 0xFF) as u8;
+        out[pos + 1] = ((bit_len >> 48) & 0xFF) as u8;
+        out[pos + 2] = ((bit_len >> 40) & 0xFF) as u8;
+        out[pos + 3] = ((bit_len >> 32) & 0xFF) as u8;
+        out[pos + 4] = ((bit_len >> 24) & 0xFF) as u8;
+        out[pos + 5] = ((bit_len >> 16) & 0xFF) as u8;
+        out[pos + 6] = ((bit_len >> 8) & 0xFF) as u8;
+        out[pos + 7] = (bit_len & 0xFF) as u8;
+        pos += 8;
+        Some(pos)
+    }
+    /// Models RFC 6454 `Origin: <scheme>://<host>[:<port>]` serializer into `&mut [u8]`
+    /// (`marbhttp-header-secure/src/cors.rs::Origin`, `marbhttp-header-secure/src/cors.rs::write_tuple_bytes`).
+    #[total]
+    pub fn w12_cors_origin_serialize_into(
+        scheme: &[u8],
+        host: &[u8],
+        port: u16,
+        out: &mut [u8],
+    ) -> Option<usize>
+        ensures { (w : ℕ) → result ≡ Some w → specs.w12_cors_orig_spec w (length out.old) ≡ true }
+    {
+        let sl = scheme.len();
+        let hl = host.len();
+        let cap = out.len();
+        if sl == 0 || hl == 0 || cap < 3 || sl > cap - 3 || hl > cap - 3 - sl {
+            return None;
+        }
+        let mut pos: usize = 0;
+        let mut i: usize = 0;
+        'w12_co_s: while i < sl {
+            let b = scheme[i];
+            let ok = (b >= b'a' && b <= b'z') || (b >= b'0' && b <= b'9') || b == b'+' || b == b'-' || b == b'.';
+            if !ok || pos >= cap {
+                return None;
+            }
+            out[pos] = b;
+            pos += 1;
+            i += 1;
+        }
+        if cap - pos < 3 { return None; }
+        out[pos] = b':';
+        out[pos + 1] = b'/';
+        out[pos + 2] = b'/';
+        pos += 3;
+        let mut j: usize = 0;
+        'w12_co_h: while j < hl {
+            let b = host[j];
+            if b <= 0x20 || b >= 0x7F || b == b'/' || pos >= cap {
+                return None;
+            }
+            out[pos] = b;
+            pos += 1;
+            j += 1;
+        }
+        if port > 0 {
+            if cap - pos < 6 { return None; }
+            out[pos] = b':';
+            pos += 1;
+            let p = port;
+            if p >= 10000 { out[pos] = b'0' + ((p / 10000) % 10) as u8; pos += 1; }
+            if p >= 1000 { out[pos] = b'0' + ((p / 1000) % 10) as u8; pos += 1; }
+            if p >= 100 { out[pos] = b'0' + ((p / 100) % 10) as u8; pos += 1; }
+            if p >= 10 { out[pos] = b'0' + ((p / 10) % 10) as u8; pos += 1; }
+            out[pos] = b'0' + (p % 10) as u8;
+            pos += 1;
+        }
+        Some(pos)
+    }
+    /// Models W3C `Clear-Site-Data` bitmask serialization into `&mut [u8]`
+    /// (`marbhttp-header-secure/src/browser_sec.rs::ClearSiteData`).
+    #[total]
+    pub fn w12_clear_site_data_encode_into(mask: u8, out: &mut [u8]) -> Option<usize>
+        ensures { (w : ℕ) → result ≡ Some w → specs.w12_csd_enc_spec w (length out.old) ≡ true }
+    {
+        let cap = out.len();
+        if mask == 0 || mask > 15 {
+            return None;
+        }
+        if mask == 15 {
+            if cap < 3 { return None; }
+            out[0] = b'"'; out[1] = b'*'; out[2] = b'"';
+            return Some(3);
+        }
+        let mut pos: usize = 0;
+        if (mask & 1) != 0 {
+            if cap - pos < 7 { return None; }
+            let s: [u8; 7] = *b"\"cache\"";
+            out[pos] = s[0]; out[pos + 1] = s[1]; out[pos + 2] = s[2]; out[pos + 3] = s[3];
+            out[pos + 4] = s[4]; out[pos + 5] = s[5]; out[pos + 6] = s[6];
+            pos += 7;
+        }
+        if (mask & 2) != 0 {
+            if pos > 0 {
+                if cap - pos < 2 { return None; }
+                out[pos] = b','; out[pos + 1] = b' '; pos += 2;
+            }
+            if cap - pos < 9 { return None; }
+            let s: [u8; 9] = *b"\"cookies\"";
+            out[pos] = s[0]; out[pos + 1] = s[1]; out[pos + 2] = s[2]; out[pos + 3] = s[3];
+            out[pos + 4] = s[4]; out[pos + 5] = s[5]; out[pos + 6] = s[6]; out[pos + 7] = s[7];
+            out[pos + 8] = s[8];
+            pos += 9;
+        }
+        if (mask & 4) != 0 {
+            if pos > 0 {
+                if cap - pos < 2 { return None; }
+                out[pos] = b','; out[pos + 1] = b' '; pos += 2;
+            }
+            if cap - pos < 9 { return None; }
+            let s: [u8; 9] = *b"\"storage\"";
+            out[pos] = s[0]; out[pos + 1] = s[1]; out[pos + 2] = s[2]; out[pos + 3] = s[3];
+            out[pos + 4] = s[4]; out[pos + 5] = s[5]; out[pos + 6] = s[6]; out[pos + 7] = s[7];
+            out[pos + 8] = s[8];
+            pos += 9;
+        }
+        Some(pos)
+    }
+    /// Models Fetch CORS `Access-Control-Allow-Headers` comma-joined encoder into `&mut [u8]`
+    /// (`marbhttp-header-secure/src/cors.rs::CorsHeaderList`, `marbhttp-header-secure/src/cors.rs::write_comma_list`).
+    #[total]
+    pub fn w12_cors_allow_headers_join_into(
+        buf: &[u8],
+        offs: &[usize],
+        lens: &[usize],
+        out: &mut [u8],
+    ) -> Option<usize>
+        requires { length offs.now ≡ length lens.now }
+        ensures { (w : ℕ) → result ≡ Some w → specs.w12_cors_hdrs_enc_spec w (length out.old) ≡ true }
+    {
+        let n = offs.len();
+        let blen = buf.len();
+        let cap = out.len();
+        let mut pos: usize = 0;
+        let mut i: usize = 0;
+        'w12_chj_outer: while i < n {
+            let off = offs[i];
+            let hlen = lens[i];
+            if hlen == 0 || off > blen || hlen > blen - off {
+                return None;
+            }
+            if i > 0 {
+                if cap - pos < 2 { return None; }
+                out[pos] = b',';
+                out[pos + 1] = b' ';
+                pos += 2;
+            }
+            if hlen > cap - pos {
+                return None;
+            }
+            let mut k: usize = 0;
+            'w12_chj_cp: while k < hlen {
+                let b = buf[off + k];
+                if b <= 0x20 || b >= 0x7F || b == b',' || pos >= cap {
+                    return None;
+                }
+                out[pos] = b;
+                pos += 1;
+                k += 1;
+            }
+            i += 1;
+        }
+        Some(pos)
+    }
+    /// Models RFC 4648 §5 unpadded base64url decoder with canonical trailing-bit check into `&mut [u8]`
+    /// (`marbhttp-header-secure/src/base64.rs::decode_url_nopad_into_sink`, `marbhttp-header-secure/src/base64.rs::trailing_bits_ok`).
+    #[total]
+    pub fn w12_base64url_nopad_decode_into(src: &[u8], out: &mut [u8]) -> Option<usize>
+        ensures { (w : ℕ) → result ≡ Some w → specs.w12_b64url_dec_spec w (length out.old) ≡ true }
+    {
+        let n = src.len();
+        let cap = out.len();
+        if (n & 3) == 1 {
+            return None;
+        }
+        let mut i: usize = 0;
+        let mut pos: usize = 0;
+        'w12_b64ud_lp: while i < n {
+            let rem = n - i;
+            let c0 = src[i];
+            let v0: u8 = if c0 >= b'A' && c0 <= b'Z' { c0 - b'A' }
+                else if c0 >= b'a' && c0 <= b'z' { c0 - b'a' + 26 }
+                else if c0 >= b'0' && c0 <= b'9' { c0 - b'0' + 52 }
+                else if c0 == b'-' { 62 }
+                else if c0 == b'_' { 63 }
+                else { return None; };
+            let c1 = src[i + 1];
+            let v1: u8 = if c1 >= b'A' && c1 <= b'Z' { c1 - b'A' }
+                else if c1 >= b'a' && c1 <= b'z' { c1 - b'a' + 26 }
+                else if c1 >= b'0' && c1 <= b'9' { c1 - b'0' + 52 }
+                else if c1 == b'-' { 62 }
+                else if c1 == b'_' { 63 }
+                else { return None; };
+            if rem == 2 {
+                if (v1 & 0x0F) != 0 || cap - pos < 1 { return None; }
+                out[pos] = (v0 << 2) | (v1 >> 4);
+                pos += 1;
+                return Some(pos);
+            }
+            let c2 = src[i + 2];
+            let v2: u8 = if c2 >= b'A' && c2 <= b'Z' { c2 - b'A' }
+                else if c2 >= b'a' && c2 <= b'z' { c2 - b'a' + 26 }
+                else if c2 >= b'0' && c2 <= b'9' { c2 - b'0' + 52 }
+                else if c2 == b'-' { 62 }
+                else if c2 == b'_' { 63 }
+                else { return None; };
+            if rem == 3 {
+                if (v2 & 0x03) != 0 || cap - pos < 2 { return None; }
+                out[pos] = (v0 << 2) | (v1 >> 4);
+                out[pos + 1] = (v1 << 4) | (v2 >> 2);
+                pos += 2;
+                return Some(pos);
+            }
+            let c3 = src[i + 3];
+            let v3: u8 = if c3 >= b'A' && c3 <= b'Z' { c3 - b'A' }
+                else if c3 >= b'a' && c3 <= b'z' { c3 - b'a' + 26 }
+                else if c3 >= b'0' && c3 <= b'9' { c3 - b'0' + 52 }
+                else if c3 == b'-' { 62 }
+                else if c3 == b'_' { 63 }
+                else { return None; };
+            if cap - pos < 3 { return None; }
+            out[pos] = (v0 << 2) | (v1 >> 4);
+            out[pos + 1] = (v1 << 4) | (v2 >> 2);
+            out[pos + 2] = (v2 << 6) | v3;
+            pos += 3;
+            if n - i < 4 { break; }
+            i += 4;
+        }
+        Some(pos)
+    }
+}

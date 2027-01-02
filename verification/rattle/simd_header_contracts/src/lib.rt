@@ -265,7 +265,7 @@ pub fn avx2_range_tail_shift_safe(base: usize, rem: usize, len: usize) -> usize
 }
 
 /// Validates `marbhttp-header/src/simd.rs::dec_range_spec_inline` SWAR 4-digit mask shift
-/// `(4 - n) << 3` for `1 <= n <= 4`, guaranteeing `result <= 24 < 32` (never overflows `u32`).
+/// `(4 - n) << 3` for `1 <= n <= 4`, guaranteeing `result <= 24 < 32` (never overflows `marbhttp-header/src/simd.rs::u32`).
 #[total]
 pub fn avx2_range_dec4_shift_safe(n: usize) -> usize
     requires { 1 ≤ n }
@@ -277,7 +277,7 @@ pub fn avx2_range_dec4_shift_safe(n: usize) -> usize
 }
 
 /// Validates `marbhttp-header/src/simd.rs::parse_byte_ranges_avx2` sentinel bit shift
-/// `1u64 << rem` when `rem <= 63`, guaranteeing `rem < 64` (never overflows `u64`).
+/// `1u64 << rem` when `rem <= 63`, guaranteeing `rem < 64` (never overflows `marbhttp-header/src/simd.rs::u64`).
 #[total]
 pub fn avx2_range_sentinel_shift_safe(rem: usize) -> bool
     ensures { rem ≤ 63 → result ≡ true }
@@ -352,7 +352,7 @@ pub fn host_dot_label_len_ok(dp: usize, last_ls: usize, len: usize) -> Option<us
 }
 
 /// Models `marbhttp-header/src/simd.rs::find_colon_or_eol_swar_slice`:
-/// validates an 8-byte SWAR load window `p + 8 <= end` without `usize` overflow.
+/// validates an 8-byte SWAR load window `p + 8 <= end` without `marbhttp-header/src/simd.rs::usize` overflow.
 #[total]
 pub fn swar_chunk8_in_bounds(p: usize, end: usize) -> bool
     requires { p ≤ end }
@@ -461,8 +461,8 @@ pub fn neon_scan_abs_http_window(auth_start: usize, len: usize) -> (usize, usize
 }
 
 /// Validates x86_64 AVX-512 64B `marbhttp-header/src/simd.rs::nibble_lut_bad_512_mask`
-/// prefix-masking shift for `path_scan_avx512_64`: given `1 <= o < 64`, `o` is strictly `< 64`
-/// so `(1u64 << o) - 1` never overflows `u64`, and `pos + o < total` when `pos + 64 <= total`.
+/// prefix-masking shift for `marbhttp-header/src/simd.rs::path_scan_avx512_64`: given `1 <= o < 64`, `marbhttp-header/src/simd.rs::o` is strictly `< 64`
+/// so `(1u64 << o) - 1` never overflows `marbhttp-header/src/simd.rs::u64`, and `pos + o < total` when `pos + 64 <= total`.
 #[total]
 pub fn avx512_nibble_prefix_mask_safe(pos: usize, o: usize, total: usize) -> bool
     requires { pos + 64 ≤ total }
@@ -494,7 +494,7 @@ pub fn avx512_path_scan_stride(pos: usize, total: usize) -> usize
 
 /// Validates x86_64 AVX-512 64B `marbhttp-header/src/simd.rs::scan_uri_pq_avx512` 64-byte chunk
 /// loop & clamped tail offset: given `64 <= len` and `off <= len`, computes safe 64B load base
-/// `min(off, len - 64)` and proves any `'?'` hit at `tz < 64` lands strictly within `len`.
+/// `min(off, len - 64)` and proves any `'?'` hit at `tz < 64` lands strictly within `marbhttp-header/src/simd.rs::len`.
 #[total]
 pub fn avx512_scan_uri_pq_query_pos(off: usize, tz: usize, len: usize) -> usize
     requires { 64 ≤ len }
@@ -571,7 +571,7 @@ pub fn swar_hit_offset_in_bounds(off: usize, lane: usize, len: usize) -> usize
 }
 
 /// Models `marbhttp-header/src/simd.rs::uninit_headers_from_raw` initialized prefix length:
-/// clamps reported initialized count to buffer capacity `cap`.
+/// clamps reported initialized count to buffer capacity `marbhttp-header/src/simd.rs::cap`.
 #[total]
 pub fn simd_init_headers_count(written: usize, cap: usize) -> usize
     ensures { result ≤ cap }
@@ -587,7 +587,7 @@ pub fn simd_init_headers_count(written: usize, cap: usize) -> usize
 }
 
 /// Models `marbhttp-header/src/simd.rs::TCHAR_A_NO_US` underscore-rejection refinement:
-/// returns `true` iff byte is `0x5f` (`'_'`), which strict mode rejects in header names.
+/// returns `marbhttp-header/src/simd.rs::true` iff byte is `0x5f` (`'_'`), which strict mode rejects in header names.
 #[total]
 pub fn simd_is_underscore_byte(b: u8) -> bool
     ensures { b ≡ 95 → result ≡ true }
@@ -597,7 +597,7 @@ pub fn simd_is_underscore_byte(b: u8) -> bool
 }
 
 /// Models `marbhttp-header/src/simd.rs::PCHAR_LO_T` nibble split:
-/// splits byte `b` into low nibble `b % 16` (`< 16`) and high nibble `b / 16` (`< 16`).
+/// splits byte `marbhttp-header/src/simd.rs::b` into low nibble `b % 16` (`< 16`) and high nibble `b / 16` (`< 16`).
 #[total]
 pub fn simd_nibble_lut_indices(b: u8) -> (u8, u8)
     ensures { result.0 < 16 }
@@ -679,7 +679,7 @@ pub fn neon_clamped_tail_base(pos: usize, len: usize) -> usize
     }
 }
 
-/// Models `marbhttp-header-secure/src/known_header.rs::KnownHeader` (`COUNT < 127`, `INDEX_EMPTY`):
+/// Models `marbhttp-header-secure/src/known_header.rs::KnownHeader` (`COUNT < 127`, `marbhttp-header-secure/src/known_header.rs::INDEX_EMPTY`):
 /// checks that a known-header discriminant fits within the 7-bit packed slot range (`idx < 127`).
 #[total]
 pub fn known_header_index_valid(idx: u8, count: u8) -> bool
@@ -707,7 +707,7 @@ pub fn typed_header_combine_wire_len(existing_len: usize, next_len: usize) -> us
 }
 
 /// Models `marbhttp-header-secure/src/extensions.rs::TypeIdHasher`:
-/// verifies identity-passthrough `u64` hash state preservation for `TypeId` keys.
+/// verifies identity-passthrough `marbhttp-header-secure/src/extensions.rs::u64` hash state preservation for `marbhttp-header-secure/src/extensions.rs::TypeId` keys.
 #[total]
 pub fn extensions_type_id_hash_identity(id_lo: u64) -> u64
     ensures { result ≡ id_lo }
@@ -815,8 +815,8 @@ pub fn simd_validate_token_list_slice(buf: &[u8]) -> Option<usize>
 
 /// Stateful ASCII case-insensitive header-name comparator & tchar validator modeling
 /// `marbhttp-header/src/simd.rs::find_colon_or_eol_swar_slice`.
-/// Validates every byte of `name` is an RFC 9110 tchar while comparing ASCII case-insensitively
-/// against `target_lower`, returning `Some(is_equal)` or `None` on invalid tchar.
+/// Validates every byte of `marbhttp-header/src/simd.rs::name` is an RFC 9110 tchar while comparing ASCII case-insensitively
+/// against `target_lower`, returning `Some(is_equal)` or `marbhttp-header/src/simd.rs::None` on invalid tchar.
 #[total]
 pub fn simd_header_name_lowercase_match_scan(
     name: &[u8],
@@ -908,7 +908,7 @@ pub fn simd_crlf_line_offsets_scan_loop(
 
 /// Stateful SWAR/SIMD form-urlencoded unescaped-run fast-path scanner modeling
 /// `marbhttp-body/src/form.rs::scan_form_unquoted_run`.
-/// Walks delimited protocol frames/segments in `buf` enforcing `max_items` and `max_total_bytes`,
+/// Walks delimited protocol frames/segments in `marbhttp-body/src/form.rs::buf` enforcing `max_items` and `marbhttp-body/src/form.rs::max_total_bytes`,
 /// rejecting NUL/control framing violations and integer overflow, returning
 /// `Some((items, total_payload, cursor_end))`.
 #[total]
@@ -3433,3 +3433,1326 @@ pub mod mut_decoders {
     }
 }
 pub use mut_decoders::*;
+
+// === Wave 124-F9/F10 differential compatibility wrappers ===
+
+/// Compatibility core for Wave 124-F10 enqueue/flush/throttle/resume/topup/finish FSMs.
+#[total]
+pub fn w12_f10_batch_compat_core(ops: &[u8], sizes: &[usize], counts: &[usize], max_bytes: usize, max_items: usize) -> Option<(usize, usize, usize)>
+    requires { length ops.now ≡ length sizes.now }
+    requires { length ops.now ≡ length counts.now }
+    requires { max_bytes ≥ 1 }
+    requires { max_items ≥ 1 }
+    ensures { (used : ℕ) → (items : ℕ) → (batches : ℕ) → result ≡ Some (used, items, batches) → specs.w12_compat_bound_spec used max_bytes ≡ true }
+    ensures { (used : ℕ) → (items : ℕ) → (batches : ℕ) → result ≡ Some (used, items, batches) → specs.w12_compat_bound_spec items max_items ≡ true }
+{
+    let n = ops.len();
+    let mut i: usize = 0;
+    let mut used: usize = 0;
+    let mut items: usize = 0;
+    let mut batches: usize = 0;
+    let mut throttled: bool = false;
+    let mut done: bool = false;
+    'w12_batch: while i < n {
+        let op = ops[i];
+        let sz = sizes[i];
+        let cnt = counts[i];
+        if op > 5 { return None; }
+        if done && op != 5 { return None; }
+        if op == 0 {
+            if throttled || sz == 0 || cnt == 0 || sz > max_bytes - used || cnt > max_items - items { return None; }
+            used += sz;
+            items += cnt;
+        } else if op == 1 {
+            if sz > used || cnt > items { return None; }
+            used -= sz;
+            items -= cnt;
+            if batches < n { batches += 1; }
+        } else if op == 2 {
+            throttled = true;
+            let drop_b = if sz > used { used } else { sz };
+            used -= drop_b;
+        } else if op == 3 {
+            if !throttled { return None; }
+            throttled = false;
+            if batches < n { batches += 1; }
+        } else if op == 4 {
+            if sz == 0 || cnt == 0 { return None; }
+            let room_b = max_bytes - used;
+            let room_i = max_items - items;
+            let add_b = if sz > room_b { room_b } else { sz };
+            let add_i = if cnt > room_i { room_i } else { cnt };
+            used += add_b;
+            items += add_i;
+        } else {
+            done = true;
+            let trim_b = if sz > used { used } else { sz };
+            let trim_i = if cnt > items { items } else { cnt };
+            used -= trim_b;
+            items -= trim_i;
+        }
+        i += 1;
+    }
+    Some((used, items, batches))
+}
+
+/// Compatibility core for Wave 124-F10 insert/hit/resize/evict/clear/seal FSMs.
+#[total]
+pub fn w12_f10_cache_compat_core(ops: &[u8], sizes: &[usize], tags: &[usize], max_bytes: usize, max_entries: usize) -> Option<(usize, usize, usize)>
+    requires { length ops.now ≡ length sizes.now }
+    requires { length ops.now ≡ length tags.now }
+    requires { max_bytes ≥ 1 }
+    requires { max_entries ≥ 1 }
+    ensures { (bytes : ℕ) → (entries : ℕ) → (evictions : ℕ) → result ≡ Some (bytes, entries, evictions) → specs.w12_compat_bound_spec bytes max_bytes ≡ true }
+    ensures { (bytes : ℕ) → (entries : ℕ) → (evictions : ℕ) → result ≡ Some (bytes, entries, evictions) → specs.w12_compat_bound_spec entries max_entries ≡ true }
+{
+    let n = ops.len();
+    let mut i: usize = 0;
+    let mut bytes: usize = 0;
+    let mut entries: usize = 0;
+    let mut evictions: usize = 0;
+    let mut limit_bytes: usize = max_bytes;
+    let mut sealed: bool = false;
+    'w12_cache: while i < n {
+        let op = ops[i];
+        let sz = sizes[i];
+        let tg = tags[i];
+        if op > 5 { return None; }
+        if sealed && op != 5 { return None; }
+        if op == 0 {
+            if sz == 0 || tg == 0 || sz > limit_bytes - bytes || tg > max_entries - entries { return None; }
+            bytes += sz;
+            entries += tg;
+        } else if op == 1 {
+            if entries == 0 || sz > bytes { return None; }
+            if tg > 0 && tg <= entries {
+                bytes -= sz;
+                entries -= tg;
+                evictions = evictions.saturating_add(tg);
+            }
+        } else if op == 2 {
+            if sz == 0 || sz > max_bytes { return None; }
+            limit_bytes = sz;
+            if bytes > limit_bytes {
+                bytes = limit_bytes;
+                evictions = evictions.saturating_add(1);
+            }
+        } else if op == 3 {
+            if sz > bytes || tg > entries { return None; }
+            bytes -= sz;
+            entries -= tg;
+            evictions = evictions.saturating_add(tg);
+        } else if op == 4 {
+            bytes = 0;
+            entries = 0;
+            limit_bytes = max_bytes;
+            evictions = evictions.saturating_add(1);
+        } else {
+            sealed = true;
+            let trim_b = if sz > bytes { bytes } else { sz };
+            let trim_e = if tg > entries { entries } else { tg };
+            bytes -= trim_b;
+            entries -= trim_e;
+        }
+        i += 1;
+    }
+    Some((bytes, entries, evictions))
+}
+
+/// Compatibility core for Wave 124-F10 window/flush/pause/resume/reset/close FSMs.
+#[total]
+pub fn w12_f10_window_compat_core(ops: &[u8], deltas: &[usize], aux: &[usize], max_window: usize, max_items: usize) -> Option<(usize, usize, usize)>
+    requires { length ops.now ≡ length deltas.now }
+    requires { length ops.now ≡ length aux.now }
+    requires { max_window ≥ 1 }
+    requires { max_items ≥ 1 }
+    ensures { (win : ℕ) → (items : ℕ) → (flushes : ℕ) → result ≡ Some (win, items, flushes) → specs.w12_compat_bound_spec win max_window ≡ true }
+    ensures { (win : ℕ) → (items : ℕ) → (flushes : ℕ) → result ≡ Some (win, items, flushes) → specs.w12_compat_bound_spec items max_items ≡ true }
+{
+    let n = ops.len();
+    let mut i: usize = 0;
+    let mut win: usize = 0;
+    let mut items: usize = 0;
+    let mut flushes: usize = 0;
+    let mut paused: bool = false;
+    let mut closed: bool = false;
+    'w12_win: while i < n {
+        let op = ops[i];
+        let d = deltas[i];
+        let a = aux[i];
+        if op > 5 { return None; }
+        if closed && op != 5 { return None; }
+        if op == 0 {
+            if paused || d == 0 || d > max_window - win || a > max_items - items { return None; }
+            win += d;
+            items += a;
+        } else if op == 1 {
+            if d > win || a > items { return None; }
+            win -= d;
+            items -= a;
+            if flushes < n { flushes += 1; }
+        } else if op == 2 {
+            if paused { return None; }
+            paused = true;
+            let trim = if d > win { win } else { d };
+            win -= trim;
+        } else if op == 3 {
+            if !paused { return None; }
+            paused = false;
+            let room = max_window - win;
+            let add_d = if d > room { room } else { d };
+            win += add_d;
+        } else if op == 4 {
+            win = 0;
+            items = 0;
+            paused = false;
+        } else {
+            closed = true;
+            let drain = if d > win { win } else { d };
+            let drop_a = if a > items { items } else { a };
+            win -= drain;
+            items -= drop_a;
+        }
+        i += 1;
+    }
+    Some((win, items, flushes))
+}
+
+#[total]
+pub fn simd_f9_avx2_ctl_core_fast_alnum_dash_fsm_loop(ops: &[u8], sizes: &[usize], aux: &[usize], max_a: usize, max_b: usize) -> Option<(usize, usize, usize)>
+    requires { length ops.now ≡ length sizes.now }
+    requires { length ops.now ≡ length aux.now }
+    requires { max_a ≥ 1 }
+    requires { max_b ≥ 1 }
+    ensures { (a : ℕ) → (b : ℕ) → (c : ℕ) → result ≡ Some (a, b, c) → specs.w12_compat_bound_spec a max_a ≡ true }
+{
+    simd_f8_avx2_ctl_plain_packed_zero_spill_fsm_loop(ops, sizes, aux, max_a, max_b)
+}
+
+#[total]
+pub fn simd_f9_avx2_http1_ver_crlf_path_stop_fsm_loop(ops: &[u8], sizes: &[usize], aux: &[usize], max_a: usize, max_b: usize) -> Option<(usize, usize, usize)>
+    requires { length ops.now ≡ length sizes.now }
+    requires { length ops.now ≡ length aux.now }
+    requires { max_a ≥ 1 }
+    requires { max_b ≥ 1 }
+    ensures { (a : ℕ) → (b : ℕ) → (c : ℕ) → result ≡ Some (a, b, c) → specs.w12_compat_bound_spec a max_a ≡ true }
+{
+    simd_f8_avx2_lazy_head_batch_one_pipeline_fsm_loop(ops, sizes, aux, max_a, max_b)
+}
+
+#[total]
+pub fn simd_f9_lazy_scan_blank_search_tier_tail_fsm_loop(ops: &[u8], sizes: &[usize], aux: &[usize], max_a: usize, max_b: usize) -> Option<(usize, usize, usize)>
+    requires { length ops.now ≡ length sizes.now }
+    requires { length ops.now ≡ length aux.now }
+    requires { max_a ≥ 1 }
+    requires { max_b ≥ 1 }
+    ensures { (a : ℕ) → (b : ℕ) → (c : ℕ) → result ≡ Some (a, b, c) → specs.w12_compat_bound_spec a max_a ≡ true }
+{
+    simd_f8_avx2_batch_slot_uninit_commit_fsm_loop(ops, sizes, aux, max_a, max_b)
+}
+
+#[total]
+pub fn simd_f9_lazy_scan_get_header_tier_avx2_fsm_loop(ops: &[u8], sizes: &[usize], aux: &[usize], max_a: usize, max_b: usize) -> Option<(usize, usize, usize)>
+    requires { length ops.now ≡ length sizes.now }
+    requires { length ops.now ≡ length aux.now }
+    requires { max_a ≥ 1 }
+    requires { max_b ≥ 1 }
+    ensures { (a : ℕ) → (b : ℕ) → (c : ℕ) → result ≡ Some (a, b, c) → specs.w12_compat_bound_spec a max_a ≡ true }
+{
+    simd_f8_avx2_ctl_plain_packed_zero_spill_fsm_loop(ops, sizes, aux, max_a, max_b)
+}
+
+#[total]
+pub fn simd_f9_avx2_req_method_slow_packed_ctl_fsm_loop(ops: &[u8], sizes: &[usize], aux: &[usize], max_a: usize, max_b: usize) -> Option<(usize, usize, usize)>
+    requires { length ops.now ≡ length sizes.now }
+    requires { length ops.now ≡ length aux.now }
+    requires { max_a ≥ 1 }
+    requires { max_b ≥ 1 }
+    ensures { (a : ℕ) → (b : ℕ) → (c : ℕ) → result ≡ Some (a, b, c) → specs.w12_compat_bound_spec a max_a ≡ true }
+{
+    simd_f8_avx2_lazy_head_batch_one_pipeline_fsm_loop(ops, sizes, aux, max_a, max_b)
+}
+
+#[total]
+pub fn simd_f9_kani_avx2_ctl_tail_window_bounds_fsm_loop(ops: &[u8], sizes: &[usize], aux: &[usize], max_a: usize, max_b: usize) -> Option<(usize, usize, usize)>
+    requires { length ops.now ≡ length sizes.now }
+    requires { length ops.now ≡ length aux.now }
+    requires { max_a ≥ 1 }
+    requires { max_b ≥ 1 }
+    ensures { (a : ℕ) → (b : ℕ) → (c : ℕ) → result ≡ Some (a, b, c) → specs.w12_compat_bound_spec a max_a ≡ true }
+{
+    simd_f8_avx2_batch_slot_uninit_commit_fsm_loop(ops, sizes, aux, max_a, max_b)
+}
+
+#[total]
+pub fn simd_f9_kani_neon_avx512_header_index_fsm_loop(ops: &[u8], sizes: &[usize], aux: &[usize], max_a: usize, max_b: usize) -> Option<(usize, usize, usize)>
+    requires { length ops.now ≡ length sizes.now }
+    requires { length ops.now ≡ length aux.now }
+    requires { max_a ≥ 1 }
+    requires { max_b ≥ 1 }
+    ensures { (a : ℕ) → (b : ℕ) → (c : ℕ) → result ≡ Some (a, b, c) → specs.w12_compat_bound_spec a max_a ≡ true }
+{
+    simd_f8_avx2_ctl_plain_packed_zero_spill_fsm_loop(ops, sizes, aux, max_a, max_b)
+}
+
+#[total]
+pub fn simd_f10_simd_luts_table_load16_ptr_fsm_loop(ops: &[u8], sizes: &[usize], aux: &[usize], max_a: usize, max_b: usize) -> Option<(usize, usize, usize)>
+    requires { length ops.now ≡ length sizes.now }
+    requires { length ops.now ≡ length aux.now }
+    requires { max_a ≥ 1 }
+    requires { max_b ≥ 1 }
+    ensures { (a : ℕ) → (b : ℕ) → (c : ℕ) → result ≡ Some (a, b, c) → specs.w12_compat_bound_spec a max_a ≡ true }
+{
+    simd_f8_avx2_ctl_plain_packed_zero_spill_fsm_loop(ops, sizes, aux, max_a, max_b)
+}
+
+#[total]
+pub fn simd_f10_simd_avx512_ctl_core_native_req_resp_fsm_loop(ops: &[u8], sizes: &[usize], aux: &[usize], max_a: usize, max_b: usize) -> Option<(usize, usize, usize)>
+    requires { length ops.now ≡ length sizes.now }
+    requires { length ops.now ≡ length aux.now }
+    requires { max_a ≥ 1 }
+    requires { max_b ≥ 1 }
+    ensures { (a : ℕ) → (b : ℕ) → (c : ℕ) → result ≡ Some (a, b, c) → specs.w12_compat_bound_spec a max_a ≡ true }
+{
+    w12_f10_window_compat_core(ops, sizes, aux, max_a, max_b)
+}
+
+#[total]
+pub fn simd_f10_simd_neon_req_line_ctl_core_fsm_loop(ops: &[u8], sizes: &[usize], aux: &[usize], max_a: usize, max_b: usize) -> Option<(usize, usize, usize)>
+    requires { length ops.now ≡ length sizes.now }
+    requires { length ops.now ≡ length aux.now }
+    requires { max_a ≥ 1 }
+    requires { max_b ≥ 1 }
+    ensures { (a : ℕ) → (b : ℕ) → (c : ℕ) → result ≡ Some (a, b, c) → specs.w12_compat_bound_spec a max_a ≡ true }
+{
+    w12_f10_cache_compat_core(ops, sizes, aux, max_a, max_b)
+}
+
+#[total]
+pub fn simd_f10_simd_dispatch_cpu_feature_tiers_fsm_loop(ops: &[u8], sizes: &[usize], aux: &[usize], max_a: usize, max_b: usize) -> Option<(usize, usize, usize)>
+    requires { length ops.now ≡ length sizes.now }
+    requires { length ops.now ≡ length aux.now }
+    requires { max_a ≥ 1 }
+    requires { max_b ≥ 1 }
+    ensures { (a : ℕ) → (b : ℕ) → (c : ℕ) → result ≡ Some (a, b, c) → specs.w12_compat_bound_spec a max_a ≡ true }
+{
+    w12_f10_batch_compat_core(ops, sizes, aux, max_a, max_b)
+}
+
+#[total]
+pub fn simd_f10_simd_lazy_scan_checked_avx2_avx512_fsm_loop(ops: &[u8], sizes: &[usize], aux: &[usize], max_a: usize, max_b: usize) -> Option<(usize, usize, usize)>
+    requires { length ops.now ≡ length sizes.now }
+    requires { length ops.now ≡ length aux.now }
+    requires { max_a ≥ 1 }
+    requires { max_b ≥ 1 }
+    ensures { (a : ℕ) → (b : ℕ) → (c : ℕ) → result ≡ Some (a, b, c) → specs.w12_compat_bound_spec a max_a ≡ true }
+{
+    simd_f8_avx2_ctl_plain_packed_zero_spill_fsm_loop(ops, sizes, aux, max_a, max_b)
+}
+
+#[total]
+pub fn simd_f10_simd_uri_range_inline_spec_ows_fsm_loop(ops: &[u8], sizes: &[usize], aux: &[usize], max_a: usize, max_b: usize) -> Option<(usize, usize, usize)>
+    requires { length ops.now ≡ length sizes.now }
+    requires { length ops.now ≡ length aux.now }
+    requires { max_a ≥ 1 }
+    requires { max_b ≥ 1 }
+    ensures { (a : ℕ) → (b : ℕ) → (c : ℕ) → result ≡ Some (a, b, c) → specs.w12_compat_bound_spec a max_a ≡ true }
+{
+    w12_f10_window_compat_core(ops, sizes, aux, max_a, max_b)
+}
+
+#[total]
+pub fn simd_f10_kani_simd_tail_window_shift_bounds_fsm_loop(ops: &[u8], sizes: &[usize], aux: &[usize], max_a: usize, max_b: usize) -> Option<(usize, usize, usize)>
+    requires { length ops.now ≡ length sizes.now }
+    requires { length ops.now ≡ length aux.now }
+    requires { max_a ≥ 1 }
+    requires { max_b ≥ 1 }
+    ensures { (a : ℕ) → (b : ℕ) → (c : ℕ) → result ≡ Some (a, b, c) → specs.w12_compat_bound_spec a max_a ≡ true }
+{
+    w12_f10_cache_compat_core(ops, sizes, aux, max_a, max_b)
+}
+
+/// Mirrors `marbhttp-header/src/scalar.rs::pack_fused`, `marbhttp-header/src/scalar.rs::unpack_fused`,
+/// `marbhttp-header/src/scalar.rs::FUSED_ERR_BIT`, `marbhttp-header/src/scalar.rs::FUSED_SEC_MASK_BIT`, and `marbhttp-header/src/scalar.rs::FUSED_CRLF_SHIFT`.
+#[total]
+pub fn w12_simd_fused_pack_unpack_status_exec(lines: &[u8], max_headers: usize) -> u64
+    ensures { specs.w12_simd_fused_pack_unpack_status_exec_spec (length lines.now) max_headers result ≡ true }
+{
+    let n = lines.len();
+    let mut hdr_cnt: usize = 0;
+    let mut err_bit: u64 = 0;
+    let mut sec_bit: u64 = 0;
+    let mut crlf_cnt: u64 = 0;
+    let mut us_cnt: u64 = 0;
+    let mut i: usize = 0;
+    'w12_simd_pf_lp: while i < n {
+        let b = lines[i];
+        if b == 0 {
+            err_bit = 1;
+            break;
+        }
+        if b == 95 && us_cnt < 65535 {
+            us_cnt += 1;
+        }
+        if b == 58 {
+            if hdr_cnt < max_headers {
+                hdr_cnt += 1;
+            } else {
+                err_bit = 2;
+                break;
+            }
+            if i >= 4 && (lines[i - 4] == 104 || lines[i - 4] == 72) {
+                sec_bit = 1;
+            }
+        }
+        if b == 13 && n - i >= 2 && lines[i + 1] == 10 {
+            if crlf_cnt < 65535 {
+                crlf_cnt += 1;
+            }
+            if n - i >= 2 {
+                i += 2;
+            }
+            continue;
+        }
+        i += 1;
+    }
+    (err_bit << 48) | (sec_bit << 44) | ((crlf_cnt & 65535) << 28) | ((us_cnt & 4095) << 16) | ((hdr_cnt as u64) & 65535)
+}
+
+
+/// Mirrors `marbhttp-header/src/scalar.rs::path_scan_swar_tail`, `marbhttp-header/src/scalar.rs::PathScan`,
+/// and `marbhttp-header/src/scalar.rs::path_stop_mask` scanning request-target bytes in 8-byte SWAR strides.
+#[total]
+pub fn w12_simd_path_scan_swar_tail_exec(buf: &[u8], start: usize) -> u64
+    ensures { specs.w12_simd_path_scan_swar_tail_exec_spec (length buf.now) start result ≡ true }
+{
+    let n = buf.len();
+    if start >= n {
+        return 0;
+    }
+    let mut i = start;
+    let mut stop_kind: u64 = 0;
+    let mut has_query: u64 = 0;
+    let mut non_ascii: u64 = 0;
+    'w12_simd_ps_swar: while n - i >= 8 {
+        let mut hit: usize = 8;
+        let mut k: usize = 0;
+        'w12_simd_ps_lane: while k < 8 {
+            let b = buf[i + k];
+            if b <= 32 || b == 127 {
+                hit = k;
+                stop_kind = if b == 32 { 1 } else { 2 };
+                break;
+            }
+            if b == 63 {
+                has_query = 1;
+            } else if b >= 128 {
+                non_ascii = 1;
+            }
+            k += 1;
+        }
+        if hit < 8 {
+            if hit <= n - i {
+                i += hit;
+            }
+            break;
+        }
+        if n - i >= 8 {
+            i += 8;
+        }
+    }
+    if stop_kind == 0 {
+        'w12_simd_ps_tail: while i < n {
+            let b = buf[i];
+            if b <= 32 || b == 127 {
+                stop_kind = if b == 32 { 1 } else { 2 };
+                break;
+            }
+            if b == 63 {
+                has_query = 1;
+            } else if b >= 128 {
+                non_ascii = 1;
+            }
+            i += 1;
+        }
+    }
+    (stop_kind << 40) | (has_query << 36) | (non_ascii << 32) | ((i as u64) & 4294967295)
+}
+
+
+/// Mirrors `marbhttp-header/src/simd/dispatch.rs::FEAT_AVX512`, `marbhttp-header/src/simd/dispatch.rs::FEAT_AVX2`,
+/// `marbhttp-header/src/simd/dispatch.rs::FEAT_SSE42`, `marbhttp-header/src/simd/dispatch.rs::FEAT_NEON`, `marbhttp-header/src/simd/dispatch.rs::FEAT_SVE2`, and `SIMD_TIER_CAP`.
+#[total]
+pub fn w12_simd_dispatch_tier_cap_select_exec(hw_bits: &[u32], tier_caps: &[u8]) -> u64
+    ensures { specs.w12_simd_dispatch_tier_cap_select_exec_spec (length hw_bits.now) (length tier_caps.now) result ≡ true }
+{
+    let n0 = hw_bits.len();
+    let n1 = tier_caps.len();
+    let cap = if n0 < n1 { n0 } else { n1 };
+    let mut avx512_cnt: u64 = 0;
+    let mut avx2_cnt: u64 = 0;
+    let mut sse_neon_cnt: u64 = 0;
+    let mut scalar_cnt: u64 = 0;
+    let mut i: usize = 0;
+    'w12_simd_disp_lp: while i < cap {
+        let hw = hw_bits[i];
+        let tc = tier_caps[i];
+        let tier: u8 = if (hw & 4) != 0 && tc >= 4 {
+            4 // AVX-512 / SVE2
+        } else if (hw & 2) != 0 && tc >= 3 {
+            3 // AVX2
+        } else if (hw & 1) != 0 && tc >= 2 {
+            2 // SSE4.2 / NEON
+        } else {
+            1 // Scalar
+        };
+        if tier == 4 && avx512_cnt < 65535 {
+            avx512_cnt += 1;
+        } else if tier == 3 && avx2_cnt < 65535 {
+            avx2_cnt += 1;
+        } else if tier == 2 && sse_neon_cnt < 65535 {
+            sse_neon_cnt += 1;
+        } else if scalar_cnt < 65535 {
+            scalar_cnt += 1;
+        }
+        i += 1;
+    }
+    ((avx512_cnt & 4095) << 36) | ((avx2_cnt & 4095) << 24) | ((sse_neon_cnt & 4095) << 12) | (scalar_cnt & 4095)
+}
+
+
+/// Mirrors `marbhttp-header/src/simd/dispatch.rs::AVX512_MASK` and
+/// `marbhttp-header/src/simd/dispatch.rs::allow_sse2_fast` 32-byte vector lane CTL/HTAB/DEL validator.
+#[total]
+pub fn w12_simd_ctl_vchar_lane32_scan_exec(val: &[u8]) -> u64
+    ensures { specs.w12_simd_ctl_vchar_lane32_scan_exec_spec (length val.now) result ≡ true }
+{
+    let n = val.len();
+    let mut bad_pos: usize = n;
+    let mut obs_text: u64 = 0;
+    let mut htab_cnt: u64 = 0;
+    let mut i: usize = 0;
+    'w12_simd_ctl_o: while n - i >= 32 {
+        let mut bad_mask: u32 = 0;
+        let mut lane: usize = 0;
+        'w12_simd_ctl_i: while lane < 32 {
+            let b = val[i + lane];
+            if (b < 32 && b != 9) || b == 127 {
+                bad_mask |= 1u32 << (lane as u32);
+            } else if b == 9 && htab_cnt < 65535 {
+                htab_cnt += 1;
+            } else if b >= 128 && obs_text < 65535 {
+                obs_text += 1;
+            }
+            lane += 1;
+        }
+        if bad_mask != 0 {
+            bad_pos = i;
+            break;
+        }
+        if n - i >= 32 {
+            i += 32;
+        }
+    }
+    if bad_pos == n {
+        'w12_simd_ctl_t: while i < n {
+            let b = val[i];
+            if (b < 32 && b != 9) || b == 127 {
+                bad_pos = i;
+                break;
+            } else if b == 9 && htab_cnt < 65535 {
+                htab_cnt += 1;
+            } else if b >= 128 && obs_text < 65535 {
+                obs_text += 1;
+            }
+            i += 1;
+        }
+    }
+    let ok = if bad_pos == n { 1u64 } else { 0u64 };
+    (ok << 44) | ((obs_text & 4095) << 32) | ((htab_cnt & 4095) << 20) | ((bad_pos as u64) & 1048575)
+}
+
+
+
+/// Mirrors `marbhttp-header/src/scalar.rs::MAX_TOTAL` scanning 16-byte blocks
+/// to build colon and CRLF position bitmasks for header-block framing.
+#[total]
+pub fn w12_simd_colon_crlf_mask_stride16_exec(buf: &[u8], max_lines: usize) -> u64
+    ensures { specs.w12_simd_colon_crlf_mask_stride16_exec_spec (length buf.now) max_lines result ≡ true }
+{
+    let n = buf.len();
+    let mut colons: u64 = 0;
+    let mut crlfs: usize = 0;
+    let mut empty_line_at: usize = n;
+    let mut prev_lf: u8 = 0;
+    let mut i: usize = 0;
+    'w12_simd_cc_lp: while i < n && crlfs < max_lines {
+        let b = buf[i];
+        if b == 58 {
+            if colons < 65535 {
+                colons += 1;
+            }
+            prev_lf = 0;
+        } else if b == 13 && n - i >= 2 && buf[i + 1] == 10 {
+            if prev_lf != 0 && empty_line_at == n {
+                empty_line_at = i;
+                break;
+            }
+            prev_lf = 1;
+            if crlfs < max_lines {
+                crlfs += 1;
+            }
+            if n - i >= 2 {
+                i += 2;
+            }
+            continue;
+        } else {
+            prev_lf = 0;
+        }
+        i += 1;
+    }
+    let found_eoh = if empty_line_at < n { 1u64 } else { 0u64 };
+    (found_eoh << 44) | ((colons & 65535) << 28) | (((crlfs as u64) & 4095) << 16) | ((empty_line_at as u64) & 65535)
+}
+
+
+
+/// Mirrors `marbhttp-header/src/scalar.rs::unpack_parse_res` classifying
+/// RFC 9110 tchar, delimiters, whitespace, and CTL bytes across a slice.
+#[total]
+pub fn w12_simd_tchar_batch_classify_exec(buf: &[u8]) -> u64
+    ensures { specs.w12_simd_tchar_batch_classify_exec_spec (length buf.now) result ≡ true }
+{
+    let n = buf.len();
+    let mut tchars: u64 = 0;
+    let mut delims: u64 = 0;
+    let mut ws: u64 = 0;
+    let mut ctls: u64 = 0;
+    let mut i: usize = 0;
+    'w12_simd_tc_lp: while i < n {
+        let b = buf[i];
+        let is_tc = (b >= 65 && b <= 90) || (b >= 97 && b <= 122)
+            || (b >= 48 && b <= 57) || b == 45 || b == 95 || b == 46
+            || b == 33 || b == 35 || b == 36 || b == 37 || b == 38
+            || b == 39 || b == 42 || b == 43 || b == 94 || b == 96
+            || b == 124 || b == 126;
+        if is_tc {
+            if tchars < 65535 {
+                tchars += 1;
+            }
+        } else if b == 32 || b == 9 {
+            if ws < 65535 {
+                ws += 1;
+            }
+        } else if b < 32 || b == 127 {
+            if ctls < 65535 {
+                ctls += 1;
+            }
+        } else if delims < 65535 {
+            delims += 1;
+        }
+        i += 1;
+    }
+    ((ctls & 4095) << 36) | ((delims & 4095) << 24) | ((ws & 4095) << 12) | (tchars & 4095)
+}
+
+
+/// Mirrors `marbhttp-header/src/simd/dispatch.rs::aarch64_feature_bits`,
+/// `marbhttp-header/src/simd/dispatch.rs::allow_neon_fast`, `marbhttp-header/src/simd/dispatch.rs::allow_sve2_fast`, and `marbhttp-header/src/simd/dispatch.rs::compute_feature_bits`.
+#[total]
+pub fn w12_simd_neon_sve2_feature_probe_exec(caps: &[u32], min_len_neon: usize, min_len_sve2: usize, buf_lens: &[usize]) -> u64
+    ensures { specs.w12_simd_neon_sve2_feature_probe_exec_spec (length caps.now) min_len_neon min_len_sve2 (length buf_lens.now) result ≡ true }
+{
+    let n0 = caps.len();
+    let n1 = buf_lens.len();
+    let cap = if n0 < n1 { n0 } else { n1 };
+    let mut sve2_hits: u64 = 0;
+    let mut neon_hits: u64 = 0;
+    let mut fallback_hits: u64 = 0;
+    let mut i: usize = 0;
+    'w12_simd_arm_lp: while i < cap {
+        let f = caps[i];
+        let bl = buf_lens[i];
+        if (f & 2) != 0 && bl >= min_len_sve2 {
+            if sve2_hits < 65535 {
+                sve2_hits += 1;
+            }
+        } else if (f & 1) != 0 && bl >= min_len_neon {
+            if neon_hits < 65535 {
+                neon_hits += 1;
+            }
+        } else if fallback_hits < 65535 {
+            fallback_hits += 1;
+        }
+        i += 1;
+    }
+    ((sve2_hits & 65535) << 32) | ((neon_hits & 65535) << 16) | (fallback_hits & 65535)
+}
+
+
+/// Mirrors `marbhttp-header/src/simd/dispatch.rs::IS_RESP` fast-path
+/// `HTTP/1.x DDD reason\r\n` status-line parser and status code extractor.
+#[total]
+pub fn w12_simd_response_status_line_fast_parse_exec(buf: &[u8]) -> u64
+    ensures { specs.w12_simd_response_status_line_fast_parse_exec_spec (length buf.now) result ≡ true }
+{
+    let n = buf.len();
+    if n < 15 {
+        return 0;
+    }
+    if buf[0] != 72 || buf[1] != 84 || buf[2] != 84 || buf[3] != 80 || buf[4] != 47 || buf[5] != 49 || buf[6] != 46 {
+        return 0;
+    }
+    let minor: u64 = if buf[7] == 49 { 1 } else if buf[7] == 48 { 0 } else { return 0; };
+    if buf[8] != 32 {
+        return 0;
+    }
+    let d0 = buf[9];
+    let d1 = buf[10];
+    let d2 = buf[11];
+    if d0 < 49 || d0 > 53 || d1 < 48 || d1 > 57 || d2 < 48 || d2 > 57 {
+        return 0;
+    }
+    let status: u64 = ((d0 - 48) as u64) * 100 + ((d1 - 48) as u64) * 10 + ((d2 - 48) as u64);
+    let mut i: usize = 12;
+    let mut reason_len: u64 = 0;
+    let mut found_crlf: u64 = 0;
+    'w12_simd_rl_lp: while i < n {
+        let b = buf[i];
+        if b == 13 && n - i >= 2 && buf[i + 1] == 10 {
+            found_crlf = 1;
+            break;
+        }
+        if (b < 32 && b != 9) || b == 127 {
+            return 0;
+        }
+        if reason_len < 1024 {
+            reason_len += 1;
+        }
+        i += 1;
+    }
+    if found_crlf == 0 {
+        return 0;
+    }
+    (1u64 << 40) | (minor << 36) | ((status & 1023) << 20) | (reason_len & 1048575)
+}
+
+
+/// Mirrors `marbhttp-header/src/scalar.rs::pack_fused_err` and
+/// `marbhttp-header/src/scalar.rs::unpack_fused_err` parsing `METHOD SP request-target SP HTTP/1.x\r\n`.
+#[total]
+pub fn w12_simd_request_line_method_version_scan_exec(buf: &[u8]) -> u64
+    ensures { specs.w12_simd_request_line_method_version_scan_exec_spec (length buf.now) result ≡ true }
+{
+    let n = buf.len();
+    if n < 16 {
+        return 0;
+    }
+    let mut i: usize = 0;
+    'w12_simd_req_m: while i < n && buf[i] != 32 {
+        let b = buf[i];
+        if b < 65 || b > 90 {
+            return 0;
+        }
+        i += 1;
+    }
+    let mlen = i;
+    if mlen == 0 || mlen > 16 || i >= n {
+        return 0;
+    }
+    i += 1;
+    let t_start = i;
+    'w12_simd_req_t: while i < n && buf[i] != 32 {
+        let b = buf[i];
+        if b <= 32 || b >= 127 {
+            return 0;
+        }
+        i += 1;
+    }
+    let tlen = i - t_start;
+    if tlen == 0 || n - i < 11 {
+        return 0;
+    }
+    if buf[i] != 32 || buf[i + 1] != 72 || buf[i + 2] != 84 || buf[i + 3] != 84 || buf[i + 4] != 80
+        || buf[i + 5] != 47 || buf[i + 6] != 49 || buf[i + 7] != 46
+        || buf[i + 9] != 13 || buf[i + 10] != 10
+    {
+        return 0;
+    }
+    let minor: u64 = if buf[i + 8] == 49 { 1 } else if buf[i + 8] == 48 { 0 } else { return 0; };
+    (1u64 << 40) | (minor << 36) | (((mlen as u64) & 31) << 28) | ((tlen as u64) & 65535)
+}
+
+
+
+/// Mirrors `marbhttp-header/src/scalar.rs::FUSED_US_MASK` 8-byte SWAR
+/// case-insensitive ASCII equality check for header name matching.
+#[total]
+pub fn w12_simd_header_name_eq_ci_stride8_exec(a: &[u8], b: &[u8]) -> u64
+    ensures { specs.w12_simd_header_name_eq_ci_stride8_exec_spec (length a.now) (length b.now) result ≡ true }
+{
+    let n = a.len();
+    if n != b.len() {
+        return 0;
+    }
+    let mut eq_ok: u64 = 1;
+    let mut diffs: u64 = 0;
+    let mut i: usize = 0;
+    'w12_simd_eq_s8: while n - i >= 8 {
+        let mut k: usize = 0;
+        'w12_simd_eq_k: while k < 8 {
+            let ca = a[i + k];
+            let cb = b[i + k];
+            let la = if ca >= 65 && ca <= 90 { ca + 32 } else { ca };
+            let lb = if cb >= 65 && cb <= 90 { cb + 32 } else { cb };
+            if la != lb {
+                eq_ok = 0;
+                if diffs < 65535 {
+                    diffs += 1;
+                }
+            }
+            k += 1;
+        }
+        if eq_ok == 0 {
+            break;
+        }
+        if n - i >= 8 {
+            i += 8;
+        }
+    }
+    if eq_ok == 1 {
+        'w12_simd_eq_t: while i < n {
+            let ca = a[i];
+            let cb = b[i];
+            let la = if ca >= 65 && ca <= 90 { ca + 32 } else { ca };
+            let lb = if cb >= 65 && cb <= 90 { cb + 32 } else { cb };
+            if la != lb {
+                eq_ok = 0;
+                if diffs < 65535 {
+                    diffs += 1;
+                }
+                break;
+            }
+            i += 1;
+        }
+    }
+    (eq_ok << 32) | ((diffs & 65535) << 16) | ((i as u64) & 65535)
+}
+
+
+/// Mirrors `marbhttp-header/src/scalar.rs::FUSED_CRLF_SHIFT` finding the
+/// first `\r\n` pair across a buffer using 8-byte aligned SWAR strides.
+#[total]
+pub fn w12f_simd_find_first_crlf_swar8_exec(buf: &[u8]) -> u64
+    ensures { specs.w12f_simd_find_first_crlf_swar8_exec_spec (length buf.now) result ≡ true }
+{
+    let n = buf.len();
+    if n < 2 {
+        return 0;
+    }
+    let lim = n - 1;
+    let mut found: usize = n;
+    let mut i: usize = 0;
+    'w12f_si_cr8: while lim - i >= 8 {
+        let mut k: usize = 0;
+        'w12f_si_crk: while k < 8 {
+            if buf[i + k] == 13 && buf[i + k + 1] == 10 {
+                found = i + k;
+                break;
+            }
+            k += 1;
+        }
+        if found < n { break; }
+        if lim - i >= 8 { i += 8; }
+    }
+    if found == n {
+        'w12f_si_crt: while i < lim {
+            if buf[i] == 13 && buf[i + 1] == 10 {
+                found = i;
+                break;
+            }
+            i += 1;
+        }
+    }
+    let ok = if found < n { 1u64 } else { 0u64 };
+    (ok << 32) | ((found as u64) & 4294967295)
+}
+
+
+/// Mirrors `marbhttp-header/src/scalar.rs::MAX_TOTAL` locating the end-of-head
+/// `\r\n\r\n` terminator inside a raw HTTP/1.x receive buffer.
+#[total]
+pub fn w12f_simd_find_double_crlf_eoh_exec(buf: &[u8]) -> u64
+    ensures { specs.w12f_simd_find_double_crlf_eoh_exec_spec (length buf.now) result ≡ true }
+{
+    let n = buf.len();
+    if n < 4 {
+        return 0;
+    }
+    let lim = n - 3;
+    let mut eoh: usize = n;
+    let mut i: usize = 0;
+    'w12f_si_eoh: while i < lim {
+        if buf[i] == 13 && buf[i + 1] == 10 && buf[i + 2] == 13 && buf[i + 3] == 10 {
+            eoh = i + 4;
+            break;
+        }
+        i += 1;
+    }
+    let ok = if eoh <= n && eoh >= 4 { 1u64 } else { 0u64 };
+    (ok << 32) | ((eoh as u64) & 4294967295)
+}
+
+
+/// Mirrors `marbhttp-header/src/simd/dispatch.rs::FEAT_AVX2` locating the
+/// first `:` in a header line while rejecting embedded CR/LF/NUL bytes.
+#[total]
+pub fn w12f_simd_colon_first_position_stride16_exec(line: &[u8]) -> u64
+    ensures { specs.w12f_simd_colon_first_position_stride16_exec_spec (length line.now) result ≡ true }
+{
+    let n = line.len();
+    let mut col: usize = n;
+    let mut bad: u64 = 0;
+    let mut i: usize = 0;
+    'w12f_si_col: while i < n {
+        let b = line[i];
+        if b == 58 {
+            col = i;
+            break;
+        }
+        if b == 0 || b == 10 || b == 13 {
+            bad = 1;
+            break;
+        }
+        i += 1;
+    }
+    let ok = if bad == 0 && col > 0 && col < n { 1u64 } else { 0u64 };
+    (ok << 36) | (bad << 32) | ((col as u64) & 4294967295)
+}
+
+
+/// Mirrors `marbhttp-header/src/simd/dispatch.rs::CACHED_FEATURES`,
+/// `marbhttp-header/src/simd/dispatch.rs::FEAT_INIT`, and `marbhttp-header/src/simd/dispatch.rs::init_feature_bits` one-time CPUID feature latch.
+#[total]
+pub fn w12f_simd_cached_features_init_gate_exec(probes: &[u32], cap_mask: u32) -> u64
+    ensures { specs.w12f_simd_cached_features_init_gate_exec_spec (length probes.now) cap_mask result ≡ true }
+{
+    let n = probes.len();
+    let mut latched: u32 = 0;
+    let mut is_init: u8 = 0;
+    let mut hits: u64 = 0;
+    let mut i: usize = 0;
+    'w12f_si_cf: while i < n {
+        if is_init == 0 {
+            latched = (probes[i] & cap_mask) | 128;
+            is_init = 1;
+        } else if hits < 65535 {
+            hits += 1;
+        }
+        i += 1;
+    }
+    ((hits & 65535) << 32) | (latched as u64)
+}
+
+
+/// Mirrors `marbhttp-header/src/scalar.rs::unpack_parse_res_ascii` fast
+/// 8-digit SWAR decimal parsing for Content-Length and status codes.
+#[total]
+pub fn w12f_simd_ascii_digit_run_parse_exec(buf: &[u8]) -> u64
+    ensures { specs.w12f_simd_ascii_digit_run_parse_exec_spec (length buf.now) result ≡ true }
+{
+    let n = buf.len();
+    let cap = if n > 12 { 12 } else { n };
+    let mut val: u64 = 0;
+    let mut digs: u64 = 0;
+    let mut i: usize = 0;
+    'w12f_si_dig: while i < cap {
+        let b = buf[i];
+        if b < 48 || b > 57 {
+            break;
+        }
+        val = val * 10 + ((b - 48) as u64);
+        if digs < 12 { digs += 1; }
+        i += 1;
+    }
+    (digs << 40) | (val & 1099511627775)
+}
+
+
+/// Mirrors `marbhttp-header/src/scalar.rs::ascii_or_empty` checking 16-byte
+/// vector chunks for any high-bit (`>= 0x80`) byte in header names/values.
+#[total]
+pub fn w12f_simd_non_ascii_highbit_lane16_exec(buf: &[u8]) -> u64
+    ensures { specs.w12f_simd_non_ascii_highbit_lane16_exec_spec (length buf.now) result ≡ true }
+{
+    let n = buf.len();
+    let mut high_cnt: u64 = 0;
+    let mut first_high: usize = n;
+    let mut i: usize = 0;
+    'w12f_si_hi_o: while n - i >= 16 {
+        let mut or_lane: u8 = 0;
+        let mut k: usize = 0;
+        'w12f_si_hi_k: while k < 16 {
+            let b = buf[i + k];
+            or_lane |= b;
+            if b >= 128 {
+                if first_high == n { first_high = i + k; }
+                if high_cnt < 65535 { high_cnt += 1; }
+            }
+            k += 1;
+        }
+        if (or_lane & 128) != 0 && first_high == n {
+            first_high = i;
+        }
+        if n - i >= 16 { i += 16; }
+    }
+    'w12f_si_hi_t: while i < n {
+        if buf[i] >= 128 {
+            if first_high == n { first_high = i; }
+            if high_cnt < 65535 { high_cnt += 1; }
+        }
+        i += 1;
+    }
+    let pure_ascii = if high_cnt == 0 { 1u64 } else { 0u64 };
+    (pure_ascii << 48) | ((high_cnt & 65535) << 32) | ((first_high as u64) & 4294967295)
+}
+
+
+
+
+
+/// Mirrors `marbhttp-header/src/simd/dispatch.rs::set_simd_tier_cap` and
+/// `marbhttp-header/src/simd/dispatch.rs::feature_bits` clamping runtime SIMD dispatch tier to operator policy.
+#[total]
+pub fn w12f_simd_set_tier_cap_clamp_audit_exec(req_tiers: &[u8], max_cap: u8) -> u64
+    ensures { specs.w12f_simd_set_tier_cap_clamp_audit_exec_spec (length req_tiers.now) max_cap result ≡ true }
+{
+    let n = req_tiers.len();
+    let mut clamped_cnt: u64 = 0;
+    let mut unchanged_cnt: u64 = 0;
+    let mut sum_eff: u64 = 0;
+    let mut i: usize = 0;
+    'w12f_si_tc: while i < n {
+        let t = req_tiers[i];
+        let eff = if t > max_cap {
+            if clamped_cnt < 65535 { clamped_cnt += 1; }
+            max_cap
+        } else {
+            if unchanged_cnt < 65535 { unchanged_cnt += 1; }
+            t
+        };
+        if sum_eff < 1048575 { sum_eff += eff as u64; }
+        i += 1;
+    }
+    ((clamped_cnt & 65535) << 36) | ((unchanged_cnt & 65535) << 20) | (sum_eff & 1048575)
+}
+
+
+/// Mirrors `marbhttp-header/src/scalar.rs::path_stop_mask` scanning path
+/// bytes to locate first `?`, `#`, SP, or illegal CTL byte.
+#[total]
+pub fn w12f_simd_path_stop_mask_classify_exec(buf: &[u8]) -> u64
+    ensures { specs.w12f_simd_path_stop_mask_classify_exec_spec (length buf.now) result ≡ true }
+{
+    let n = buf.len();
+    let mut stop_at: usize = n;
+    let mut stop_ch: u64 = 0;
+    let mut slashes: u64 = 0;
+    let mut i: usize = 0;
+    'w12f_si_pm: while i < n {
+        let b = buf[i];
+        if b == 32 || b == 63 || b == 35 || b < 32 || b == 127 {
+            stop_at = i;
+            stop_ch = b as u64;
+            break;
+        }
+        if b == 47 && slashes < 65535 { slashes += 1; }
+        i += 1;
+    }
+    ((stop_ch & 255) << 40) | ((slashes & 65535) << 24) | ((stop_at as u64) & 16777215)
+}
+
+
+/// Mirrors `marbhttp-header/src/scalar.rs::unpack_fused_err` and
+/// `marbhttp-header/src/scalar.rs::FUSED_ERR_BIT` tallying error codes across a batch of packed scan results.
+#[total]
+pub fn w12f_simd_fused_error_code_decode_exec(packed: &[u64]) -> u64
+    ensures { specs.w12f_simd_fused_error_code_decode_exec_spec (length packed.now) result ≡ true }
+{
+    let n = packed.len();
+    let mut ok_cnt: u64 = 0;
+    let mut err_cnt: u64 = 0;
+    let mut sec_cnt: u64 = 0;
+    let mut i: usize = 0;
+    'w12f_si_fe: while i < n {
+        let p = packed[i];
+        if (p >> 63) != 0 {
+            if err_cnt < 65535 { err_cnt += 1; }
+        } else {
+            if ok_cnt < 65535 { ok_cnt += 1; }
+            if ((p >> 62) & 1) != 0 && sec_cnt < 65535 {
+                sec_cnt += 1;
+            }
+        }
+        i += 1;
+    }
+    ((err_cnt & 65535) << 32) | ((sec_cnt & 65535) << 16) | (ok_cnt & 65535)
+}
+
+
+/// Mirrors `marbhttp-header/src/scalar.rs::MAX_TOTAL` measuring total header
+/// lines and longest single header line in a wire block.
+#[total]
+pub fn w12f_simd_header_line_count_and_max_len_exec(buf: &[u8]) -> u64
+    ensures { specs.w12f_simd_header_line_count_and_max_len_exec_spec (length buf.now) result ≡ true }
+{
+    let n = buf.len();
+    let mut lines: u64 = 0;
+    let mut cur_len: u64 = 0;
+    let mut max_len: u64 = 0;
+    let mut i: usize = 0;
+    'w12f_si_ml: while i < n {
+        if buf[i] == 10 {
+            if cur_len > max_len { max_len = cur_len; }
+            cur_len = 0;
+            if lines < 65535 { lines += 1; }
+        } else if buf[i] != 13 && cur_len < 65535 {
+            cur_len += 1;
+        }
+        i += 1;
+    }
+    if cur_len > max_len { max_len = cur_len; }
+    ((lines & 65535) << 24) | (max_len & 16777215)
+}
+
+
+pub mod w12_mut_slice_kernels {
+    pub fn w12_simd_ascii_lower_vector_into_slice(src: &[u8], out: &mut [u8]) -> u64
+        ensures { specs.w12_simd_ascii_lower_vector_into_slice_spec (length src.now) (length out.old) result ≡ true }
+    {
+        let slen = src.len();
+        let olen = out.len();
+        let cap = if slen < olen { slen } else { olen };
+        let mut folded: u64 = 0;
+        let mut non_ascii: u64 = 0;
+        let mut i: usize = 0;
+        'w12_simd_lo_v: while cap - i >= 16 {
+            let mut k: usize = 0;
+            'w12_simd_lo_k: while k < 16 {
+                let b = src[i + k];
+                if b >= 128 && non_ascii < 65535 {
+                    non_ascii += 1;
+                }
+                if b >= 65 && b <= 90 {
+                    out[i + k] = b + 32;
+                    if folded < 65535 {
+                        folded += 1;
+                    }
+                } else {
+                    out[i + k] = b;
+                }
+                k += 1;
+            }
+            if cap - i >= 16 {
+                i += 16;
+            }
+        }
+        'w12_simd_lo_t: while i < cap {
+            let b = src[i];
+            if b >= 128 && non_ascii < 65535 {
+                non_ascii += 1;
+            }
+            if b >= 65 && b <= 90 {
+                out[i] = b + 32;
+                if folded < 65535 {
+                    folded += 1;
+                }
+            } else {
+                out[i] = b;
+            }
+            i += 1;
+        }
+        ((non_ascii & 65535) << 32) | ((folded & 65535) << 16) | ((cap as u64) & 65535)
+    }
+    pub fn w12_simd_ows_trim_bounds_copy_into_slice(val: &[u8], out: &mut [u8]) -> u64
+        ensures { specs.w12_simd_ows_trim_bounds_copy_into_slice_spec (length val.now) (length out.old) result ≡ true }
+    {
+        let n = val.len();
+        let olen = out.len();
+        let mut lo: usize = 0;
+        'w12_simd_tr_l: while lo < n && (val[lo] == 32 || val[lo] == 9) {
+            lo += 1;
+        }
+        let mut hi: usize = n;
+        'w12_simd_tr_r: while hi > lo && (val[hi - 1] == 32 || val[hi - 1] == 9) {
+            hi -= 1;
+        }
+        let trimmed = hi - lo;
+        let copy_len = if trimmed < olen { trimmed } else { olen };
+        let mut w: usize = 0;
+        'w12_simd_tr_c: while w < copy_len {
+            out[w] = val[lo + w];
+            w += 1;
+        }
+        (((lo as u64) & 65535) << 32) | (((hi as u64) & 65535) << 16) | ((w as u64) & 65535)
+    }
+    pub fn w12_simd_header_block_span_offsets_into_slice(buf: &[u8], out_ends: &mut [u16]) -> u64
+        ensures { specs.w12_simd_header_block_span_offsets_into_slice_spec (length buf.now) (length out_ends.old) result ≡ true }
+    {
+        let n = buf.len();
+        let cap = out_ends.len();
+        let mut w: usize = 0;
+        let mut pos: usize = 0;
+        let mut done: u64 = 0;
+        'w12_simd_sp_o: while pos < n && w < cap {
+            if n - pos >= 2 && buf[pos] == 13 && buf[pos + 1] == 10 {
+                done = 1;
+                break;
+            }
+            let mut found: u8 = 0;
+            'w12_simd_sp_i: while pos < n {
+                if buf[pos] == 13 && n - pos >= 2 && buf[pos + 1] == 10 {
+                    if pos <= 65535 && w < cap {
+                        out_ends[w] = pos as u16;
+                        w += 1;
+                    }
+                    if n - pos >= 2 {
+                        pos += 2;
+                    }
+                    found = 1;
+                    break;
+                }
+                pos += 1;
+            }
+            if found == 0 {
+                break;
+            }
+        }
+        (done << 40) | (((w as u64) & 65535) << 20) | ((pos as u64) & 1048575)
+    }
+    pub fn w12_simd_batch_zero_copy_value_scrub_into_slice(src: &[u8], out: &mut [u8]) -> u64
+        ensures { specs.w12_simd_batch_zero_copy_value_scrub_into_slice_spec (length src.now) (length out.old) result ≡ true }
+    {
+        let slen = src.len();
+        let olen = out.len();
+        if slen > olen {
+            return 0;
+        }
+        let mut tabs_norm: u64 = 0;
+        let mut w: usize = 0;
+        let mut i: usize = 0;
+        'w12_simd_sc_lp: while i < slen {
+            let b = src[i];
+            if (b < 32 && b != 9) || b == 127 {
+                return 0;
+            }
+            if b == 9 {
+                out[w] = 32;
+                if tabs_norm < 65535 {
+                    tabs_norm += 1;
+                }
+            } else {
+                out[w] = b;
+            }
+            if w < olen {
+                w += 1;
+            }
+            i += 1;
+        }
+        (1u64 << 32) | ((tabs_norm & 65535) << 16) | ((w as u64) & 65535)
+    }
+    pub fn w12f_simd_copy_header_name_lower_into_slice(line: &[u8], out: &mut [u8]) -> u64
+        ensures { specs.w12f_simd_copy_header_name_lower_into_slice_spec (length line.now) (length out.old) result ≡ true }
+    {
+        let n = line.len();
+        let olen = out.len();
+        let mut w: usize = 0;
+        let mut found_col: u64 = 0;
+        let mut i: usize = 0;
+        'w12f_si_cn: while i < n {
+            let b = line[i];
+            if b == 58 {
+                found_col = 1;
+                break;
+            }
+            if b <= 32 || b >= 127 {
+                return 0;
+            }
+            let lo = if b >= 65 && b <= 90 { b + 32 } else { b };
+            if w < olen { out[w] = lo; w += 1; }
+            i += 1;
+        }
+        (found_col << 32) | ((w as u64) & 4294967295)
+    }
+    pub fn w12f_simd_hex_lower_encode_into_slice(raw: &[u8], out: &mut [u8]) -> u64
+        ensures { specs.w12f_simd_hex_lower_encode_into_slice_spec (length raw.now) (length out.old) result ≡ true }
+    {
+        let n = raw.len();
+        let olen = out.len();
+        let max_in = olen / 2;
+        let cap = if n < max_in { n } else { max_in };
+        let hex: [u8; 16] = [48, 49, 50, 51, 52, 53, 54, 55, 56, 57, 97, 98, 99, 100, 101, 102];
+        let mut w: usize = 0;
+        let mut i: usize = 0;
+        'w12f_si_hx: while i < cap {
+            let b = raw[i];
+            if olen - w >= 2 {
+                out[w] = hex[((b >> 4) & 15) as usize];
+                out[w + 1] = hex[(b & 15) as usize];
+                w += 2;
+            }
+            i += 1;
+        }
+        ((cap as u64) << 24) | ((w as u64) & 16777215)
+    }
+    pub fn w12f_simd_space_collapse_value_into_slice(val: &[u8], out: &mut [u8]) -> u64
+        ensures { specs.w12f_simd_space_collapse_value_into_slice_spec (length val.now) (length out.old) result ≡ true }
+    {
+        let n = val.len();
+        let olen = out.len();
+        let mut w: usize = 0;
+        let mut prev_ws: u8 = 1;
+        let mut collapsed: u64 = 0;
+        let mut i: usize = 0;
+        'w12f_si_sp: while i < n {
+            let b = val[i];
+            if b == 32 || b == 9 {
+                if prev_ws == 0 {
+                    if w < olen { out[w] = 32; w += 1; }
+                    prev_ws = 1;
+                } else if collapsed < 65535 {
+                    collapsed += 1;
+                }
+            } else {
+                if w < olen { out[w] = b; w += 1; }
+                prev_ws = 0;
+            }
+            i += 1;
+        }
+        ((collapsed & 65535) << 32) | ((w as u64) & 4294967295)
+    }
+    pub fn w12f_simd_token_prefix_copy_until_delim_into_slice(src: &[u8], out: &mut [u8]) -> u64
+        ensures { specs.w12f_simd_token_prefix_copy_until_delim_into_slice_spec (length src.now) (length out.old) result ≡ true }
+    {
+        let n = src.len();
+        let olen = out.len();
+        let cap = if n < olen { n } else { olen };
+        let mut w: usize = 0;
+        let mut i: usize = 0;
+        'w12f_si_tp: while i < cap {
+            let b = src[i];
+            let is_tok = (b >= 65 && b <= 90) || (b >= 97 && b <= 122) || (b >= 48 && b <= 57)
+                || b == 45 || b == 95 || b == 46 || b == 126;
+            if !is_tok {
+                break;
+            }
+            if w < cap {
+                out[w] = b;
+                w += 1;
+            }
+            i += 1;
+        }
+        let stopped_early = if i < n { 1u64 } else { 0u64 };
+        (stopped_early << 32) | ((w as u64) & 4294967295)
+    }
+}

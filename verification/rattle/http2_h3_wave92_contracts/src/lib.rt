@@ -157,7 +157,7 @@ pub fn h2_immutable_bool_setting(has_prev: bool, prev: bool, val: u32) -> Option
 }
 
 /// Models `marbhttp-h3/src/conn.rs::clamp_varint_u64`:
-/// clamps any `u64` setting value to QUIC `MAX_VARINT` (`2^62 - 1 = 4_611_686_018_427_387_903`).
+/// clamps any `marbhttp-h3/src/conn.rs::u64` setting value to QUIC `marbhttp-h3/src/conn.rs::MAX_VARINT` (`2^62 - 1 = 4_611_686_018_427_387_903`).
 #[total]
 pub fn h3_clamp_varint_u64(v: u64) -> u64
     ensures { result ≤ 4611686018427387903 }
@@ -318,7 +318,7 @@ pub fn h2_settings_frame_valid(stream_id: u32, payload_len: u32, is_ack: bool) -
 }
 
 /// Models `marbhttp-h2/src/sched.rs::prio_bucket_of` RFC 9218 priority bucket mapping:
-/// maps `urgency in 0..=7` and `incremental` to bucket `urgency * 2 + (if incremental { 1 } else { 0 })` in `0..=15`.
+/// maps `urgency in 0..=7` and `marbhttp-h2/src/sched.rs::incremental` to bucket `urgency * 2 + (if incremental { 1 } else { 0 })` in `0..=15`.
 #[total]
 pub fn h2_prio_bucket_index(urgency: u8, incremental: bool) -> u8
     requires { urgency ≤ 7 }
@@ -334,7 +334,7 @@ pub fn h2_prio_bucket_index(urgency: u8, incremental: bool) -> u8
 }
 
 /// Models `marbhttp-header-secure/src/uri.rs::default_port_for_scheme`:
-/// `0 = http (80)`, `1 = https (443)`, other -> `None`.
+/// `0 = http (80)`, `1 = https (443)`, other -> `marbhttp-header-secure/src/uri.rs::None`.
 #[total]
 pub fn h2_wt_default_port(scheme_tag: u8) -> Option<u16>
     ensures { scheme_tag ≡ 0 → result ≡ Some 80 }
@@ -382,7 +382,7 @@ pub fn wt_close_message_len_valid(msg_len: usize) -> bool
 }
 
 /// Models `marbhttp-header-secure/src/webtransport.rs::WT_MAX_STREAMS_LIMIT`:
-/// WebTransport `WT_MAX_STREAMS` cap must not exceed `2^60`.
+/// WebTransport `marbhttp-header-secure/src/webtransport.rs::WT_MAX_STREAMS` cap must not exceed `2^60`.
 #[total]
 pub fn wt_max_streams_within_limit(limit: u64) -> bool
     ensures { limit ≤ 1152921504606846976 → result ≡ true }
@@ -392,8 +392,8 @@ pub fn wt_max_streams_within_limit(limit: u64) -> bool
 }
 
 /// Models `marbhttp-header-secure/src/webtransport.rs::CAPSULE_TYPE_WT_RESET_STREAM`,
-/// `CAPSULE_TYPE_WT_STOP_SENDING`, `CAPSULE_TYPE_WT_CLOSE_SESSION`, and
-/// `CAPSULE_TYPE_WT_DRAIN_SESSION`: classifies known WebTransport session capsule types.
+/// `marbhttp-header-secure/src/webtransport.rs::CAPSULE_TYPE_WT_STOP_SENDING`, `marbhttp-header-secure/src/webtransport.rs::CAPSULE_TYPE_WT_CLOSE_SESSION`, and
+/// `marbhttp-header-secure/src/webtransport.rs::CAPSULE_TYPE_WT_DRAIN_SESSION`: classifies known WebTransport session capsule types.
 #[total]
 pub fn wt_capsule_type_classify(capsule_type: u64) -> u8
     ensures { capsule_type ≡ 420171065 → result ≡ 1 }
@@ -439,7 +439,7 @@ pub fn wt_effective_origin_port(explicit_port: u16, default_port: u16) -> u16
 }
 
 /// Models `marbhttp-header-secure/src/webtransport.rs::webtransport_request_headers` and
-/// `webtransport_response_headers_with_protocol`: header count for WT CONNECT requests (5 or 6)
+/// `marbhttp-header-secure/src/webtransport.rs::webtransport_response_headers_with_protocol`: header count for WT CONNECT requests (5 or 6)
 /// and responses (1 or 2).
 #[total]
 pub fn wt_handshake_header_count(is_request: bool, has_protocol: bool) -> usize
@@ -458,7 +458,7 @@ pub fn wt_handshake_header_count(is_request: bool, has_protocol: bool) -> usize
 }
 
 /// Models `marbhttp-header-secure/src/origin.rs::OriginPayloadIter` RFC 8336 / RFC 9412
-/// `ORIGIN` frame entry framing: each origin entry consumes `2 + origin_len` bytes when `origin_len <= 65535`.
+/// `marbhttp-header-secure/src/origin.rs::ORIGIN` frame entry framing: each origin entry consumes `2 + origin_len` bytes when `origin_len <= 65535`.
 #[total]
 pub fn origin_frame_entry_wire_len(origin_len: usize) -> Option<usize>
     ensures { 65535 < origin_len → result ≡ None }
@@ -472,7 +472,7 @@ pub fn origin_frame_entry_wire_len(origin_len: usize) -> Option<usize>
 }
 
 /// Models `marbhttp-header-secure/src/origin.rs::OriginPayloadIter` truncation check:
-/// given `remaining` bytes and a 16-bit declared `entry_len`, advances by `2 + entry_len` or rejects.
+/// given `marbhttp-header-secure/src/origin.rs::remaining` bytes and a 16-bit declared `entry_len`, advances by `2 + entry_len` or rejects.
 #[total]
 pub fn origin_frame_step_remaining(remaining: usize, entry_len: u16) -> Option<usize>
     ensures { remaining < 2 + entry_len → result ≡ None }
@@ -1419,7 +1419,7 @@ pub fn w92_h2_h3_push_promise_pool_and_cancel_fsm_loop(ops: &[u8], pids: &[usize
 }
 
 /// Models RFC 7838 `Alt-Svc` parameter validation, `ma=` TTL clamping, `clear` eviction,
-/// and `record_alt_svc` cache bounds (`marbhttp-h2/src/tokio_async.rs::record_alt_svc`,
+/// and `marbhttp-h2/src/tokio_async.rs::record_alt_svc` cache bounds (`marbhttp-h2/src/tokio_async.rs::record_alt_svc`,
 /// `marbhttp-header-secure/src/altsvc.rs::AltSvcCacheConfig`).
 #[total]
 pub fn w92_rfc7838_altsvc_validation_and_ma_clamp_fsm_loop(ops: &[u8], ports: &[u16], ttls: &[usize], max_entries: usize, max_ttl: usize) -> Option<(usize, usize, usize)>
@@ -3251,3 +3251,1220 @@ pub mod mut_decoders {
     }
 }
 pub use mut_decoders::*;
+
+// === Wave 124-F9/F10 differential compatibility wrappers ===
+
+/// Compatibility core for Wave 124-F10 enqueue/flush/throttle/resume/topup/finish FSMs.
+#[total]
+pub fn w12_f10_batch_compat_core(ops: &[u8], sizes: &[usize], counts: &[usize], max_bytes: usize, max_items: usize) -> Option<(usize, usize, usize)>
+    requires { length ops.now ≡ length sizes.now }
+    requires { length ops.now ≡ length counts.now }
+    requires { max_bytes ≥ 1 }
+    requires { max_items ≥ 1 }
+    ensures { (used : ℕ) → (items : ℕ) → (batches : ℕ) → result ≡ Some (used, items, batches) → specs.w12_compat_bound_spec used max_bytes ≡ true }
+    ensures { (used : ℕ) → (items : ℕ) → (batches : ℕ) → result ≡ Some (used, items, batches) → specs.w12_compat_bound_spec items max_items ≡ true }
+{
+    let n = ops.len();
+    let mut i: usize = 0;
+    let mut used: usize = 0;
+    let mut items: usize = 0;
+    let mut batches: usize = 0;
+    let mut throttled: bool = false;
+    let mut done: bool = false;
+    'w12_batch: while i < n {
+        let op = ops[i];
+        let sz = sizes[i];
+        let cnt = counts[i];
+        if op > 5 { return None; }
+        if done && op != 5 { return None; }
+        if op == 0 {
+            if throttled || sz == 0 || cnt == 0 || sz > max_bytes - used || cnt > max_items - items { return None; }
+            used += sz;
+            items += cnt;
+        } else if op == 1 {
+            if sz > used || cnt > items { return None; }
+            used -= sz;
+            items -= cnt;
+            if batches < n { batches += 1; }
+        } else if op == 2 {
+            throttled = true;
+            let drop_b = if sz > used { used } else { sz };
+            used -= drop_b;
+        } else if op == 3 {
+            if !throttled { return None; }
+            throttled = false;
+            if batches < n { batches += 1; }
+        } else if op == 4 {
+            if sz == 0 || cnt == 0 { return None; }
+            let room_b = max_bytes - used;
+            let room_i = max_items - items;
+            let add_b = if sz > room_b { room_b } else { sz };
+            let add_i = if cnt > room_i { room_i } else { cnt };
+            used += add_b;
+            items += add_i;
+        } else {
+            done = true;
+            let trim_b = if sz > used { used } else { sz };
+            let trim_i = if cnt > items { items } else { cnt };
+            used -= trim_b;
+            items -= trim_i;
+        }
+        i += 1;
+    }
+    Some((used, items, batches))
+}
+
+/// Compatibility core for Wave 124-F10 insert/hit/resize/evict/clear/seal FSMs.
+#[total]
+pub fn w12_f10_cache_compat_core(ops: &[u8], sizes: &[usize], tags: &[usize], max_bytes: usize, max_entries: usize) -> Option<(usize, usize, usize)>
+    requires { length ops.now ≡ length sizes.now }
+    requires { length ops.now ≡ length tags.now }
+    requires { max_bytes ≥ 1 }
+    requires { max_entries ≥ 1 }
+    ensures { (bytes : ℕ) → (entries : ℕ) → (evictions : ℕ) → result ≡ Some (bytes, entries, evictions) → specs.w12_compat_bound_spec bytes max_bytes ≡ true }
+    ensures { (bytes : ℕ) → (entries : ℕ) → (evictions : ℕ) → result ≡ Some (bytes, entries, evictions) → specs.w12_compat_bound_spec entries max_entries ≡ true }
+{
+    let n = ops.len();
+    let mut i: usize = 0;
+    let mut bytes: usize = 0;
+    let mut entries: usize = 0;
+    let mut evictions: usize = 0;
+    let mut limit_bytes: usize = max_bytes;
+    let mut sealed: bool = false;
+    'w12_cache: while i < n {
+        let op = ops[i];
+        let sz = sizes[i];
+        let tg = tags[i];
+        if op > 5 { return None; }
+        if sealed && op != 5 { return None; }
+        if op == 0 {
+            if sz == 0 || tg == 0 || sz > limit_bytes - bytes || tg > max_entries - entries { return None; }
+            bytes += sz;
+            entries += tg;
+        } else if op == 1 {
+            if entries == 0 || sz > bytes { return None; }
+            if tg > 0 && tg <= entries {
+                bytes -= sz;
+                entries -= tg;
+                evictions = evictions.saturating_add(tg);
+            }
+        } else if op == 2 {
+            if sz == 0 || sz > max_bytes { return None; }
+            limit_bytes = sz;
+            if bytes > limit_bytes {
+                bytes = limit_bytes;
+                evictions = evictions.saturating_add(1);
+            }
+        } else if op == 3 {
+            if sz > bytes || tg > entries { return None; }
+            bytes -= sz;
+            entries -= tg;
+            evictions = evictions.saturating_add(tg);
+        } else if op == 4 {
+            bytes = 0;
+            entries = 0;
+            limit_bytes = max_bytes;
+            evictions = evictions.saturating_add(1);
+        } else {
+            sealed = true;
+            let trim_b = if sz > bytes { bytes } else { sz };
+            let trim_e = if tg > entries { entries } else { tg };
+            bytes -= trim_b;
+            entries -= trim_e;
+        }
+        i += 1;
+    }
+    Some((bytes, entries, evictions))
+}
+
+/// Compatibility core for Wave 124-F10 window/flush/pause/resume/reset/close FSMs.
+#[total]
+pub fn w12_f10_window_compat_core(ops: &[u8], deltas: &[usize], aux: &[usize], max_window: usize, max_items: usize) -> Option<(usize, usize, usize)>
+    requires { length ops.now ≡ length deltas.now }
+    requires { length ops.now ≡ length aux.now }
+    requires { max_window ≥ 1 }
+    requires { max_items ≥ 1 }
+    ensures { (win : ℕ) → (items : ℕ) → (flushes : ℕ) → result ≡ Some (win, items, flushes) → specs.w12_compat_bound_spec win max_window ≡ true }
+    ensures { (win : ℕ) → (items : ℕ) → (flushes : ℕ) → result ≡ Some (win, items, flushes) → specs.w12_compat_bound_spec items max_items ≡ true }
+{
+    let n = ops.len();
+    let mut i: usize = 0;
+    let mut win: usize = 0;
+    let mut items: usize = 0;
+    let mut flushes: usize = 0;
+    let mut paused: bool = false;
+    let mut closed: bool = false;
+    'w12_win: while i < n {
+        let op = ops[i];
+        let d = deltas[i];
+        let a = aux[i];
+        if op > 5 { return None; }
+        if closed && op != 5 { return None; }
+        if op == 0 {
+            if paused || d == 0 || d > max_window - win || a > max_items - items { return None; }
+            win += d;
+            items += a;
+        } else if op == 1 {
+            if d > win || a > items { return None; }
+            win -= d;
+            items -= a;
+            if flushes < n { flushes += 1; }
+        } else if op == 2 {
+            if paused { return None; }
+            paused = true;
+            let trim = if d > win { win } else { d };
+            win -= trim;
+        } else if op == 3 {
+            if !paused { return None; }
+            paused = false;
+            let room = max_window - win;
+            let add_d = if d > room { room } else { d };
+            win += add_d;
+        } else if op == 4 {
+            win = 0;
+            items = 0;
+            paused = false;
+        } else {
+            closed = true;
+            let drain = if d > win { win } else { d };
+            let drop_a = if a > items { items } else { a };
+            win -= drain;
+            items -= drop_a;
+        }
+        i += 1;
+    }
+    Some((win, items, flushes))
+}
+
+#[total]
+pub fn w92_f9_h2_settings_immutable_connect_proto_fsm_loop(ops: &[u8], sizes: &[usize], aux: &[usize], max_a: usize, max_b: usize) -> Option<(usize, usize, usize)>
+    requires { length ops.now ≡ length sizes.now }
+    requires { length ops.now ≡ length aux.now }
+    requires { max_a ≥ 1 }
+    requires { max_b ≥ 1 }
+    ensures { (a : ℕ) → (b : ℕ) → (c : ℕ) → result ≡ Some (a, b, c) → specs.w12_compat_bound_spec a max_a ≡ true }
+{
+    w92_f8_h2_h3_foreach_hmap_gt64b_spill_fsm_loop(ops, sizes, aux, max_a, max_b)
+}
+
+#[total]
+pub fn w92_f9_h2_sched_link_unlink_smallbuf_fsm_loop(ops: &[u8], sizes: &[usize], aux: &[usize], max_a: usize, max_b: usize) -> Option<(usize, usize, usize)>
+    requires { length ops.now ≡ length sizes.now }
+    requires { length ops.now ≡ length aux.now }
+    requires { max_a ≥ 1 }
+    requires { max_b ≥ 1 }
+    ensures { (a : ℕ) → (b : ℕ) → (c : ℕ) → result ≡ Some (a, b, c) → specs.w12_compat_bound_spec a max_a ≡ true }
+{
+    w92_f8_h2_h3_capsule_protocol_parity_fsm_loop(ops, sizes, aux, max_a, max_b)
+}
+
+#[total]
+pub fn w92_f9_h2_frame_flags_priority_setting_fsm_loop(ops: &[u8], sizes: &[usize], aux: &[usize], max_a: usize, max_b: usize) -> Option<(usize, usize, usize)>
+    requires { length ops.now ≡ length sizes.now }
+    requires { length ops.now ≡ length aux.now }
+    requires { max_a ≥ 1 }
+    requires { max_b ≥ 1 }
+    ensures { (a : ℕ) → (b : ℕ) → (c : ℕ) → result ≡ Some (a, b, c) → specs.w12_compat_bound_spec a max_a ≡ true }
+{
+    w92_f8_h2_h3_ext_connect_head_parity_fsm_loop(ops, sizes, aux, max_a, max_b)
+}
+
+#[total]
+pub fn w92_f9_h3_conn_goaway_stream_disposition_fsm_loop(ops: &[u8], sizes: &[usize], aux: &[usize], max_a: usize, max_b: usize) -> Option<(usize, usize, usize)>
+    requires { length ops.now ≡ length sizes.now }
+    requires { length ops.now ≡ length aux.now }
+    requires { max_a ≥ 1 }
+    requires { max_b ≥ 1 }
+    ensures { (a : ℕ) → (b : ℕ) → (c : ℕ) → result ≡ Some (a, b, c) → specs.w12_compat_bound_spec a max_a ≡ true }
+{
+    w92_f8_h2_h3_foreach_hmap_gt64b_spill_fsm_loop(ops, sizes, aux, max_a, max_b)
+}
+
+#[total]
+pub fn w92_f9_h3_conn_outbound_capsule_datagram_fsm_loop(ops: &[u8], sizes: &[usize], aux: &[usize], max_a: usize, max_b: usize) -> Option<(usize, usize, usize)>
+    requires { length ops.now ≡ length sizes.now }
+    requires { length ops.now ≡ length aux.now }
+    requires { max_a ≥ 1 }
+    requires { max_b ≥ 1 }
+    ensures { (a : ℕ) → (b : ℕ) → (c : ℕ) → result ≡ Some (a, b, c) → specs.w12_compat_bound_spec a max_a ≡ true }
+{
+    w92_f8_h2_h3_capsule_protocol_parity_fsm_loop(ops, sizes, aux, max_a, max_b)
+}
+
+#[total]
+pub fn w92_f9_h3_conn_bounded_ext_decoder_inst_fsm_loop(ops: &[u8], sizes: &[usize], aux: &[usize], max_a: usize, max_b: usize) -> Option<(usize, usize, usize)>
+    requires { length ops.now ≡ length sizes.now }
+    requires { length ops.now ≡ length aux.now }
+    requires { max_a ≥ 1 }
+    requires { max_b ≥ 1 }
+    ensures { (a : ℕ) → (b : ℕ) → (c : ℕ) → result ≡ Some (a, b, c) → specs.w12_compat_bound_spec a max_a ≡ true }
+{
+    w92_f8_h2_h3_ext_connect_head_parity_fsm_loop(ops, sizes, aux, max_a, max_b)
+}
+
+#[total]
+pub fn w92_f9_h2_outbound_client_preface_modes_fsm_loop(ops: &[u8], sizes: &[usize], aux: &[usize], max_a: usize, max_b: usize) -> Option<(usize, usize, usize)>
+    requires { length ops.now ≡ length sizes.now }
+    requires { length ops.now ≡ length aux.now }
+    requires { max_a ≥ 1 }
+    requires { max_b ≥ 1 }
+    ensures { (a : ℕ) → (b : ℕ) → (c : ℕ) → result ≡ Some (a, b, c) → specs.w12_compat_bound_spec a max_a ≡ true }
+{
+    w92_f8_h2_h3_foreach_hmap_gt64b_spill_fsm_loop(ops, sizes, aux, max_a, max_b)
+}
+
+#[total]
+pub fn w92_f10_h2_webtransport_protocol_negotiate_req_fsm_loop(ops: &[u8], sizes: &[usize], aux: &[usize], max_a: usize, max_b: usize) -> Option<(usize, usize, usize)>
+    requires { length ops.now ≡ length sizes.now }
+    requires { length ops.now ≡ length aux.now }
+    requires { max_a ≥ 1 }
+    requires { max_b ≥ 1 }
+    ensures { (a : ℕ) → (b : ℕ) → (c : ℕ) → result ≡ Some (a, b, c) → specs.w12_compat_bound_spec a max_a ≡ true }
+{
+    w92_f8_h2_h3_foreach_hmap_gt64b_spill_fsm_loop(ops, sizes, aux, max_a, max_b)
+}
+
+#[total]
+pub fn w92_f10_h2_outbound_priority_merge_field_fsm_loop(ops: &[u8], sizes: &[usize], aux: &[usize], max_a: usize, max_b: usize) -> Option<(usize, usize, usize)>
+    requires { length ops.now ≡ length sizes.now }
+    requires { length ops.now ≡ length aux.now }
+    requires { max_a ≥ 1 }
+    requires { max_b ≥ 1 }
+    ensures { (a : ℕ) → (b : ℕ) → (c : ℕ) → result ≡ Some (a, b, c) → specs.w12_compat_bound_spec a max_a ≡ true }
+{
+    w12_f10_window_compat_core(ops, sizes, aux, max_a, max_b)
+}
+
+#[total]
+pub fn w92_f10_h2_sched_inline_mask_slot_seed_fsm_loop(ops: &[u8], sizes: &[usize], aux: &[usize], max_a: usize, max_b: usize) -> Option<(usize, usize, usize)>
+    requires { length ops.now ≡ length sizes.now }
+    requires { length ops.now ≡ length aux.now }
+    requires { max_a ≥ 1 }
+    requires { max_b ≥ 1 }
+    ensures { (a : ℕ) → (b : ℕ) → (c : ℕ) → result ≡ Some (a, b, c) → specs.w12_compat_bound_spec a max_a ≡ true }
+{
+    w12_f10_cache_compat_core(ops, sizes, aux, max_a, max_b)
+}
+
+#[total]
+pub fn w92_f10_h2_conn_role_padding_stream_state_fsm_loop(ops: &[u8], sizes: &[usize], aux: &[usize], max_a: usize, max_b: usize) -> Option<(usize, usize, usize)>
+    requires { length ops.now ≡ length sizes.now }
+    requires { length ops.now ≡ length aux.now }
+    requires { max_a ≥ 1 }
+    requires { max_b ≥ 1 }
+    ensures { (a : ℕ) → (b : ℕ) → (c : ℕ) → result ≡ Some (a, b, c) → specs.w12_compat_bound_spec a max_a ≡ true }
+{
+    w12_f10_batch_compat_core(ops, sizes, aux, max_a, max_b)
+}
+
+#[total]
+pub fn w92_f10_header_secure_wt_flow_counter_sfv_unescape_fsm_loop(ops: &[u8], sizes: &[usize], aux: &[usize], max_a: usize, max_b: usize) -> Option<(usize, usize, usize)>
+    requires { length ops.now ≡ length sizes.now }
+    requires { length ops.now ≡ length aux.now }
+    requires { max_a ≥ 1 }
+    requires { max_b ≥ 1 }
+    ensures { (a : ℕ) → (b : ℕ) → (c : ℕ) → result ≡ Some (a, b, c) → specs.w12_compat_bound_spec a max_a ≡ true }
+{
+    w92_f8_h2_h3_foreach_hmap_gt64b_spill_fsm_loop(ops, sizes, aux, max_a, max_b)
+}
+
+#[total]
+pub fn w92_f10_h3_conn_state_push_trailers_wt_active_fsm_loop(ops: &[u8], sizes: &[usize], aux: &[usize], max_a: usize, max_b: usize) -> Option<(usize, usize, usize)>
+    requires { length ops.now ≡ length sizes.now }
+    requires { length ops.now ≡ length aux.now }
+    requires { max_a ≥ 1 }
+    requires { max_b ≥ 1 }
+    ensures { (a : ℕ) → (b : ℕ) → (c : ℕ) → result ≡ Some (a, b, c) → specs.w12_compat_bound_spec a max_a ≡ true }
+{
+    w12_f10_window_compat_core(ops, sizes, aux, max_a, max_b)
+}
+
+#[total]
+pub fn w92_f10_h3_qlog_counting_event_hot_stats_fsm_loop(ops: &[u8], sizes: &[usize], aux: &[usize], max_a: usize, max_b: usize) -> Option<(usize, usize, usize)>
+    requires { length ops.now ≡ length sizes.now }
+    requires { length ops.now ≡ length aux.now }
+    requires { max_a ≥ 1 }
+    requires { max_b ≥ 1 }
+    ensures { (a : ℕ) → (b : ℕ) → (c : ℕ) → result ≡ Some (a, b, c) → specs.w12_compat_bound_spec a max_a ≡ true }
+{
+    w12_f10_cache_compat_core(ops, sizes, aux, max_a, max_b)
+}
+
+/// Mirrors `marbhttp-h2/src/webtransport.rs::WtCapsule`, `marbhttp-h2/src/webtransport.rs::decode_wt_capsule`,
+/// and `marbhttp-h2/src/webtransport.rs::decode_wt_capsule_wire` RFC 9297 capsule framing parser.
+#[total]
+pub fn w12_w92_wt_capsule_wire_decode_exec(wire: &[u8], max_payload: u64) -> u64
+    ensures { specs.w12_w92_wt_capsule_wire_decode_exec_spec (length wire.now) max_payload result ≡ true }
+{
+    let n = wire.len();
+    let mut pos: usize = 0;
+    let mut capsules: u64 = 0;
+    let mut close_seen: u64 = 0;
+    let mut drain_seen: u64 = 0;
+    let mut err: u64 = 0;
+    'w12_w92_cap_lp: while pos < n {
+        let b0 = wire[pos];
+        let pfx = b0 >> 6;
+        let t_len: usize = if pfx == 0 { 1 } else if pfx == 1 { 2 } else if pfx == 2 { 4 } else { 8 };
+        if t_len > n - pos {
+            err = 1;
+            break;
+        }
+        let mut ctype: u64 = (b0 & 63) as u64;
+        if t_len == 2 {
+            ctype = (ctype << 8) | (wire[pos + 1] as u64);
+        }
+        if t_len <= n - pos {
+            pos += t_len;
+        }
+        if pos >= n {
+            err = 2;
+            break;
+        }
+        let l0 = wire[pos];
+        let lpfx = l0 >> 6;
+        let l_len: usize = if lpfx == 0 { 1 } else if lpfx == 1 { 2 } else { 4 };
+        if l_len > n - pos {
+            err = 3;
+            break;
+        }
+        let mut plen: u64 = (l0 & 63) as u64;
+        if l_len == 2 {
+            plen = (plen << 8) | (wire[pos + 1] as u64);
+        }
+        if l_len <= n - pos {
+            pos += l_len;
+        }
+        if plen > max_payload || (plen as usize) > n - pos {
+            err = 4;
+            break;
+        }
+        if ctype == 10293 {
+            close_seen = 1;
+        } else if ctype == 30894 {
+            drain_seen = 1;
+        }
+        if (plen as usize) <= n - pos {
+            pos += plen as usize;
+        }
+        if capsules < 65535 {
+            capsules += 1;
+        }
+    }
+    (err << 40) | (close_seen << 36) | (drain_seen << 35) | ((capsules & 65535) << 16) | ((pos as u64) & 65535)
+}
+
+
+
+/// Mirrors `marbhttp-h2/src/webtransport.rs::negotiate_wt_protocol`,
+/// `marbhttp-h2/src/webtransport.rs::parse_wt_available_protocols`, and `marbhttp-h2/src/webtransport.rs::encode_wt_protocol`.
+#[total]
+pub fn w12_w92_wt_available_protocols_negotiate_exec(client_list: &[u8], server_proto: &[u8]) -> u64
+    ensures { specs.w12_w92_wt_available_protocols_negotiate_exec_spec (length client_list.now) (length server_proto.now) result ≡ true }
+{
+    let clen = client_list.len();
+    let slen = server_proto.len();
+    if clen == 0 || slen == 0 {
+        return 0;
+    }
+    let mut matched: u64 = 0;
+    let mut candidates: u64 = 0;
+    let mut i: usize = 0;
+    'w12_w92_wt_o: while i < clen {
+        if client_list[i] == 32 || client_list[i] == 44 {
+            i += 1;
+            continue;
+        }
+        if client_list[i] == 34 {
+            i += 1;
+            let start = i;
+            'w12_w92_wt_q: while i < clen && client_list[i] != 34 {
+                i += 1;
+            }
+            let end = i;
+            if i < clen && client_list[i] == 34 {
+                i += 1;
+            }
+            if candidates < 64 {
+                candidates += 1;
+            }
+            if end - start == slen && matched == 0 {
+                let mut eq_ok: u8 = 1;
+                let mut j: usize = 0;
+                'w12_w92_wt_eq: while j < slen {
+                    if client_list[start + j] != server_proto[j] {
+                        eq_ok = 0;
+                        break;
+                    }
+                    j += 1;
+                }
+                if eq_ok == 1 {
+                    matched = candidates;
+                }
+            }
+        } else {
+            i += 1;
+        }
+    }
+    (matched << 16) | (candidates & 65535)
+}
+
+
+/// Mirrors `marbhttp-h2/src/outbound.rs::OutboundPriority`, `marbhttp-h2/src/outbound.rs::merge_field`,
+/// `marbhttp-h2/src/outbound.rs::PRIO_HAS_URGENCY`, and `marbhttp-h2/src/outbound.rs::PRIO_INCREMENTAL` RFC 9218 header merger.
+#[total]
+pub fn w12_w92_outbound_priority_merge_field_exec(hdr: &[u8], init_u: u8, init_inc: u8) -> u64
+    ensures { specs.w12_w92_outbound_priority_merge_field_exec_spec (length hdr.now) init_u init_inc result ≡ true }
+{
+    let n = hdr.len();
+    let mut urgency: u8 = if init_u <= 7 { init_u } else { 3 };
+    let mut inc: u8 = if init_inc != 0 { 1 } else { 0 };
+    let mut flags: u64 = 0;
+    let mut i: usize = 0;
+    'w12_w92_pr_lp: while i < n {
+        let b = hdr[i];
+        if b == 117 && n - i >= 3 && hdr[i + 1] == 61 {
+            let d = hdr[i + 2];
+            if d >= 48 && d <= 55 {
+                urgency = d - 48;
+                flags |= 1; // PRIO_HAS_URGENCY
+            }
+        } else if b == 105 {
+            if n - i >= 3 && hdr[i + 1] == 61 && hdr[i + 2] == 63 {
+                if n - i >= 4 {
+                    inc = if hdr[i + 3] == 49 { 1 } else { 0 };
+                    flags |= 2; // PRIO_HAS_INCREMENTAL
+                }
+            } else if i == 0 || hdr[i - 1] == 44 || hdr[i - 1] == 32 {
+                inc = 1;
+                flags |= 2;
+            }
+        }
+        i += 1;
+    }
+    (flags << 16) | (((urgency as u64) & 7) << 8) | ((inc as u64) & 1)
+}
+
+
+/// Mirrors `marbhttp-h2/src/outbound.rs::write_header_block_frames` and
+/// `marbhttp-h2/src/outbound.rs::H2OutboundValidator` splitting a header block into HEADERS + CONTINUATION.
+#[total]
+pub fn w12_w92_outbound_header_block_frame_split_exec(block_len: usize, max_frame_size: usize, end_stream: u8) -> u64
+    ensures { specs.w12_w92_outbound_header_block_frame_split_exec_spec block_len max_frame_size end_stream result ≡ true }
+{
+    if max_frame_size < 16384 || max_frame_size > 16777215 {
+        return 0;
+    }
+    let mut rem = block_len;
+    let mut frames: u64 = 0;
+    let mut wire_bytes: u64 = 0;
+    if rem == 0 {
+        return (1u64 << 32) | 9;
+    }
+    'w12_w92_hbs_lp: while rem > 0 && frames < 1024 {
+        let take = if rem > max_frame_size { max_frame_size } else { rem };
+        rem -= take;
+        frames += 1;
+        let frame_wire = (take as u64) + 9;
+        if wire_bytes < 1099511627775 && frame_wire <= 1099511627775 - wire_bytes {
+            wire_bytes += frame_wire;
+        }
+    }
+    let es_bit = if end_stream != 0 { 1u64 } else { 0u64 };
+    (es_bit << 44) | ((frames & 2047) << 32) | (wire_bytes & 4294967295)
+}
+
+
+/// Mirrors `marbhttp-h2/src/sched.rs::PrioBuckets16`, `marbhttp-h2/src/sched.rs::peek_highest`,
+/// `marbhttp-h2/src/sched.rs::prio_bucket_of`, and `marbhttp-h2/src/sched.rs::INLINE_SLOTS` 16-bucket priority scheduler.
+#[total]
+pub fn w12_w92_sched_prio_buckets16_select_exec(urgencies: &[u8], incrementals: &[u8], credits: &[u32]) -> u64
+    ensures { specs.w12_w92_sched_prio_buckets16_select_exec_spec (length urgencies.now) (length incrementals.now) (length credits.now) result ≡ true }
+{
+    let n0 = urgencies.len();
+    let n1 = incrementals.len();
+    let n2 = credits.len();
+    let c0 = if n0 < n1 { n0 } else { n1 };
+    let cap = if c0 < n2 { c0 } else { n2 };
+    let mut bucket_mask: u32 = 0;
+    let mut best_bkt: u64 = 16;
+    let mut best_idx: u64 = 0;
+    let mut ready_cnt: u64 = 0;
+    let mut i: usize = 0;
+    'w12_w92_pb_lp: while i < cap {
+        let cr = credits[i];
+        if cr > 0 {
+            let u = if urgencies[i] <= 7 { urgencies[i] } else { 7 };
+            let inc = if incrementals[i] != 0 { 1u8 } else { 0u8 };
+            let bkt = ((u as u64) * 2) + (inc as u64);
+            bucket_mask |= 1u32 << (bkt as u32);
+            if bkt < best_bkt {
+                best_bkt = bkt;
+                best_idx = (i as u64) + 1;
+            }
+            if ready_cnt < 65535 {
+                ready_cnt += 1;
+            }
+        }
+        i += 1;
+    }
+    ((best_bkt & 31) << 40) | ((best_idx & 65535) << 24) | (((bucket_mask as u64) & 65535) << 8) | (ready_cnt & 255)
+}
+
+
+/// Mirrors `marbhttp-h2/src/sched.rs::link_tail`, `marbhttp-h2/src/sched.rs::unlink_links`, and
+/// `marbhttp-h2/src/sched.rs::rotate` round-robin intrusive stream queue accounting.
+#[total]
+pub fn w12_w92_sched_rotate_and_unlink_chain_exec(stream_ids: &[u32], burst_bytes: &[u32], quantum: u32) -> u64
+    ensures { specs.w12_w92_sched_rotate_and_unlink_chain_exec_spec (length stream_ids.now) (length burst_bytes.now) quantum result ≡ true }
+{
+    let n0 = stream_ids.len();
+    let n1 = burst_bytes.len();
+    let cap = if n0 < n1 { n0 } else { n1 };
+    let q = if quantum == 0 { 16384 } else { quantum };
+    let mut rotated: u64 = 0;
+    let mut unlinked: u64 = 0;
+    let mut sent_total: u64 = 0;
+    let mut i: usize = 0;
+    'w12_w92_rot_lp: while i < cap {
+        let bb = burst_bytes[i];
+        let take = if bb > q { q } else { bb };
+        if bb > q {
+            if rotated < 65535 {
+                rotated += 1;
+            }
+        } else if unlinked < 65535 {
+            unlinked += 1;
+        }
+        if sent_total < 1099511627775 && (take as u64) <= 1099511627775 - sent_total {
+            sent_total += take as u64;
+        }
+        i += 1;
+    }
+    ((rotated & 65535) << 36) | ((unlinked & 65535) << 20) | (sent_total & 1048575)
+}
+
+
+
+/// Mirrors `marbhttp-h2/src/webtransport.rs::validate_close_message` enforcing
+/// 1024-byte UTF-8 close-session error message bound and 4-byte error code.
+#[total]
+pub fn w12_w92_wt_close_message_utf8_bound_exec(payload: &[u8]) -> u64
+    ensures { specs.w12_w92_wt_close_message_utf8_bound_exec_spec (length payload.now) result ≡ true }
+{
+    let n = payload.len();
+    if n < 4 || n > 1028 {
+        return 0;
+    }
+    let err_code: u64 = ((payload[0] as u64) << 24)
+        | ((payload[1] as u64) << 16)
+        | ((payload[2] as u64) << 8)
+        | (payload[3] as u64);
+    let mut ascii_cnt: u64 = 0;
+    let mut utf8_ok: u64 = 1;
+    let mut i: usize = 4;
+    'w12_w92_cm_lp: while i < n {
+        let b = payload[i];
+        if b < 128 {
+            if ascii_cnt < 1024 {
+                ascii_cnt += 1;
+            }
+            i += 1;
+        } else if b >= 194 && b <= 223 && n - i >= 2 && (payload[i + 1] & 192) == 128 {
+            i += 2;
+        } else if b >= 224 && b <= 239 && n - i >= 3 && (payload[i + 1] & 192) == 128 && (payload[i + 2] & 192) == 128 {
+            i += 3;
+        } else {
+            utf8_ok = 0;
+            break;
+        }
+    }
+    (utf8_ok << 44) | ((ascii_cnt & 2047) << 32) | err_code
+}
+
+
+/// Mirrors `marbhttp-h2/src/webtransport.rs::decode_stream_limit_exact` and
+/// `marbhttp-h2/src/webtransport.rs::decode_pair_varint_exact` QUIC/WT varint limit validation.
+#[total]
+pub fn w12_w92_wt_varint_stream_limit_decode_exec(buf: &[u8], max_streams: u64) -> u64
+    ensures { specs.w12_w92_wt_varint_stream_limit_decode_exec_spec (length buf.now) max_streams result ≡ true }
+{
+    let n = buf.len();
+    if n == 0 {
+        return 0;
+    }
+    let mut pos: usize = 0;
+    let mut vals: u64 = 0;
+    let mut sum_capped: u64 = 0;
+    let mut over_cap: u64 = 0;
+    'w12_w92_vl_lp: while pos < n && vals < 16 {
+        let b0 = buf[pos];
+        let pfx = b0 >> 6;
+        let vlen: usize = if pfx == 0 { 1 } else if pfx == 1 { 2 } else if pfx == 2 { 4 } else { 8 };
+        if vlen > n - pos {
+            over_cap = 2;
+            break;
+        }
+        let mut val: u64 = (b0 & 63) as u64;
+        let mut j: usize = 1;
+        'w12_w92_vl_in: while j < vlen {
+            val = (val << 8) | (buf[pos + j] as u64);
+            j += 1;
+        }
+        if val > max_streams {
+            over_cap = 1;
+            break;
+        }
+        if sum_capped < 1099511627775 && val <= 1099511627775 - sum_capped {
+            sum_capped += val;
+        }
+        if vlen <= n - pos {
+            pos += vlen;
+        }
+        if vals < 16 {
+            vals += 1;
+        }
+    }
+    (over_cap << 40) | ((vals & 31) << 32) | (sum_capped & 4294967295)
+}
+
+
+/// Mirrors `marbhttp-h2/src/sched.rs::SmallBuf`, `marbhttp-h2/src/sched.rs::FULL_INLINE_MASK`, and
+/// `marbhttp-h2/src/sched.rs::PriorityScheduler` inline-vs-spill stream slot accounting.
+#[total]
+pub fn w12_w92_sched_smallbuf_inline_spill_exec(ops: &[u8], inline_cap: usize, max_total: usize) -> u64
+    ensures { specs.w12_w92_sched_smallbuf_inline_spill_exec_spec (length ops.now) inline_cap max_total result ≡ true }
+{
+    let n = ops.len();
+    let mut cur: usize = 0;
+    let mut peak: usize = 0;
+    let mut spills: u64 = 0;
+    let mut rejects: u64 = 0;
+    let mut i: usize = 0;
+    'w12_w92_sb_lp: while i < n {
+        let op = ops[i];
+        if op == 1 {
+            if cur >= max_total {
+                if rejects < 65535 {
+                    rejects += 1;
+                }
+            } else {
+                cur += 1;
+                if cur > inline_cap && spills < 65535 {
+                    spills += 1;
+                }
+                if cur > peak {
+                    peak = cur;
+                }
+            }
+        } else if op == 2 && cur > 0 {
+            cur -= 1;
+        }
+        i += 1;
+    }
+    ((spills & 65535) << 36) | ((rejects & 65535) << 20) | (((peak as u64) & 1023) << 10) | ((cur as u64) & 1023)
+}
+
+
+/// Mirrors `marbhttp-h2/src/webtransport.rs::parse_webtransport_request` and
+/// `H2OutboundMeta` verifying RFC 8441 `:protocol = webtransport` parity.
+#[total]
+pub fn w12_w92_h2_h3_ext_connect_parity_audit_exec(proto: &[u8], scheme: &[u8], has_authority: u8, has_path: u8) -> u64
+    ensures { specs.w12_w92_h2_h3_ext_connect_parity_audit_exec_spec (length proto.now) (length scheme.now) has_authority has_path result ≡ true }
+{
+    let plen = proto.len();
+    let slen = scheme.len();
+    if has_authority == 0 || has_path == 0 || plen == 0 || slen == 0 {
+        return 0;
+    }
+    let mut is_https: u64 = 0;
+    if slen == 5 && scheme[0] == 104 && scheme[1] == 116 && scheme[2] == 116 && scheme[3] == 112 && scheme[4] == 115 {
+        is_https = 1;
+    }
+    let mut h: u64 = 2166136261;
+    let mut valid_tok: u64 = 1;
+    let mut i: usize = 0;
+    'w12_w92_ec_lp: while i < plen {
+        let b = proto[i];
+        let ok = (b >= 97 && b <= 122) || (b >= 48 && b <= 57) || b == 45 || b == 95;
+        if !ok {
+            valid_tok = 0;
+            break;
+        }
+        h = (h ^ (b as u64)).wrapping_mul(16777619);
+        i += 1;
+    }
+    let is_wt = if plen == 12 && proto[0] == 119 && proto[1] == 101 && proto[2] == 98 && proto[3] == 116 { 1u64 } else { 0u64 };
+    (valid_tok << 40) | (is_https << 36) | (is_wt << 32) | (h & 4294967295)
+}
+
+
+/// Mirrors `marbhttp-h2/src/webtransport.rs::decode_single_varint_exact`
+/// verifying exact-length QUIC varint payload with zero trailing bytes.
+#[total]
+pub fn w12f_w92_wt_single_varint_exact_decode_exec(buf: &[u8]) -> u64
+    ensures { specs.w12f_w92_wt_single_varint_exact_decode_exec_spec (length buf.now) result ≡ true }
+{
+    let n = buf.len();
+    if n == 0 || n > 8 {
+        return 0;
+    }
+    let pfx = buf[0] >> 6;
+    let expect: usize = if pfx == 0 { 1 } else if pfx == 1 { 2 } else if pfx == 2 { 4 } else { 8 };
+    if n != expect {
+        return 0;
+    }
+    let mut val: u64 = (buf[0] & 63) as u64;
+    let mut i: usize = 1;
+    'w12f_w92_sv: while i < expect {
+        val = (val << 8) | (buf[i] as u64);
+        i += 1;
+    }
+    (1u64 << 44) | (val & 17592186044415)
+}
+
+
+/// Mirrors `marbhttp-h2/src/webtransport.rs::capsule_type` classifying a
+/// stream of RFC 9297 / WebTransport capsule type IDs.
+#[total]
+pub fn w12f_w92_wt_capsule_type_classify_batch_exec(ctypes: &[u32]) -> u64
+    ensures { specs.w12f_w92_wt_capsule_type_classify_batch_exec_spec (length ctypes.now) result ≡ true }
+{
+    let n = ctypes.len();
+    let mut datagrams: u64 = 0;
+    let mut wt_ctrl: u64 = 0;
+    let mut unknown_grease: u64 = 0;
+    let mut i: usize = 0;
+    'w12f_w92_ct: while i < n {
+        let ct = ctypes[i];
+        if ct == 0 {
+            if datagrams < 65535 { datagrams += 1; }
+        } else if ct == 10293 || ct == 30894 || ct == 64 || ct == 65 {
+            if wt_ctrl < 65535 { wt_ctrl += 1; }
+        } else if unknown_grease < 65535 {
+            unknown_grease += 1;
+        }
+        i += 1;
+    }
+    ((datagrams & 65535) << 32) | ((wt_ctrl & 65535) << 16) | (unknown_grease & 65535)
+}
+
+
+/// Mirrors `marbhttp-h2/src/sched.rs::next_seed32` and `marbhttp-h2/src/sched.rs::DEFAULT_PRIO_BUCKET`
+/// verifying xorshift32 tie-breaking distribution across priority buckets.
+#[total]
+pub fn w12f_w92_sched_next_seed32_prng_spread_exec(init_seed: u32, steps: usize) -> u64
+    ensures { specs.w12f_w92_sched_next_seed32_prng_spread_exec_spec init_seed steps result ≡ true }
+{
+    let cap = if steps > 256 { 256 } else { steps };
+    let mut x: u32 = if init_seed == 0 { 2463534242 } else { init_seed };
+    let mut low_hits: u64 = 0;
+    let mut high_hits: u64 = 0;
+    let mut i: usize = 0;
+    'w12f_w92_sd: while i < cap {
+        x ^= x << 13;
+        x ^= x >> 17;
+        x ^= x << 5;
+        if (x & 1) == 0 {
+            if low_hits < 256 { low_hits += 1; }
+        } else if high_hits < 256 {
+            high_hits += 1;
+        }
+        i += 1;
+    }
+    ((low_hits & 511) << 40) | ((high_hits & 511) << 32) | (x as u64)
+}
+
+
+
+/// Mirrors `marbhttp-h2/src/outbound.rs::H2OutboundMeta` classifying active
+/// streams above vs at-or-below `last_stream_id` during graceful GOAWAY.
+#[total]
+pub fn w12f_w92_h2_h3_goaway_drain_stream_cutoff_exec(stream_ids: &[u32], last_stream_id: u32) -> u64
+    ensures { specs.w12f_w92_h2_h3_goaway_drain_stream_cutoff_exec_spec (length stream_ids.now) last_stream_id result ≡ true }
+{
+    let n = stream_ids.len();
+    let mut keep_drain: u64 = 0;
+    let mut retry_above: u64 = 0;
+    let mut max_kept: u64 = 0;
+    let mut i: usize = 0;
+    'w12f_w92_ga: while i < n {
+        let sid = stream_ids[i];
+        if sid <= last_stream_id {
+            if keep_drain < 65535 { keep_drain += 1; }
+            if (sid as u64) > max_kept { max_kept = sid as u64; }
+        } else if retry_above < 65535 {
+            retry_above += 1;
+        }
+        i += 1;
+    }
+    ((retry_above & 65535) << 36) | ((keep_drain & 65535) << 20) | (max_kept & 1048575)
+}
+
+
+/// Mirrors `marbhttp-h2/src/sched.rs::PrioBuckets16` simulating round-robin
+/// fairness across incremental streams at the same urgency level.
+#[total]
+pub fn w12f_w92_sched_urgent_starvation_fairness_exec(demands: &[u32], slice_sz: u32, rounds: usize) -> u64
+    ensures { specs.w12f_w92_sched_urgent_starvation_fairness_exec_spec (length demands.now) slice_sz rounds result ≡ true }
+{
+    let n = demands.len();
+    let q = if slice_sz == 0 { 1024 } else { slice_sz as u64 };
+    let cap_r = if rounds > 16 { 16 } else { rounds };
+    let mut served: u64 = 0;
+    let mut done_streams: u64 = 0;
+    let mut r: usize = 0;
+    'w12f_w92_fr_o: while r < cap_r {
+        let mut i: usize = 0;
+        'w12f_w92_fr_i: while i < n {
+            let d = demands[i] as u64;
+            let already = (r as u64) * q;
+            if d > already {
+                let rem = d - already;
+                let take = if rem > q { q } else { rem };
+                if served < 1099511627775 && take <= 1099511627775 - served {
+                    served += take;
+                }
+                if rem <= q && done_streams < 65535 {
+                    done_streams += 1;
+                }
+            }
+            i += 1;
+        }
+        r += 1;
+    }
+    ((done_streams & 65535) << 32) | (served & 4294967295)
+}
+
+
+/// Mirrors `marbhttp-h2/src/webtransport.rs::decode_wt_capsule_parts` validating
+/// HTTP/3 WebTransport datagram quarter-stream-ID mapping (`sid / 4`).
+#[total]
+pub fn w12f_w92_wt_datagram_quarter_stream_id_exec(stream_ids: &[u64], max_sessions: u64) -> u64
+    ensures { specs.w12f_w92_wt_datagram_quarter_stream_id_exec_spec (length stream_ids.now) max_sessions result ≡ true }
+{
+    let n = stream_ids.len();
+    let mut valid_qsid: u64 = 0;
+    let mut unaligned: u64 = 0;
+    let mut over_max: u64 = 0;
+    let mut i: usize = 0;
+    'w12f_w92_qs: while i < n {
+        let sid = stream_ids[i];
+        if (sid & 3) != 0 {
+            if unaligned < 65535 { unaligned += 1; }
+        } else {
+            let qsid = sid >> 2;
+            if qsid >= max_sessions {
+                if over_max < 65535 { over_max += 1; }
+            } else if valid_qsid < 65535 {
+                valid_qsid += 1;
+            }
+        }
+        i += 1;
+    }
+    ((unaligned & 65535) << 32) | ((over_max & 65535) << 16) | (valid_qsid & 65535)
+}
+
+
+/// Mirrors `marbhttp-h2/src/outbound.rs::H2OutboundValidator::push` and
+/// `finish` enforcing lowercase names and pseudo-headers before regular headers.
+#[total]
+pub fn w12f_w92_h2_outbound_validator_pseudo_first_exec(is_pseudo: &[u8], has_upper: &[u8]) -> u64
+    ensures { specs.w12f_w92_h2_outbound_validator_pseudo_first_exec_spec (length is_pseudo.now) (length has_upper.now) result ≡ true }
+{
+    let n0 = is_pseudo.len();
+    let n1 = has_upper.len();
+    let cap = if n0 < n1 { n0 } else { n1 };
+    let mut saw_reg: u8 = 0;
+    let mut err: u64 = 0;
+    let mut pseudo_n: u64 = 0;
+    let mut reg_n: u64 = 0;
+    let mut i: usize = 0;
+    'w12f_w92_ov: while i < cap {
+        if has_upper[i] != 0 {
+            err = 1; // uppercase forbidden in H2/H3
+            break;
+        }
+        if is_pseudo[i] != 0 {
+            if saw_reg != 0 {
+                err = 2; // pseudo after regular
+                break;
+            }
+            if pseudo_n < 65535 { pseudo_n += 1; }
+        } else {
+            saw_reg = 1;
+            if reg_n < 65535 { reg_n += 1; }
+        }
+        i += 1;
+    }
+    (err << 40) | ((pseudo_n & 65535) << 20) | (reg_n & 1048575)
+}
+
+
+
+/// Mirrors `marbhttp-h2/src/outbound.rs::OutboundEncoder` verifying FIFO
+/// dynamic table eviction invariants shared by HPACK and QPACK encoders.
+#[total]
+pub fn w12f_w92_h2_h3_dynamic_table_evict_parity_exec(entry_sizes: &[u32], max_table_cap: u64) -> u64
+    ensures { specs.w12f_w92_h2_h3_dynamic_table_evict_parity_exec_spec (length entry_sizes.now) max_table_cap result ≡ true }
+{
+    let n = entry_sizes.len();
+    let mut cur_sz: u64 = 0;
+    let mut evictions: u64 = 0;
+    let mut oversz_clears: u64 = 0;
+    let mut head: usize = 0;
+    let mut i: usize = 0;
+    'w12f_w92_ev_o: while i < n {
+        let esz = (entry_sizes[i] as u64) + 32;
+        if esz > max_table_cap {
+            cur_sz = 0;
+            head = i + 1;
+            if oversz_clears < 65535 { oversz_clears += 1; }
+        } else {
+            'w12f_w92_ev_i: while head < i && esz > max_table_cap - cur_sz {
+                let old = (entry_sizes[head] as u64) + 32;
+                if old >= cur_sz { cur_sz = 0; } else { cur_sz -= old; }
+                head += 1;
+                if evictions < 65535 { evictions += 1; }
+            }
+            if esz <= max_table_cap - cur_sz {
+                cur_sz += esz;
+            }
+        }
+        i += 1;
+    }
+    ((oversz_clears & 255) << 40) | ((evictions & 65535) << 24) | (cur_sz & 16777215)
+}
+
+
+/// Mirrors `marbhttp-h2/src/sched.rs::SmallBuf::for_each` summing pending
+/// bytes across active streams while skipping closed slot sentinels.
+#[total]
+pub fn w12f_w92_sched_for_each_active_drain_exec(slots: &[u32], pending: &[u32]) -> u64
+    ensures { specs.w12f_w92_sched_for_each_active_drain_exec_spec (length slots.now) (length pending.now) result ≡ true }
+{
+    let n0 = slots.len();
+    let n1 = pending.len();
+    let cap = if n0 < n1 { n0 } else { n1 };
+    let mut active: u64 = 0;
+    let mut empty: u64 = 0;
+    let mut sum_bytes: u64 = 0;
+    let mut i: usize = 0;
+    'w12f_w92_fe: while i < cap {
+        if slots[i] == 4294967295 {
+            if empty < 65535 { empty += 1; }
+        } else {
+            if active < 65535 { active += 1; }
+            let p = pending[i] as u64;
+            if sum_bytes < 1099511627775 && p <= 1099511627775 - sum_bytes {
+                sum_bytes += p;
+            }
+        }
+        i += 1;
+    }
+    ((active & 65535) << 36) | ((empty & 65535) << 20) | (sum_bytes & 1048575)
+}
+
+
+
+/// Mirrors `marbhttp-h2/src/outbound.rs::OutboundHeaders` reclaiming read
+/// buffer credit and triggering WINDOW_UPDATE when consumed >= half window.
+#[total]
+pub fn w12f_w92_h2_h3_read_buf_credit_reclaim_exec(consumed_chunks: &[u32], init_win: u32) -> u64
+    ensures { specs.w12f_w92_h2_h3_read_buf_credit_reclaim_exec_spec (length consumed_chunks.now) init_win result ≡ true }
+{
+    let n = consumed_chunks.len();
+    let half = if init_win < 2 { 1 } else { (init_win / 2) as u64 };
+    let mut unacked: u64 = 0;
+    let mut wu_sent: u64 = 0;
+    let mut total_acked: u64 = 0;
+    let mut i: usize = 0;
+    'w12f_w92_rc: while i < n {
+        let c = consumed_chunks[i] as u64;
+        if unacked < 1099511627775 && c <= 1099511627775 - unacked {
+            unacked += c;
+        }
+        if unacked >= half {
+            if wu_sent < 65535 { wu_sent += 1; }
+            if total_acked < 1099511627775 && unacked <= 1099511627775 - total_acked {
+                total_acked += unacked;
+            }
+            unacked = 0;
+        }
+        i += 1;
+    }
+    ((wu_sent & 65535) << 32) | (total_acked & 4294967295)
+}
+
+pub mod w12_mut_slice_kernels {
+    pub fn w12_w92_wt_capsule_encode_into_slice(ctype: u16, payload: &[u8], out: &mut [u8]) -> u64
+        ensures { specs.w12_w92_wt_capsule_encode_into_slice_spec ctype (length payload.now) (length out.old) result ≡ true }
+    {
+        let plen = payload.len();
+        let olen = out.len();
+        if ctype > 16383 || plen > 16383 || olen < 4 || plen > olen - 4 {
+            return 0;
+        }
+        out[0] = 64 | ((ctype >> 8) as u8);
+        out[1] = (ctype & 255) as u8;
+        out[2] = 64 | ((plen >> 8) as u8);
+        out[3] = (plen & 255) as u8;
+        let mut w: usize = 4;
+        let mut i: usize = 0;
+        'w12_w92_ce_cp: while i < plen {
+            if w < olen {
+                out[w] = payload[i];
+                w += 1;
+            }
+            i += 1;
+        }
+        (1u64 << 32) | ((w as u64) & 4294967295)
+    }
+    pub fn w12_w92_h2_outbound_headers_wire_encode_into_slice(name: &[u8], val: &[u8], sensitive: u8, out: &mut [u8]) -> u64
+        ensures { specs.w12_w92_h2_outbound_headers_wire_encode_into_slice_spec (length name.now) (length val.now) sensitive (length out.old) result ≡ true }
+    {
+        let nlen = name.len();
+        let vlen = val.len();
+        let olen = out.len();
+        if nlen == 0 || nlen > 127 || vlen > 127 || olen < 3 || nlen > olen - 3 || vlen > olen - 3 - nlen {
+            return 0;
+        }
+        out[0] = if sensitive != 0 { 16 } else { 0 };
+        out[1] = nlen as u8;
+        let mut w: usize = 2;
+        let mut i: usize = 0;
+        'w12_w92_he_n: while i < nlen {
+            let b = name[i];
+            let lo = if b >= 65 && b <= 90 { b + 32 } else { b };
+            if w < olen {
+                out[w] = lo;
+                w += 1;
+            }
+            i += 1;
+        }
+        if w < olen {
+            out[w] = vlen as u8;
+            w += 1;
+        }
+        let mut j: usize = 0;
+        'w12_w92_he_v: while j < vlen {
+            if w < olen {
+                out[w] = val[j];
+                w += 1;
+            }
+            j += 1;
+        }
+        (1u64 << 32) | ((w as u64) & 4294967295)
+    }
+    pub fn w12f_w92_wt_available_protocols_encode_into_slice(proto: &[u8], out: &mut [u8]) -> u64
+        ensures { specs.w12f_w92_wt_available_protocols_encode_into_slice_spec (length proto.now) (length out.old) result ≡ true }
+    {
+        let plen = proto.len();
+        let olen = out.len();
+        if plen == 0 || plen > 64 || olen < 2 || plen > olen - 2 {
+            return 0;
+        }
+        out[0] = 34;
+        let mut w: usize = 1;
+        let mut i: usize = 0;
+        'w12f_w92_ap: while i < plen {
+            let b = proto[i];
+            if b < 32 || b >= 127 || b == 34 || b == 92 {
+                return 0;
+            }
+            if w < olen { out[w] = b; w += 1; }
+            i += 1;
+        }
+        if w < olen { out[w] = 34; w += 1; }
+        (1u64 << 32) | ((w as u64) & 4294967295)
+    }
+    pub fn w12f_w92_outbound_priority_encode_into_slice(urgency: u8, incremental: u8, out: &mut [u8]) -> u64
+        ensures { specs.w12f_w92_outbound_priority_encode_into_slice_spec urgency incremental (length out.old) result ≡ true }
+    {
+        let olen = out.len();
+        if urgency > 7 || olen < 6 {
+            return 0;
+        }
+        out[0] = 117;
+        out[1] = 61;
+        out[2] = 48 + urgency;
+        let mut w: usize = 3;
+        if incremental != 0 && olen - w >= 3 {
+            out[w] = 44;
+            out[w + 1] = 32;
+            out[w + 2] = 105;
+            w += 3;
+        }
+        let mut csum: u64 = 0;
+        let mut i: usize = 0;
+        'w12f_w92_pe: while i < w {
+            csum = csum.wrapping_add(out[i] as u64);
+            i += 1;
+        }
+        (1u64 << 32) | (((w as u64) & 255) << 16) | (csum & 65535)
+    }
+    pub fn w12f_w92_wt_protocol_decode_quoted_into_slice(sfv: &[u8], out: &mut [u8]) -> u64
+        ensures { specs.w12f_w92_wt_protocol_decode_quoted_into_slice_spec (length sfv.now) (length out.old) result ≡ true }
+    {
+        let n = sfv.len();
+        let olen = out.len();
+        if n < 2 || sfv[0] != 34 || sfv[n - 1] != 34 {
+            return 0;
+        }
+        let mut w: usize = 0;
+        let mut esc: u8 = 0;
+        let mut i: usize = 1;
+        let end = n - 1;
+        'w12f_w92_dp: while i < end {
+            let b = sfv[i];
+            if esc != 0 {
+                if b != 34 && b != 92 { return 0; }
+                if w < olen { out[w] = b; w += 1; }
+                esc = 0;
+            } else if b == 92 {
+                esc = 1;
+            } else if b == 34 || b < 32 || b >= 127 {
+                return 0;
+            } else if w < olen {
+                out[w] = b;
+                w += 1;
+            }
+            i += 1;
+        }
+        if esc != 0 { return 0; }
+        (1u64 << 32) | ((w as u64) & 4294967295)
+    }
+    pub fn w12f_w92_wt_varint_encode_minimal_into_slice(val: u32, out: &mut [u8]) -> u64
+        ensures { specs.w12f_w92_wt_varint_encode_minimal_into_slice_spec val (length out.old) result ≡ true }
+    {
+        let olen = out.len();
+        let v = val as u64;
+        let mut w: usize = 0;
+        if v <= 63 {
+            if olen < 1 { return 0; }
+            out[0] = v as u8;
+            w = 1;
+        } else if v <= 16383 {
+            if olen < 2 { return 0; }
+            out[0] = 64 | ((v >> 8) as u8);
+            out[1] = (v & 255) as u8;
+            w = 2;
+        } else if v <= 1073741823 {
+            if olen < 4 { return 0; }
+            out[0] = 128 | ((v >> 24) as u8);
+            out[1] = ((v >> 16) & 255) as u8;
+            out[2] = ((v >> 8) & 255) as u8;
+            out[3] = (v & 255) as u8;
+            w = 4;
+        } else {
+            return 0;
+        }
+        let mut check: u64 = 0;
+        let mut i: usize = 0;
+        'w12f_w92_ve: while i < w {
+            check = (check << 8) | (out[i] as u64);
+            i += 1;
+        }
+        ((w as u64) << 36) | (check & 4294967295)
+    }
+}

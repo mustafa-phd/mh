@@ -1,5 +1,35 @@
 from RattleGenerated.Prelude use ThisTarget
 mod invariants ⦃this_target : ThisTarget⦄ where
+from Rattle.chunked_body_contracts.crate.given use
+    w12f_chk_chunk_size_overflow_hex_guard_exec-given,
+    w12f_chk_body_ring_drain_plan_exec-given,
+    w12f_chk_final_zero_chunk_encode_into_slice-given,
+    w12f_chk_trailer_header_declared_match_exec-given,
+    w12f_chk_body_backpressure_watermark_fsm_exec-given,
+    w12f_chk_chunk_split_mtu_plan_exec-given,
+    w12f_chk_partial_crlf_state_carry_exec-given,
+    w12f_chk_body_xor_checksum_slice_exec-given,
+    w12f_chk_body_empty_frame_skip_exec-given,
+    w12f_chk_chunk_ext_name_val_strip_into_slice-given,
+    w12f_chk_eof_close_delimited_drain_exec-given,
+    w12f_chk_body_error_latch_sticky_fsm_exec-given,
+    w12f_chk_chunk_scatter_iovec_plan_exec-given,
+    w12f_chk_trailer_fold_lowercase_into_slice-given
+from Rattle.chunked_body_contracts.crate.given use
+    w12_chk_chunk_header_hex_encode_into_slice-given,
+    w12_chk_chunk_size_and_ext_strict_parse_exec-given,
+    w12_chk_chunked_wire_copy_deframe_into_slice-given,
+    w12_chk_multi_chunk_stream_offsets_scan_exec-given,
+    w12_chk_trailer_section_parse_and_cap_exec-given,
+    w12_chk_trailer_encode_into_slice-given,
+    w12_chk_fixed_cl_remaining_drain_fsm_exec-given,
+    w12_chk_chunk_ext_quoted_val_scan_exec-given,
+    w12_chk_body_coalesce_small_chunks_into_slice-given,
+    w12_chk_body_limited_window_budget_exec-given,
+    w12_chk_chunk_zero_terminator_verify_exec-given,
+    w12_chk_chunk_frame_complete_encode_into_slice-given
+
+from Rattle.chunked_body_contracts.crate.given use w12_f10_batch_compat_core-given, w12_f10_cache_compat_core-given, w12_f10_window_compat_core-given
 
 from Rattle.chunked_body_contracts.crate.given use
     chunked_extension_strict_scan_kernel-given, chunked_trailer_forbidden_scan_kernel-given,
@@ -774,4 +804,200 @@ chunked_inplace_frame_offsets_kernel = record {
   chip_outer-measure = λ now. length now.buf - now.pos;
   chip_hex = λ now. now.pos ≤ length now.buf.now;
   chip_hex-measure = λ now. length now.buf - now.pos;
+}
+
+abbrev pub w12_f10_batch_compat_core {𝓁} : w12_f10_batch_compat_core-given {𝓁, _}
+w12_f10_batch_compat_core = record {
+  w12_batch = λ now. (now.i ≤ length now.ops.now) × (now.used ≤ now.max_bytes) × (now.items ≤ now.max_items);
+  w12_batch-measure = λ now. length now.ops - now.i;
+}
+
+abbrev pub w12_f10_cache_compat_core {𝓁} : w12_f10_cache_compat_core-given {𝓁, _}
+w12_f10_cache_compat_core = record {
+  w12_cache = λ now. (now.i ≤ length now.ops.now) × (now.limit_bytes ≤ now.max_bytes) × (now.bytes ≤ now.limit_bytes) × (now.entries ≤ now.max_entries);
+  w12_cache-measure = λ now. length now.ops - now.i;
+}
+
+abbrev pub w12_f10_window_compat_core {𝓁} : w12_f10_window_compat_core-given {𝓁, _}
+w12_f10_window_compat_core = record {
+  w12_win = λ now. (now.i ≤ length now.ops.now) × (now.win ≤ now.max_window) × (now.items ≤ now.max_items);
+  w12_win-measure = λ now. length now.ops - now.i;
+}
+
+
+abbrev pub w12_chk_chunk_header_hex_encode_into_slice {𝓁} : w12_chk_chunk_header_hex_encode_into_slice-given {𝓁, _}
+w12_chk_chunk_header_hex_encode_into_slice = record {
+  w12_chk_hex_div = λ now. now.nd ≤ 16;
+  w12_chk_hex_div-measure = λ now. 16 - now.nd;
+  w12_chk_hex_rev = λ now. (now.k ≤ now.nd) × (now.w ≤ now.olen);
+  w12_chk_hex_rev-measure = λ now. now.nd - now.k;
+}
+
+abbrev pub w12_chk_chunk_size_and_ext_strict_parse_exec {𝓁} : w12_chk_chunk_size_and_ext_strict_parse_exec-given {𝓁, _}
+w12_chk_chunk_size_and_ext_strict_parse_exec = record {
+  w12_chk_sz_hex = λ now. (now.i ≤ now.n) × (now.hex_digits ≤ 16);
+  w12_chk_sz_hex-measure = λ now. now.n - now.i;
+  w12_chk_sz_ext = λ now. (now.i ≤ now.n) × (now.ext_count ≤ 255);
+  w12_chk_sz_ext-measure = λ now. now.n - now.i;
+}
+
+abbrev pub w12_chk_chunked_wire_copy_deframe_into_slice {𝓁} : w12_chk_chunked_wire_copy_deframe_into_slice-given {𝓁, _}
+w12_chk_chunked_wire_copy_deframe_into_slice = record {
+  w12_chk_def_cp = λ now. now.i ≤ now.data_len;
+  w12_chk_def_cp-measure = λ now. now.data_len - now.i;
+}
+
+abbrev pub w12_chk_multi_chunk_stream_offsets_scan_exec {𝓁} : w12_chk_multi_chunk_stream_offsets_scan_exec-given {𝓁, _}
+w12_chk_multi_chunk_stream_offsets_scan_exec = record {
+  w12_chk_ms_outer = λ now. (now.pos ≤ now.n) × (now.chunks ≤ now.max_chunks) × (now.payload_bytes ≤ 1099511627775);
+  w12_chk_ms_outer-measure = λ now. (now.n - now.pos) + (now.max_chunks - now.chunks);
+  w12_chk_ms_hex = λ now. (now.pos ≤ now.n) × (now.digs ≤ 16);
+  w12_chk_ms_hex-measure = λ now. now.n - now.pos;
+}
+
+abbrev pub w12_chk_trailer_section_parse_and_cap_exec {𝓁} : w12_chk_trailer_section_parse_and_cap_exec-given {𝓁, _}
+w12_chk_trailer_section_parse_and_cap_exec = record {
+  w12_chk_tr_outer = λ now. (now.pos ≤ now.lim) × (now.count ≤ now.max_trailers);
+  w12_chk_tr_outer-measure = λ now. now.lim - now.pos;
+  w12_chk_tr_line = λ now. now.pos ≤ now.lim;
+  w12_chk_tr_line-measure = λ now. now.lim - now.pos;
+}
+
+abbrev pub w12_chk_trailer_encode_into_slice {𝓁} : w12_chk_trailer_encode_into_slice-given {𝓁, _}
+w12_chk_trailer_encode_into_slice = record {
+  w12_chk_tre_n = λ now. (now.i ≤ now.nlen) × (now.w ≤ now.olen);
+  w12_chk_tre_n-measure = λ now. now.nlen - now.i;
+  w12_chk_tre_v = λ now. (now.j ≤ now.vlen) × (now.w ≤ now.olen);
+  w12_chk_tre_v-measure = λ now. now.vlen - now.j;
+}
+
+abbrev pub w12_chk_fixed_cl_remaining_drain_fsm_exec {𝓁} : w12_chk_fixed_cl_remaining_drain_fsm_exec-given {𝓁, _}
+w12_chk_fixed_cl_remaining_drain_fsm_exec = record {
+  w12_chk_cl_lp = λ now. (now.i ≤ now.n) × (now.rem ≤ now.declared_cl) × (now.delivered ≤ now.declared_cl) × (now.chunks_ok ≤ 65535);
+  w12_chk_cl_lp-measure = λ now. now.n - now.i;
+}
+
+abbrev pub w12_chk_chunk_ext_quoted_val_scan_exec {𝓁} : w12_chk_chunk_ext_quoted_val_scan_exec-given {𝓁, _}
+w12_chk_chunk_ext_quoted_val_scan_exec = record {
+  w12_chk_ext_lp = λ now. (now.i ≤ now.lim) × (now.pairs ≤ 1024);
+  w12_chk_ext_lp-measure = λ now. now.lim - now.i;
+}
+
+abbrev pub w12_chk_body_coalesce_small_chunks_into_slice {𝓁} : w12_chk_body_coalesce_small_chunks_into_slice-given {𝓁, _}
+w12_chk_body_coalesce_small_chunks_into_slice = record {
+  w12_chk_coa_o = λ now. (now.idx ≤ now.cap) × (now.w ≤ now.olen) × (now.merged ≤ 65535) × (now.clipped ≤ 65535);
+  w12_chk_coa_o-measure = λ now. now.cap - now.idx;
+  w12_chk_coa_i = λ now. (now.j ≤ now.ln) × (now.w ≤ now.olen);
+  w12_chk_coa_i-measure = λ now. now.ln - now.j;
+}
+
+abbrev pub w12_chk_body_limited_window_budget_exec {𝓁} : w12_chk_body_limited_window_budget_exec-given {𝓁, _}
+w12_chk_body_limited_window_budget_exec = record {
+  w12_chk_lim_lp = λ now. (now.i ≤ now.cap) × (now.used ≤ now.limit_bytes) × (now.data_cnt ≤ 65535) × (now.tr_cnt ≤ 65535);
+  w12_chk_lim_lp-measure = λ now. now.cap - now.i;
+}
+
+abbrev pub w12_chk_chunk_zero_terminator_verify_exec {𝓁} : w12_chk_chunk_zero_terminator_verify_exec-given {𝓁, _}
+w12_chk_chunk_zero_terminator_verify_exec = record {
+  w12_chk_zt_z = λ now. (now.i ≤ now.n) × (now.zeros ≤ 32);
+  w12_chk_zt_z-measure = λ now. now.n - now.i;
+  w12_chk_zt_e = λ now. now.i ≤ now.n;
+  w12_chk_zt_e-measure = λ now. now.n - now.i;
+}
+
+abbrev pub w12_chk_chunk_frame_complete_encode_into_slice {𝓁} : w12_chk_chunk_frame_complete_encode_into_slice-given {𝓁, _}
+w12_chk_chunk_frame_complete_encode_into_slice = record {
+  w12_chk_fe_hex = λ now. now.nd ≤ 8;
+  w12_chk_fe_hex-measure = λ now. 8 - now.nd;
+  w12_chk_fe_rev = λ now. (now.k ≤ now.nd) × (now.w ≤ now.olen);
+  w12_chk_fe_rev-measure = λ now. now.nd - now.k;
+  w12_chk_fe_cp = λ now. (now.i ≤ now.plen) × (now.w ≤ now.olen);
+  w12_chk_fe_cp-measure = λ now. now.plen - now.i;
+}
+
+
+abbrev pub w12f_chk_chunk_size_overflow_hex_guard_exec {𝓁} : w12f_chk_chunk_size_overflow_hex_guard_exec-given {𝓁, _}
+w12f_chk_chunk_size_overflow_hex_guard_exec = record {
+  w12f_chk_ov = λ now. (now.i ≤ now.n) × (now.digs ≤ 15);
+  w12f_chk_ov-measure = λ now. now.n - now.i;
+}
+
+abbrev pub w12f_chk_body_ring_drain_plan_exec {𝓁} : w12f_chk_body_ring_drain_plan_exec-given {𝓁, _}
+w12f_chk_body_ring_drain_plan_exec = record {
+  w12f_chk_rg = λ now. (now.i ≤ now.cap) × (now.occ ≤ now.rc) × (now.peak ≤ now.rc) × (now.stalls ≤ 65535);
+  w12f_chk_rg-measure = λ now. now.cap - now.i;
+}
+
+abbrev pub w12f_chk_final_zero_chunk_encode_into_slice {𝓁} : w12f_chk_final_zero_chunk_encode_into_slice-given {𝓁, _}
+w12f_chk_final_zero_chunk_encode_into_slice = record {
+  w12f_chk_fzc = λ now. (now.i ≤ now.tlen) × (now.w ≤ now.olen);
+  w12f_chk_fzc-measure = λ now. now.tlen - now.i;
+}
+
+abbrev pub w12f_chk_trailer_header_declared_match_exec {𝓁} : w12f_chk_trailer_header_declared_match_exec-given {𝓁, _}
+w12f_chk_trailer_header_declared_match_exec = record {
+  w12f_chk_td_o = λ now. (now.ri ≤ now.rlen) × (now.matched ≤ 65535) × (now.undeclared ≤ 65535);
+  w12f_chk_td_o-measure = λ now. now.rlen - now.ri;
+  w12f_chk_td_i = λ now. now.di ≤ now.dlen;
+  w12f_chk_td_i-measure = λ now. now.dlen - now.di;
+}
+
+abbrev pub w12f_chk_body_backpressure_watermark_fsm_exec {𝓁} : w12f_chk_body_backpressure_watermark_fsm_exec-given {𝓁, _}
+w12f_chk_body_backpressure_watermark_fsm_exec = record {
+  w12f_chk_bp = λ now. (now.i ≤ now.cap) × (now.buffered ≤ 1099511627775) × (now.pause_cnt ≤ 65535) × (now.resume_cnt ≤ 65535);
+  w12f_chk_bp-measure = λ now. now.cap - now.i;
+}
+
+abbrev pub w12f_chk_chunk_split_mtu_plan_exec {𝓁} : w12f_chk_chunk_split_mtu_plan_exec-given {𝓁, _}
+w12f_chk_chunk_split_mtu_plan_exec = record {
+  w12f_chk_mtu = λ now. (now.chunks ≤ 4096) × (now.wire_overhead ≤ 1099511627775);
+  w12f_chk_mtu-measure = λ now. 4096 - now.chunks;
+}
+
+abbrev pub w12f_chk_partial_crlf_state_carry_exec {𝓁} : w12f_chk_partial_crlf_state_carry_exec-given {𝓁, _}
+w12f_chk_partial_crlf_state_carry_exec = record {
+  w12f_chk_cr = λ now. (now.i ≤ now.cap) × (now.stitched ≤ 65535) × (now.bare_cr_err ≤ 65535);
+  w12f_chk_cr-measure = λ now. now.cap - now.i;
+}
+
+abbrev pub w12f_chk_body_xor_checksum_slice_exec {𝓁} : w12f_chk_body_xor_checksum_slice_exec-given {𝓁, _}
+w12f_chk_body_xor_checksum_slice_exec = record {
+  w12f_chk_ck = λ now. now.i ≤ now.n;
+  w12f_chk_ck-measure = λ now. now.n - now.i;
+}
+
+abbrev pub w12f_chk_body_empty_frame_skip_exec {𝓁} : w12f_chk_body_empty_frame_skip_exec-given {𝓁, _}
+w12f_chk_body_empty_frame_skip_exec = record {
+  w12f_chk_em = λ now. (now.i ≤ now.cap) × (now.skipped_empty ≤ 65535) × (now.emitted_data ≤ 65535) × (now.emitted_tr ≤ 65535);
+  w12f_chk_em-measure = λ now. now.cap - now.i;
+}
+
+abbrev pub w12f_chk_chunk_ext_name_val_strip_into_slice {𝓁} : w12f_chk_chunk_ext_name_val_strip_into_slice-given {𝓁, _}
+w12f_chk_chunk_ext_name_val_strip_into_slice = record {
+  w12f_chk_es = λ now. (now.i ≤ now.n) × (now.w ≤ now.olen);
+  w12f_chk_es-measure = λ now. now.n - now.i;
+}
+
+abbrev pub w12f_chk_eof_close_delimited_drain_exec {𝓁} : w12f_chk_eof_close_delimited_drain_exec-given {𝓁, _}
+w12f_chk_eof_close_delimited_drain_exec = record {
+  w12f_chk_cd = λ now. (now.i ≤ now.cap) × (now.total ≤ now.limit_bytes);
+  w12f_chk_cd-measure = λ now. now.cap - now.i;
+}
+
+abbrev pub w12f_chk_body_error_latch_sticky_fsm_exec {𝓁} : w12f_chk_body_error_latch_sticky_fsm_exec-given {𝓁, _}
+w12f_chk_body_error_latch_sticky_fsm_exec = record {
+  w12f_chk_el = λ now. (now.i ≤ now.n) × (now.emitted_before ≤ 65535) × (now.dropped_after ≤ 65535);
+  w12f_chk_el-measure = λ now. now.n - now.i;
+}
+
+abbrev pub w12f_chk_chunk_scatter_iovec_plan_exec {𝓁} : w12f_chk_chunk_scatter_iovec_plan_exec-given {𝓁, _}
+w12f_chk_chunk_scatter_iovec_plan_exec = record {
+  w12f_chk_io = λ now. (now.i ≤ now.n) × (now.iovs ≤ now.max_iovs) × (now.batched ≤ 65535) × (now.bytes_planned ≤ 1099511627775);
+  w12f_chk_io-measure = λ now. now.n - now.i;
+}
+
+abbrev pub w12f_chk_trailer_fold_lowercase_into_slice {𝓁} : w12f_chk_trailer_fold_lowercase_into_slice-given {𝓁, _}
+w12f_chk_trailer_fold_lowercase_into_slice = record {
+  w12f_chk_tl = λ now. (now.i ≤ now.n) × (now.w ≤ now.olen) × (now.ups ≤ 65535);
+  w12f_chk_tl-measure = λ now. now.n - now.i;
 }

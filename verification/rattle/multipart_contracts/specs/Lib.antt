@@ -524,3 +524,6 @@ fm_ctl_res_spec l len = eqb l len
 
 abbrev pub mp_extract_part_out_bound_spec : ℕ → ℕ → Bool
 mp_extract_part_out_bound_spec w cap = leb w cap
+
+abbrev pub w12_compat_bound_spec : ℕ → ℕ → Bool
+w12_compat_bound_spec v lim = leb v lim

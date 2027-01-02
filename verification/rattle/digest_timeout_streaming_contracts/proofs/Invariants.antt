@@ -1,5 +1,35 @@
 from RattleGenerated.Prelude use ThisTarget
 mod invariants ⦃this_target : ThisTarget⦄ where
+from Rattle.digest_timeout_streaming_contracts.crate.given use
+    w12e_dts_want_content_digest_priority_exec-given,
+    w12e_dts_digest_base64_compare_consttime_exec-given,
+    w12e_dts_ndjson_swar_delim_stride8_exec-given,
+    w12e_dts_ndjson_json_seq_extract_into_slice-given,
+    w12e_dts_ndjson_bracket_balance_audit_exec-given,
+    w12e_dts_sse_last_event_id_sanitize_into_slice-given,
+    w12e_dts_sse_multiline_data_join_into_slice-given,
+    w12e_dts_sse_bom_strip_and_line_count_exec-given,
+    w12e_dts_timeout_sub_ts_monotonic_audit_exec-given,
+    w12e_dts_timeout_first_byte_ttfb_guard_exec-given,
+    w12e_dts_body_size_hint_bounds_merge_exec-given,
+    w12e_dts_sse_comment_keepalive_filter_into_slice-given,
+    w12e_dts_ndjson_batch_record_offsets_into_slice-given,
+    w12e_dts_timeout_reset_and_disabled_gate_exec-given
+from Rattle.digest_timeout_streaming_contracts.crate.given use
+    w12_dts_digest_sfv_header_parse_exec-given,
+    w12_dts_digest_sfv_encode_into_slice-given,
+    w12_dts_digest_algorithms_bitmask_plan_exec-given,
+    w12_dts_ndjson_fused_line_scan_exec-given,
+    w12_dts_ndjson_outbound_frame_encode_into_slice-given,
+    w12_dts_sse_split_field_dispatch_exec-given,
+    w12_dts_sse_retry_u64_parse_exec-given,
+    w12_dts_sse_event_encode_into_slice-given,
+    w12_dts_sse_event_budget_fsm_exec-given,
+    w12_dts_timeout_monotonic_deadlines_exec-given,
+    w12_dts_timeout_min_throughput_guard_exec-given,
+    w12_dts_body_frame_stream_limit_drain_exec-given
+
+from Rattle.digest_timeout_streaming_contracts.crate.given use w12_f10_batch_compat_core-given, w12_f10_cache_compat_core-given, w12_f10_window_compat_core-given
 
 from Rattle.digest_timeout_streaming_contracts.crate.given use
     sse_extract_data_line_into_slice-given, dts_f8_sse_decoder_field_line_budget_fsm_loop-given,
@@ -328,4 +358,202 @@ sse_extract_data_line_into_slice = record {
   find_eol-measure = λ now. length now.src - now.eol;
   cp_sse = λ now. (now.n ≡ length now.src.now) × (now.pos ≤ now.val_end) × (now.val_end ≤ now.n) × (now.written ≤ length now.out.old);
   cp_sse-measure = λ now. now.val_end - now.pos;
+}
+
+abbrev pub w12_f10_batch_compat_core {𝓁} : w12_f10_batch_compat_core-given {𝓁, _}
+w12_f10_batch_compat_core = record {
+  w12_batch = λ now. (now.i ≤ length now.ops.now) × (now.used ≤ now.max_bytes) × (now.items ≤ now.max_items);
+  w12_batch-measure = λ now. length now.ops - now.i;
+}
+
+abbrev pub w12_f10_cache_compat_core {𝓁} : w12_f10_cache_compat_core-given {𝓁, _}
+w12_f10_cache_compat_core = record {
+  w12_cache = λ now. (now.i ≤ length now.ops.now) × (now.limit_bytes ≤ now.max_bytes) × (now.bytes ≤ now.limit_bytes) × (now.entries ≤ now.max_entries);
+  w12_cache-measure = λ now. length now.ops - now.i;
+}
+
+abbrev pub w12_f10_window_compat_core {𝓁} : w12_f10_window_compat_core-given {𝓁, _}
+w12_f10_window_compat_core = record {
+  w12_win = λ now. (now.i ≤ length now.ops.now) × (now.win ≤ now.max_window) × (now.items ≤ now.max_items);
+  w12_win-measure = λ now. length now.ops - now.i;
+}
+
+
+abbrev pub w12_dts_digest_sfv_header_parse_exec {𝓁} : w12_dts_digest_sfv_header_parse_exec-given {𝓁, _}
+w12_dts_digest_sfv_header_parse_exec = record {
+  w12_dts_sfv_outer = λ now. (now.i ≤ now.n) × (now.valid_entries ≤ 1024) × (now.invalid_entries ≤ 1024) × (now.total_b64_bytes ≤ 65535);
+  w12_dts_sfv_outer-measure = λ now. now.n - now.i;
+  w12_dts_sfv_skip = λ now. (now.i ≤ now.n);
+  w12_dts_sfv_skip-measure = λ now. now.n - now.i;
+  w12_dts_sfv_b64 = λ now. (now.i ≤ now.n) × (now.b64_len ≤ 256);
+  w12_dts_sfv_b64-measure = λ now. now.n - now.i;
+}
+
+abbrev pub w12_dts_digest_sfv_encode_into_slice {𝓁} : w12_dts_digest_sfv_encode_into_slice-given {𝓁, _}
+w12_dts_digest_sfv_encode_into_slice = record {
+  w12_dts_enc_loop = λ now. (now.i ≤ now.plen) × (now.w ≤ now.olen);
+  w12_dts_enc_loop-measure = λ now. now.plen - now.i;
+}
+
+abbrev pub w12_dts_digest_algorithms_bitmask_plan_exec {𝓁} : w12_dts_digest_algorithms_bitmask_plan_exec-given {𝓁, _}
+w12_dts_digest_algorithms_bitmask_plan_exec = record {
+  w12_dts_alg_loop = λ now. (now.i ≤ now.n) × (now.sha256_reqs ≤ 65535) × (now.sha512_reqs ≤ 65535) × (now.rejected ≤ 65535);
+  w12_dts_alg_loop-measure = λ now. now.n - now.i;
+}
+
+abbrev pub w12_dts_ndjson_fused_line_scan_exec {𝓁} : w12_dts_ndjson_fused_line_scan_exec-given {𝓁, _}
+w12_dts_ndjson_fused_line_scan_exec = record {
+  w12_dts_nd_loop = λ now. (now.i ≤ now.n) × (now.records ≤ 65535) × (now.cur_len ≤ now.max_line);
+  w12_dts_nd_loop-measure = λ now. now.n - now.i;
+}
+
+abbrev pub w12_dts_ndjson_outbound_frame_encode_into_slice {𝓁} : w12_dts_ndjson_outbound_frame_encode_into_slice-given {𝓁, _}
+w12_dts_ndjson_outbound_frame_encode_into_slice = record {
+  w12_dts_nd_out = λ now. (now.i ≤ now.rlen) × (now.w ≤ now.olen) × (now.non_ascii ≤ 65535);
+  w12_dts_nd_out-measure = λ now. now.rlen - now.i;
+}
+
+abbrev pub w12_dts_sse_split_field_dispatch_exec {𝓁} : w12_dts_sse_split_field_dispatch_exec-given {𝓁, _}
+w12_dts_sse_split_field_dispatch_exec = record {
+  w12_dts_sse_col = λ now. (now.i ≤ now.n);
+  w12_dts_sse_col-measure = λ now. now.n - now.i;
+}
+
+abbrev pub w12_dts_sse_retry_u64_parse_exec {𝓁} : w12_dts_sse_retry_u64_parse_exec-given {𝓁, _}
+w12_dts_sse_retry_u64_parse_exec = record {
+  w12_dts_sse_ret = λ now. (now.i ≤ now.n);
+  w12_dts_sse_ret-measure = λ now. now.n - now.i;
+}
+
+abbrev pub w12_dts_sse_event_encode_into_slice {𝓁} : w12_dts_sse_event_encode_into_slice-given {𝓁, _}
+w12_dts_sse_event_encode_into_slice = record {
+  w12_dts_sse_ev = λ now. (now.i ≤ now.elen) × (now.w ≤ now.olen);
+  w12_dts_sse_ev-measure = λ now. now.elen - now.i;
+  w12_dts_sse_da = λ now. (now.j ≤ now.plen) × (now.w ≤ now.olen);
+  w12_dts_sse_da-measure = λ now. now.plen - now.j;
+}
+
+abbrev pub w12_dts_sse_event_budget_fsm_exec {𝓁} : w12_dts_sse_event_budget_fsm_exec-given {𝓁, _}
+w12_dts_sse_event_budget_fsm_exec = record {
+  w12_dts_sse_bgt = λ now. (now.i ≤ now.cap) × (now.total ≤ now.max_total) × (now.ev_fields ≤ now.max_fields) × (now.ev_bytes ≤ now.max_ev_bytes) × (now.emitted ≤ 65535);
+  w12_dts_sse_bgt-measure = λ now. now.cap - now.i;
+}
+
+abbrev pub w12_dts_timeout_monotonic_deadlines_exec {𝓁} : w12_dts_timeout_monotonic_deadlines_exec-given {𝓁, _}
+w12_dts_timeout_monotonic_deadlines_exec = record {
+  w12_dts_to_loop = λ now. (now.i ≤ now.cap) × (now.chunks_ok ≤ 65535) × (now.bytes_rx ≤ 1099511627775);
+  w12_dts_to_loop-measure = λ now. now.cap - now.i;
+}
+
+abbrev pub w12_dts_timeout_min_throughput_guard_exec {𝓁} : w12_dts_timeout_min_throughput_guard_exec-given {𝓁, _}
+w12_dts_timeout_min_throughput_guard_exec = record {
+  w12_dts_tp_loop = λ now. (now.i ≤ now.cap) × (now.cum_bytes ≤ 1099511627775) × (now.slow_trips ≤ 65535) × (now.ok_samples ≤ 65535);
+  w12_dts_tp_loop-measure = λ now. now.cap - now.i;
+}
+
+abbrev pub w12_dts_body_frame_stream_limit_drain_exec {𝓁} : w12_dts_body_frame_stream_limit_drain_exec-given {𝓁, _}
+w12_dts_body_frame_stream_limit_drain_exec = record {
+  w12_dts_bf_loop = λ now. (now.i ≤ now.cap) × (now.consumed ≤ now.limit_bytes) × (now.data_frames ≤ 65535) × (now.trailer_frames ≤ 65535);
+  w12_dts_bf_loop-measure = λ now. now.cap - now.i;
+}
+
+
+abbrev pub w12e_dts_want_content_digest_priority_exec {𝓁} : w12e_dts_want_content_digest_priority_exec-given {𝓁, _}
+w12e_dts_want_content_digest_priority_exec = record {
+  w12e_dts_wcd_lp = λ now. (now.i ≤ now.n) × (now.other ≤ 64);
+  w12e_dts_wcd_lp-measure = λ now. now.n - now.i;
+  w12e_dts_wcd_sk = λ now. now.i ≤ now.n;
+  w12e_dts_wcd_sk-measure = λ now. now.n - now.i;
+}
+
+abbrev pub w12e_dts_digest_base64_compare_consttime_exec {𝓁} : w12e_dts_digest_base64_compare_consttime_exec-given {𝓁, _}
+w12e_dts_digest_base64_compare_consttime_exec = record {
+  w12e_dts_ct_lp = λ now. (now.i ≤ now.elen) × (now.bad_b64 ≤ 255);
+  w12e_dts_ct_lp-measure = λ now. now.elen - now.i;
+}
+
+abbrev pub w12e_dts_ndjson_swar_delim_stride8_exec {𝓁} : w12e_dts_ndjson_swar_delim_stride8_exec-given {𝓁, _}
+w12e_dts_ndjson_swar_delim_stride8_exec = record {
+  w12e_dts_sw_o = λ now. (now.i ≤ now.n) × (now.hits ≤ 65535);
+  w12e_dts_sw_o-measure = λ now. now.n - now.i;
+  w12e_dts_sw_k = λ now. (now.k ≤ 8) × (now.hits ≤ 65535);
+  w12e_dts_sw_k-measure = λ now. 8 - now.k;
+  w12e_dts_sw_t = λ now. (now.i ≤ now.n) × (now.hits ≤ 65535);
+  w12e_dts_sw_t-measure = λ now. now.n - now.i;
+}
+
+abbrev pub w12e_dts_ndjson_json_seq_extract_into_slice {𝓁} : w12e_dts_ndjson_json_seq_extract_into_slice-given {𝓁, _}
+w12e_dts_ndjson_json_seq_extract_into_slice = record {
+  w12e_dts_js_rs = λ now. now.i ≤ now.n;
+  w12e_dts_js_rs-measure = λ now. now.n - now.i;
+  w12e_dts_js_cp = λ now. (now.i ≤ now.n) × (now.w ≤ now.olen);
+  w12e_dts_js_cp-measure = λ now. now.n - now.i;
+}
+
+abbrev pub w12e_dts_ndjson_bracket_balance_audit_exec {𝓁} : w12e_dts_ndjson_bracket_balance_audit_exec-given {𝓁, _}
+w12e_dts_ndjson_bracket_balance_audit_exec = record {
+  w12e_dts_jb_lp = λ now. (now.i ≤ now.n) × (now.depth ≤ now.max_depth) × (now.peak ≤ now.max_depth);
+  w12e_dts_jb_lp-measure = λ now. now.n - now.i;
+}
+
+abbrev pub w12e_dts_sse_last_event_id_sanitize_into_slice {𝓁} : w12e_dts_sse_last_event_id_sanitize_into_slice-given {𝓁, _}
+w12e_dts_sse_last_event_id_sanitize_into_slice = record {
+  w12e_dts_lid_lp = λ now. (now.i ≤ now.n) × (now.w ≤ now.olen);
+  w12e_dts_lid_lp-measure = λ now. now.n - now.i;
+}
+
+abbrev pub w12e_dts_sse_multiline_data_join_into_slice {𝓁} : w12e_dts_sse_multiline_data_join_into_slice-given {𝓁, _}
+w12e_dts_sse_multiline_data_join_into_slice = record {
+  w12e_dts_ml_o = λ now. (now.pos ≤ now.n) × (now.w ≤ now.olen) × (now.data_lines ≤ 65535);
+  w12e_dts_ml_o-measure = λ now. now.n - now.pos;
+  w12e_dts_ml_e = λ now. now.pos ≤ now.n;
+  w12e_dts_ml_e-measure = λ now. now.n - now.pos;
+  w12e_dts_ml_cp = λ now. (now.j ≤ now.end) × (now.w ≤ now.olen);
+  w12e_dts_ml_cp-measure = λ now. now.end - now.j;
+}
+
+abbrev pub w12e_dts_sse_bom_strip_and_line_count_exec {𝓁} : w12e_dts_sse_bom_strip_and_line_count_exec-given {𝓁, _}
+w12e_dts_sse_bom_strip_and_line_count_exec = record {
+  w12e_dts_bom_lp = λ now. (now.i ≤ now.n) × (now.crlf_cnt ≤ 65535) × (now.lf_cnt ≤ 65535) × (now.cr_cnt ≤ 65535);
+  w12e_dts_bom_lp-measure = λ now. now.n - now.i;
+}
+
+abbrev pub w12e_dts_timeout_sub_ts_monotonic_audit_exec {𝓁} : w12e_dts_timeout_sub_ts_monotonic_audit_exec-given {𝓁, _}
+w12e_dts_timeout_sub_ts_monotonic_audit_exec = record {
+  w12e_dts_ts_lp = λ now. (now.i ≤ now.cap) × (now.invalid_ns ≤ 65535) × (now.backward_cnt ≤ 65535) × (now.total_ms ≤ 1099511627775);
+  w12e_dts_ts_lp-measure = λ now. now.cap - now.i;
+}
+
+abbrev pub w12e_dts_timeout_first_byte_ttfb_guard_exec {𝓁} : w12e_dts_timeout_first_byte_ttfb_guard_exec-given {𝓁, _}
+w12e_dts_timeout_first_byte_ttfb_guard_exec = record {
+  w12e_dts_ttfb_lp = λ now. now.i ≤ now.cap;
+  w12e_dts_ttfb_lp-measure = λ now. now.cap - now.i;
+}
+
+abbrev pub w12e_dts_body_size_hint_bounds_merge_exec {𝓁} : w12e_dts_body_size_hint_bounds_merge_exec-given {𝓁, _}
+w12e_dts_body_size_hint_bounds_merge_exec = record {
+  w12e_dts_sh_lp = λ now. (now.i ≤ now.cap) × (now.sum_lo ≤ 1099511627775) × (now.sum_hi ≤ 1099511627775);
+  w12e_dts_sh_lp-measure = λ now. now.cap - now.i;
+}
+
+abbrev pub w12e_dts_sse_comment_keepalive_filter_into_slice {𝓁} : w12e_dts_sse_comment_keepalive_filter_into_slice-given {𝓁, _}
+w12e_dts_sse_comment_keepalive_filter_into_slice = record {
+  w12e_dts_cf_o = λ now. (now.pos ≤ now.n) × (now.w ≤ now.olen) × (now.skipped_comments ≤ 65535) × (now.kept_lines ≤ 65535);
+  w12e_dts_cf_o-measure = λ now. now.n - now.pos;
+  w12e_dts_cf_e = λ now. now.pos ≤ now.n;
+  w12e_dts_cf_e-measure = λ now. now.n - now.pos;
+  w12e_dts_cf_cp = λ now. (now.j ≤ now.end) × (now.w ≤ now.olen);
+  w12e_dts_cf_cp-measure = λ now. now.end - now.j;
+}
+
+abbrev pub w12e_dts_ndjson_batch_record_offsets_into_slice {𝓁} : w12e_dts_ndjson_batch_record_offsets_into_slice-given {𝓁, _}
+w12e_dts_ndjson_batch_record_offsets_into_slice = record {
+  w12e_dts_bo_lp = λ now. (now.i ≤ now.n) × (now.w ≤ now.cap) × (now.non_empty ≤ 65535);
+  w12e_dts_bo_lp-measure = λ now. (now.n - now.i) + (now.cap - now.w);
+}
+
+abbrev pub w12e_dts_timeout_reset_and_disabled_gate_exec {𝓁} : w12e_dts_timeout_reset_and_disabled_gate_exec-given {𝓁, _}
+w12e_dts_timeout_reset_and_disabled_gate_exec = record {
+  w12e_dts_rst_lp = λ now. (now.i ≤ now.cap) × (now.tripped ≤ 65535) × (now.completed ≤ 65535) × (now.total_bytes ≤ 1099511627775);
+  w12e_dts_rst_lp-measure = λ now. now.cap - now.i;
 }

@@ -814,3 +814,6 @@ hp_sib_in_spec len = leb 0 len
 
 abbrev pub hp_sib_res_spec : ℕ → ℕ → Bool
 hp_sib_res_spec cnt len = eqb cnt len
+
+abbrev pub w12_compat_bound_spec : ℕ → ℕ → Bool
+w12_compat_bound_spec v lim = leb v lim

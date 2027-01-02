@@ -450,3 +450,39 @@ zbth_in_spec len = leb 0 len
 
 abbrev pub zbth_res_spec : ℕ → ℕ → ℕ → ℕ → Bool
 zbth_res_spec r l c len = eqb (r + l + c) len
+
+abbrev pub w12_compat_bound_spec : ℕ → ℕ → Bool
+w12_compat_bound_spec v lim = leb v lim
+
+abbrev pub w12_zfh_dec_spec : ℕ → ℕ → Bool
+w12_zfh_dec_spec consumed n = leb 5 consumed && leb consumed n
+
+abbrev pub w12_zfse_val_spec : ℕ → ℕ → Bool
+w12_zfse_val_spec total table_sz = eqb total table_sz
+
+abbrev pub w12_zrle_exp_spec : ℕ → ℕ → Bool
+w12_zrle_exp_spec written cap = leb written cap
+
+abbrev pub w12_zdict_hdr_spec : ℕ → Bool
+w12_zdict_hdr_spec dict_id = ltb 0 dict_id
+
+abbrev pub w12_br_wbits_spec : ℕ → Bool
+w12_br_wbits_spec wbits = leb 10 wbits && leb wbits 24
+
+abbrev pub w12_br_lz_cp_spec : ℕ → ℕ → Bool
+w12_br_lz_cp_spec end_pos cap = leb end_pos cap
+
+abbrev pub w12_gz_hdr_dec_spec : ℕ → ℕ → Bool
+w12_gz_hdr_dec_spec hdr_len n = leb 10 hdr_len && leb hdr_len n
+
+abbrev pub w12_ce_stack_spec : ℕ → ℕ → Bool
+w12_ce_stack_spec depth max_d = leb depth max_d
+
+abbrev pub w12_ae_sel_spec : ℕ → Bool
+w12_ae_sel_spec best_q = leb best_q 1000
+
+abbrev pub w12_uad_enc_spec : ℕ → ℕ → Bool
+w12_uad_enc_spec written cap = leb written cap
+
+abbrev pub w12_avd_enc_spec : ℕ → ℕ → Bool
+w12_avd_enc_spec written cap = leb written cap

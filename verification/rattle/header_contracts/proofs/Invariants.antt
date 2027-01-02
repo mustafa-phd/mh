@@ -1,5 +1,35 @@
 from RattleGenerated.Prelude use ThisTarget
 mod invariants ⦃this_target : ThisTarget⦄ where
+from Rattle.header_contracts.crate.given use
+    w12e_hdr_index_overflow_slot_audit_exec-given,
+    w12e_hdr_indexed_values_iter_join_into_slice-given,
+    w12e_hdr_map_order_chain_compact_exec-given,
+    w12e_hdr_media_type_specificity_rank_exec-given,
+    w12e_hdr_media_accept_encoding_merge_exec-given,
+    w12e_hdr_sink_u64_decimal_encode_into_slice-given,
+    w12e_hdr_known_phf_collision_verify_exec-given,
+    w12e_hdr_media_hash_bytes_ci_seeded_exec-given,
+    w12e_hdr_sink_claim_and_truncate_fsm_exec-given,
+    w12e_hdr_map_sensitive_bit_audit_exec-given,
+    w12e_hdr_known_name_len_table_verify_exec-given,
+    w12e_hdr_media_accept_list_top_pick_exec-given,
+    w12e_hdr_comma_join_dedup_tokens_into_slice-given,
+    w12e_hdr_header_block_total_budget_audit_exec-given
+from Rattle.header_contracts.crate.given use
+    w12_hdr_known_name_offsets_lookup_exec-given,
+    w12_hdr_phf_slot_hash_probe_exec-given,
+    w12_hdr_known_match_target_normalize_into_slice-given,
+    w12_hdr_map_sec_mask_and_hop_classify_exec-given,
+    w12_hdr_map_slot_chain_walk_exec-given,
+    w12_hdr_map_hash_name_ci_batch_exec-given,
+    w12_hdr_media_accept_encoding_negotiate_exec-given,
+    w12_hdr_media_lang_range_score_exec-given,
+    w12_hdr_media_param_val_eq_scan_exec-given,
+    w12_hdr_sink_slice_extend_zero_fill_into_slice-given,
+    w12_hdr_sink_bounded_header_line_encode_into_slice-given,
+    w12_hdr_known_forbidden_trailer_batch_exec-given
+
+from Rattle.header_contracts.crate.given use w12_f10_batch_compat_core-given, w12_f10_cache_compat_core-given, w12_f10_window_compat_core-given
 
 from Rattle.header_contracts.crate.given use
     header_name_ascii_lower_into_slice-given, hdr_f8_batch_slot_as_slot_mut_bounds_fsm_loop-given,
@@ -334,4 +364,204 @@ abbrev pub header_name_ascii_lower_into_slice {𝓁} : header_name_ascii_lower_i
 header_name_ascii_lower_into_slice = record {
   lower_loop = λ now. (now.n ≡ length now.src.now) × (now.i ≤ now.n) × (now.n ≤ length now.out.old);
   lower_loop-measure = λ now. length now.src - now.i;
+}
+
+abbrev pub w12_f10_batch_compat_core {𝓁} : w12_f10_batch_compat_core-given {𝓁, _}
+w12_f10_batch_compat_core = record {
+  w12_batch = λ now. (now.i ≤ length now.ops.now) × (now.used ≤ now.max_bytes) × (now.items ≤ now.max_items);
+  w12_batch-measure = λ now. length now.ops - now.i;
+}
+
+abbrev pub w12_f10_cache_compat_core {𝓁} : w12_f10_cache_compat_core-given {𝓁, _}
+w12_f10_cache_compat_core = record {
+  w12_cache = λ now. (now.i ≤ length now.ops.now) × (now.limit_bytes ≤ now.max_bytes) × (now.bytes ≤ now.limit_bytes) × (now.entries ≤ now.max_entries);
+  w12_cache-measure = λ now. length now.ops - now.i;
+}
+
+abbrev pub w12_f10_window_compat_core {𝓁} : w12_f10_window_compat_core-given {𝓁, _}
+w12_f10_window_compat_core = record {
+  w12_win = λ now. (now.i ≤ length now.ops.now) × (now.win ≤ now.max_window) × (now.items ≤ now.max_items);
+  w12_win-measure = λ now. length now.ops - now.i;
+}
+
+
+abbrev pub w12_hdr_known_name_offsets_lookup_exec {𝓁} : w12_hdr_known_name_offsets_lookup_exec-given {𝓁, _}
+w12_hdr_known_name_offsets_lookup_exec = record {
+  w12_hdr_kno_outer = λ now. (now.slot ≤ now.slot_cap) × (now.probed ≤ now.slot_cap);
+  w12_hdr_kno_outer-measure = λ now. now.slot_cap - now.slot;
+  w12_hdr_kno_inner = λ now. (now.j ≤ now.nlen);
+  w12_hdr_kno_inner-measure = λ now. now.nlen - now.j;
+}
+
+abbrev pub w12_hdr_phf_slot_hash_probe_exec {𝓁} : w12_hdr_phf_slot_hash_probe_exec-given {𝓁, _}
+w12_hdr_phf_slot_hash_probe_exec = record {
+  w12_hdr_phf_loop = λ now. (now.i ≤ now.n) × (now.alpha_cnt ≤ 64) × (now.dash_cnt ≤ 64) × (now.bad_cnt ≤ 64);
+  w12_hdr_phf_loop-measure = λ now. now.n - now.i;
+}
+
+abbrev pub w12_hdr_known_match_target_normalize_into_slice {𝓁} : w12_hdr_known_match_target_normalize_into_slice-given {𝓁, _}
+w12_hdr_known_match_target_normalize_into_slice = record {
+  w12_hdr_kmt_loop = λ now. (now.i ≤ now.cap) × (now.w ≤ now.olen) × (now.mismatch ≤ 1024) × (now.upper_folded ≤ 1024) × (now.invalid_tok ≤ 1024);
+  w12_hdr_kmt_loop-measure = λ now. now.cap - now.i;
+}
+
+abbrev pub w12_hdr_map_sec_mask_and_hop_classify_exec {𝓁} : w12_hdr_map_sec_mask_and_hop_classify_exec-given {𝓁, _}
+w12_hdr_map_sec_mask_and_hop_classify_exec = record {
+  w12_hdr_sec_outer = λ now. (now.idx ≤ now.cap) × (now.hop_count ≤ 4096) × (now.sensitive_count ≤ 4096);
+  w12_hdr_sec_outer-measure = λ now. now.cap - now.idx;
+  w12_hdr_sec_inner = λ now. (now.j ≤ now.end);
+  w12_hdr_sec_inner-measure = λ now. now.end - now.j;
+}
+
+abbrev pub w12_hdr_map_slot_chain_walk_exec {𝓁} : w12_hdr_map_slot_chain_walk_exec-given {𝓁, _}
+w12_hdr_map_slot_chain_walk_exec = record {
+  w12_hdr_chain_loop = λ now. (now.steps ≤ now.max_steps) × (now.sens_hits ≤ 65535) × (now.head_hits ≤ 65535) × (now.known_sum ≤ 1000000);
+  w12_hdr_chain_loop-measure = λ now. now.max_steps - now.steps;
+}
+
+abbrev pub w12_hdr_map_hash_name_ci_batch_exec {𝓁} : w12_hdr_map_hash_name_ci_batch_exec-given {𝓁, _}
+w12_hdr_map_hash_name_ci_batch_exec = record {
+  w12_hdr_hash_loop = λ now. (now.i ≤ now.n) × (now.names_done ≤ 65535) × (now.cur_len ≤ 65535);
+  w12_hdr_hash_loop-measure = λ now. now.n - now.i;
+}
+
+abbrev pub w12_hdr_media_accept_encoding_negotiate_exec {𝓁} : w12_hdr_media_accept_encoding_negotiate_exec-given {𝓁, _}
+w12_hdr_media_accept_encoding_negotiate_exec = record {
+  w12_hdr_ae_loop = λ now. (now.i ≤ now.n);
+  w12_hdr_ae_loop-measure = λ now. now.n - now.i;
+  w12_hdr_ae_tok = λ now. (now.j ≤ now.n);
+  w12_hdr_ae_tok-measure = λ now. now.n - now.j;
+}
+
+abbrev pub w12_hdr_media_lang_range_score_exec {𝓁} : w12_hdr_media_lang_range_score_exec-given {𝓁, _}
+w12_hdr_media_lang_range_score_exec = record {
+  w12_hdr_lang_loop = λ now. (now.i ≤ now.min_l) × (now.matched ≤ now.min_l) × (now.subtags ≤ 16);
+  w12_hdr_lang_loop-measure = λ now. now.min_l - now.i;
+}
+
+abbrev pub w12_hdr_media_param_val_eq_scan_exec {𝓁} : w12_hdr_media_param_val_eq_scan_exec-given {𝓁, _}
+w12_hdr_media_param_val_eq_scan_exec = record {
+  w12_hdr_pve_loop = λ now. (now.li ≤ now.lend) × (now.ri ≤ now.rend) × (now.esc_seen ≤ 1024) × (now.compared ≤ 65535);
+  w12_hdr_pve_loop-measure = λ now. (now.lend - now.li) + (now.rend - now.ri);
+}
+
+abbrev pub w12_hdr_sink_slice_extend_zero_fill_into_slice {𝓁} : w12_hdr_sink_slice_extend_zero_fill_into_slice-given {𝓁, _}
+w12_hdr_sink_slice_extend_zero_fill_into_slice = record {
+  w12_hdr_sink_pre = λ now. (now.i ≤ now.plen) × (now.w ≤ now.olen);
+  w12_hdr_sink_pre-measure = λ now. now.plen - now.i;
+  w12_hdr_sink_pad = λ now. (now.z ≤ now.zero_pad) × (now.w ≤ now.olen);
+  w12_hdr_sink_pad-measure = λ now. now.zero_pad - now.z;
+  w12_hdr_sink_suf = λ now. (now.k ≤ now.slen) × (now.w ≤ now.olen);
+  w12_hdr_sink_suf-measure = λ now. now.slen - now.k;
+}
+
+abbrev pub w12_hdr_sink_bounded_header_line_encode_into_slice {𝓁} : w12_hdr_sink_bounded_header_line_encode_into_slice-given {𝓁, _}
+w12_hdr_sink_bounded_header_line_encode_into_slice = record {
+  w12_hdr_line_n = λ now. (now.i ≤ now.nlen) × (now.w ≤ now.olen);
+  w12_hdr_line_n-measure = λ now. now.nlen - now.i;
+  w12_hdr_line_v = λ now. (now.j ≤ now.vlen) × (now.w ≤ now.olen);
+  w12_hdr_line_v-measure = λ now. now.vlen - now.j;
+}
+
+abbrev pub w12_hdr_known_forbidden_trailer_batch_exec {𝓁} : w12_hdr_known_forbidden_trailer_batch_exec-given {𝓁, _}
+w12_hdr_known_forbidden_trailer_batch_exec = record {
+  w12_hdr_ftr_loop = λ now. (now.i ≤ now.n) × (now.forbidden ≤ 65535) × (now.allowed ≤ 65535) × (now.unknown ≤ 65535);
+  w12_hdr_ftr_loop-measure = λ now. now.n - now.i;
+}
+
+
+abbrev pub w12e_hdr_index_overflow_slot_audit_exec {𝓁} : w12e_hdr_index_overflow_slot_audit_exec-given {𝓁, _}
+w12e_hdr_index_overflow_slot_audit_exec = record {
+  w12e_hdr_idx_lp = λ now. (now.i ≤ now.n) × (now.overflow_cnt ≤ 65535) × (now.unique_cnt ≤ 65535);
+  w12e_hdr_idx_lp-measure = λ now. now.n - now.i;
+  w12e_hdr_idx_pop = λ now. (now.b ≤ 64) × (now.dup_bits ≤ 64);
+  w12e_hdr_idx_pop-measure = λ now. 64 - now.b;
+}
+
+abbrev pub w12e_hdr_indexed_values_iter_join_into_slice {𝓁} : w12e_hdr_indexed_values_iter_join_into_slice-given {𝓁, _}
+w12e_hdr_indexed_values_iter_join_into_slice = record {
+  w12e_hdr_iv_o = λ now. (now.idx ≤ now.cap) × (now.w ≤ now.olen) × (now.matched ≤ 65535);
+  w12e_hdr_iv_o-measure = λ now. now.cap - now.idx;
+  w12e_hdr_iv_cp = λ now. (now.j ≤ now.end) × (now.w ≤ now.olen);
+  w12e_hdr_iv_cp-measure = λ now. now.end - now.j;
+}
+
+abbrev pub w12e_hdr_map_order_chain_compact_exec {𝓁} : w12e_hdr_map_order_chain_compact_exec-given {𝓁, _}
+w12e_hdr_map_order_chain_compact_exec = record {
+  w12e_hdr_ord_lp = λ now. (now.steps ≤ now.cap) × (now.live_cnt ≤ 65535) × (now.dead_cnt ≤ 65535);
+  w12e_hdr_ord_lp-measure = λ now. now.cap - now.steps;
+}
+
+abbrev pub w12e_hdr_media_type_specificity_rank_exec {𝓁} : w12e_hdr_media_type_specificity_rank_exec-given {𝓁, _}
+w12e_hdr_media_type_specificity_rank_exec = record {
+  w12e_hdr_mt_lp = λ now. (now.i ≤ now.n) × (now.params ≤ 64);
+  w12e_hdr_mt_lp-measure = λ now. now.n - now.i;
+}
+
+abbrev pub w12e_hdr_media_accept_encoding_merge_exec {𝓁} : w12e_hdr_media_accept_encoding_merge_exec-given {𝓁, _}
+w12e_hdr_media_accept_encoding_merge_exec = record {
+  w12e_hdr_aem_lp = λ now. (now.i ≤ now.cap) × (now.common_cnt ≤ 65535) × (now.sum_q ≤ 1000000);
+  w12e_hdr_aem_lp-measure = λ now. now.cap - now.i;
+}
+
+abbrev pub w12e_hdr_sink_u64_decimal_encode_into_slice {𝓁} : w12e_hdr_sink_u64_decimal_encode_into_slice-given {𝓁, _}
+w12e_hdr_sink_u64_decimal_encode_into_slice = record {
+  w12e_hdr_dec_div = λ now. now.nd ≤ 20;
+  w12e_hdr_dec_div-measure = λ now. 20 - now.nd;
+  w12e_hdr_dec_cp = λ now. now.w ≤ now.nd;
+  w12e_hdr_dec_cp-measure = λ now. now.nd - now.w;
+}
+
+abbrev pub w12e_hdr_known_phf_collision_verify_exec {𝓁} : w12e_hdr_known_phf_collision_verify_exec-given {𝓁, _}
+w12e_hdr_known_phf_collision_verify_exec = record {
+  w12e_hdr_phfc_lp = λ now. (now.i ≤ now.n) × (now.collisions ≤ 65535) × (now.filled ≤ 65535);
+  w12e_hdr_phfc_lp-measure = λ now. now.n - now.i;
+}
+
+abbrev pub w12e_hdr_media_hash_bytes_ci_seeded_exec {𝓁} : w12e_hdr_media_hash_bytes_ci_seeded_exec-given {𝓁, _}
+w12e_hdr_media_hash_bytes_ci_seeded_exec = record {
+  w12e_hdr_hb_lp = λ now. (now.i ≤ now.n) × (now.uppers ≤ 65535) × (now.seps ≤ 65535);
+  w12e_hdr_hb_lp-measure = λ now. now.n - now.i;
+}
+
+abbrev pub w12e_hdr_sink_claim_and_truncate_fsm_exec {𝓁} : w12e_hdr_sink_claim_and_truncate_fsm_exec-given {𝓁, _}
+w12e_hdr_sink_claim_and_truncate_fsm_exec = record {
+  w12e_hdr_sk_lp = λ now. (now.i ≤ now.cap) × (now.cur ≤ now.cap_bytes) × (now.hwm ≤ now.cap_bytes) × (now.overflows ≤ 65535);
+  w12e_hdr_sk_lp-measure = λ now. now.cap - now.i;
+}
+
+abbrev pub w12e_hdr_map_sensitive_bit_audit_exec {𝓁} : w12e_hdr_map_sensitive_bit_audit_exec-given {𝓁, _}
+w12e_hdr_map_sensitive_bit_audit_exec = record {
+  w12e_hdr_sb_lp = λ now. (now.i ≤ now.cap) × (now.missing_sens ≤ 65535) × (now.marked_sens ≤ 65535) × (now.normal_hdrs ≤ 65535);
+  w12e_hdr_sb_lp-measure = λ now. now.cap - now.i;
+}
+
+abbrev pub w12e_hdr_known_name_len_table_verify_exec {𝓁} : w12e_hdr_known_name_len_table_verify_exec-given {𝓁, _}
+w12e_hdr_known_name_len_table_verify_exec = record {
+  w12e_hdr_lt_lp = λ now. (now.i ≤ now.cap) × (now.mismatches ≤ 65535) × (now.total_bytes ≤ 1048575);
+  w12e_hdr_lt_lp-measure = λ now. now.cap - now.i;
+}
+
+abbrev pub w12e_hdr_media_accept_list_top_pick_exec {𝓁} : w12e_hdr_media_accept_list_top_pick_exec-given {𝓁, _}
+w12e_hdr_media_accept_list_top_pick_exec = record {
+  w12e_hdr_neg_o = λ now. (now.si ≤ now.s_cap) × (now.matches ≤ 65535);
+  w12e_hdr_neg_o-measure = λ now. now.s_cap - now.si;
+  w12e_hdr_neg_i = λ now. (now.ci ≤ now.c_cap) × (now.matches ≤ 65535);
+  w12e_hdr_neg_i-measure = λ now. now.c_cap - now.ci;
+}
+
+abbrev pub w12e_hdr_comma_join_dedup_tokens_into_slice {𝓁} : w12e_hdr_comma_join_dedup_tokens_into_slice-given {𝓁, _}
+w12e_hdr_comma_join_dedup_tokens_into_slice = record {
+  w12e_hdr_cj_o = λ now. (now.i ≤ now.n) × (now.w ≤ now.olen) × (now.tokens ≤ 65535);
+  w12e_hdr_cj_o-measure = λ now. now.n - now.i;
+  w12e_hdr_cj_t = λ now. now.i ≤ now.n;
+  w12e_hdr_cj_t-measure = λ now. now.n - now.i;
+  w12e_hdr_cj_cp = λ now. (now.j ≤ now.end) × (now.w ≤ now.olen);
+  w12e_hdr_cj_cp-measure = λ now. now.end - now.j;
+}
+
+abbrev pub w12e_hdr_header_block_total_budget_audit_exec {𝓁} : w12e_hdr_header_block_total_budget_audit_exec-given {𝓁, _}
+w12e_hdr_header_block_total_budget_audit_exec = record {
+  w12e_hdr_bgt_lp = λ now. (now.i ≤ now.cap) × (now.used ≤ now.max_bytes) × (now.count ≤ now.max_hdrs);
+  w12e_hdr_bgt_lp-measure = λ now. now.cap - now.i;
 }

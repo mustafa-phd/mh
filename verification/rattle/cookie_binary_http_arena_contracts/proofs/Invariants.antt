@@ -2,6 +2,18 @@ from RattleGenerated.Prelude use ThisTarget
 mod invariants ⦃this_target : ThisTarget⦄ where
 
 from Rattle.cookie_binary_http_arena_contracts.crate.given use
+    w12_bhttp_indet_field_lines_decode_kernel-given, w12_cookie_domain_match_kernel-given,
+    w12_cookie_path_match_kernel-given, w12_arena_header_name_index_lookup_kernel-given
+
+from Rattle.cookie_binary_http_arena_contracts.crate.given use
+    w12_cookie_header_pair_scan_kernel-given, w12_set_cookie_serialize_into-given,
+    w12_bhttp_known_req_head_encode_into-given, w12_bhttp_field_section_encode_into-given,
+    w12_arena_inline_slab_push_into-given, w12_arena_field_block_compact_into-given,
+    w12_bhttp_trailing_zero_padding_verify_kernel-given
+
+from Rattle.cookie_binary_http_arena_contracts.crate.given use w12_f10_batch_compat_core-given, w12_f10_cache_compat_core-given, w12_f10_window_compat_core-given
+
+from Rattle.cookie_binary_http_arena_contracts.crate.given use
     cookie_set_cookie_attrs_parse_kernel-given, cookie_host_secure_prefix_gate_kernel-given,
     cookie_request_pairs_scan_kernel-given, bhttp_framing_zero_pad_verify_kernel-given,
     arena_field_block_alloc_kernel-given, cookie_max_age_clamp_batch_kernel-given,
@@ -454,4 +466,108 @@ bhttp_field_line_write_into_slice = record {
   bhfw_n-measure = λ now. length now.name - now.i;
   bhfw_v = λ now. (now.j ≤ length now.val.now) × (now.pos ≤ length now.out.old);
   bhfw_v-measure = λ now. length now.val - now.j;
+}
+
+abbrev pub w12_f10_batch_compat_core {𝓁} : w12_f10_batch_compat_core-given {𝓁, _}
+w12_f10_batch_compat_core = record {
+  w12_batch = λ now. (now.i ≤ length now.ops.now) × (now.used ≤ now.max_bytes) × (now.items ≤ now.max_items);
+  w12_batch-measure = λ now. length now.ops - now.i;
+}
+
+abbrev pub w12_f10_cache_compat_core {𝓁} : w12_f10_cache_compat_core-given {𝓁, _}
+w12_f10_cache_compat_core = record {
+  w12_cache = λ now. (now.i ≤ length now.ops.now) × (now.limit_bytes ≤ now.max_bytes) × (now.bytes ≤ now.limit_bytes) × (now.entries ≤ now.max_entries);
+  w12_cache-measure = λ now. length now.ops - now.i;
+}
+
+abbrev pub w12_f10_window_compat_core {𝓁} : w12_f10_window_compat_core-given {𝓁, _}
+w12_f10_window_compat_core = record {
+  w12_win = λ now. (now.i ≤ length now.ops.now) × (now.win ≤ now.max_window) × (now.items ≤ now.max_items);
+  w12_win-measure = λ now. length now.ops - now.i;
+}
+
+abbrev pub w12_cookie_header_pair_scan_kernel {𝓁} : w12_cookie_header_pair_scan_kernel-given {𝓁, _}
+w12_cookie_header_pair_scan_kernel = record {
+  w12_ck_scan = λ now. (now.i ≤ length now.hdr.now) × (now.pairs ≤ now.max_pairs);
+  w12_ck_scan-measure = λ now. length now.hdr - now.i;
+  w12_ck_name = λ now. now.i ≤ length now.hdr.now;
+  w12_ck_name-measure = λ now. length now.hdr - now.i;
+  w12_ck_val = λ now. now.i ≤ length now.hdr.now;
+  w12_ck_val-measure = λ now. length now.hdr - now.i;
+}
+
+abbrev pub w12_set_cookie_serialize_into {𝓁} : w12_set_cookie_serialize_into-given {𝓁, _}
+w12_set_cookie_serialize_into = record {
+  w12_sc_n = λ now. (now.i ≤ length now.name.now) × (now.pos ≤ length now.out.old);
+  w12_sc_n-measure = λ now. length now.name - now.i;
+  w12_sc_v = λ now. (now.j ≤ length now.value.now) × (now.pos ≤ length now.out.old);
+  w12_sc_v-measure = λ now. length now.value - now.j;
+  w12_sc_p = λ now. (now.k ≤ length now.path.now) × (now.pos ≤ length now.out.old);
+  w12_sc_p-measure = λ now. length now.path - now.k;
+}
+
+abbrev pub w12_bhttp_known_req_head_encode_into {𝓁} : w12_bhttp_known_req_head_encode_into-given {𝓁, _}
+w12_bhttp_known_req_head_encode_into = record {
+  w12_bhr_m = λ now. (now.i ≤ length now.method.now) × (now.pos ≤ length now.out.old);
+  w12_bhr_m-measure = λ now. length now.method - now.i;
+  w12_bhr_s = λ now. (now.j ≤ length now.scheme.now) × (now.pos ≤ length now.out.old);
+  w12_bhr_s-measure = λ now. length now.scheme - now.j;
+  w12_bhr_a = λ now. (now.k ≤ length now.authority.now) × (now.pos ≤ length now.out.old);
+  w12_bhr_a-measure = λ now. length now.authority - now.k;
+  w12_bhr_p = λ now. (now.m ≤ length now.path.now) × (now.pos ≤ length now.out.old);
+  w12_bhr_p-measure = λ now. length now.path - now.m;
+}
+
+abbrev pub w12_bhttp_field_section_encode_into {𝓁} : w12_bhttp_field_section_encode_into-given {𝓁, _}
+w12_bhttp_field_section_encode_into = record {
+  w12_bhf_n = λ now. (now.i ≤ length now.name.now) × (now.pos ≤ length now.out.old);
+  w12_bhf_n-measure = λ now. length now.name - now.i;
+  w12_bhf_v = λ now. (now.j ≤ length now.val.now) × (now.pos ≤ length now.out.old);
+  w12_bhf_v-measure = λ now. length now.val - now.j;
+}
+
+abbrev pub w12_arena_inline_slab_push_into {𝓁} : w12_arena_inline_slab_push_into-given {𝓁, _}
+w12_arena_inline_slab_push_into = record {
+  w12_aslab_cp = λ now. (now.i ≤ length now.src.now) × (now.pos ≤ length now.slab.old);
+  w12_aslab_cp-measure = λ now. length now.src - now.i;
+}
+
+abbrev pub w12_arena_field_block_compact_into {𝓁} : w12_arena_field_block_compact_into-given {𝓁, _}
+w12_arena_field_block_compact_into = record {
+  w12_afbc_lp = λ now. (now.i ≤ length now.offsets.now) × (now.out_pos ≤ length now.dst.old);
+  w12_afbc_lp-measure = λ now. length now.offsets - now.i;
+  w12_afbc_cp = λ now. (now.k ≤ now.slen) × (now.out_pos ≤ length now.dst.old);
+  w12_afbc_cp-measure = λ now. now.slen - now.k;
+}
+
+abbrev pub w12_bhttp_trailing_zero_padding_verify_kernel {𝓁} : w12_bhttp_trailing_zero_padding_verify_kernel-given {𝓁, _}
+w12_bhttp_trailing_zero_padding_verify_kernel = record {
+  w12_bhpad_lp = λ now. now.i ≤ length now.tail.now;
+  w12_bhpad_lp-measure = λ now. length now.tail - now.i;
+}
+
+abbrev pub w12_bhttp_indet_field_lines_decode_kernel {𝓁} : w12_bhttp_indet_field_lines_decode_kernel-given {𝓁, _}
+w12_bhttp_indet_field_lines_decode_kernel = record {
+  w12_bhid_lp = λ now. (now.pos ≤ length now.wire.now) × (now.fields ≤ now.max_fields);
+  w12_bhid_lp-measure = λ now. length now.wire - now.pos;
+}
+
+abbrev pub w12_cookie_domain_match_kernel {𝓁} : w12_cookie_domain_match_kernel-given {𝓁, _}
+w12_cookie_domain_match_kernel = record {
+  w12_cdm_lp = λ now. now.i ≤ length now.cookie_dom.now;
+  w12_cdm_lp-measure = λ now. length now.cookie_dom - now.i;
+}
+
+abbrev pub w12_cookie_path_match_kernel {𝓁} : w12_cookie_path_match_kernel-given {𝓁, _}
+w12_cookie_path_match_kernel = record {
+  w12_cpm_lp = λ now. now.i ≤ length now.cookie_path.now;
+  w12_cpm_lp-measure = λ now. length now.cookie_path - now.i;
+}
+
+abbrev pub w12_arena_header_name_index_lookup_kernel {𝓁} : w12_arena_header_name_index_lookup_kernel-given {𝓁, _}
+w12_arena_header_name_index_lookup_kernel = record {
+  w12_ahl_outer = λ now. now.i ≤ length now.offsets.now;
+  w12_ahl_outer-measure = λ now. length now.offsets - now.i;
+  w12_ahl_cmp = λ now. now.k ≤ length now.needle.now;
+  w12_ahl_cmp-measure = λ now. length now.needle - now.k;
 }

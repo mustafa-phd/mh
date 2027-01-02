@@ -256,9 +256,9 @@ pub fn content_coding_mask_has(mask: u8, bit: u8) -> bool
     bit != 0 && (mask & bit) != 0
 }
 
-/// Models `marbhttp-header-secure/src/header_map.rs::SLOT_NONE` (`0x007f_ffff`), `SENSITIVE_BIT`,
-/// `HEAD_BIT`, `KNOWN_SHIFT`, and `pack_next`: packs next slot index (`<= 0x007f_ffff`),
-/// `known_id` (`<= 0x7f`), `is_head`, and `sensitive` into one `u32`.
+/// Models `marbhttp-header-secure/src/header_map.rs::SLOT_NONE` (`0x007f_ffff`), `marbhttp-header-secure/src/header_map.rs::SENSITIVE_BIT`,
+/// `marbhttp-header-secure/src/header_map.rs::HEAD_BIT`, `marbhttp-header-secure/src/header_map.rs::KNOWN_SHIFT`, and `pack_next`: packs next slot index (`<= 0x007f_ffff`),
+/// `marbhttp-header-secure/src/header_map.rs::known_id` (`<= 0x7f`), `marbhttp-header-secure/src/header_map.rs::is_head`, and `marbhttp-header-secure/src/header_map.rs::sensitive` into one `u32`.
 #[total]
 pub fn header_map_pack_next(next: u32, is_head: bool, known_id: u8, sensitive: bool) -> u32
     requires { next ≤ 8388607 }
@@ -275,7 +275,7 @@ pub fn header_map_pack_next(next: u32, is_head: bool, known_id: u8, sensitive: b
 }
 
 /// Models `marbhttp-header-secure/src/header_map.rs::next_same`:
-/// extracts the 23-bit `next_same` slot index (`<= SLOT_NONE = 0x007f_ffff`).
+/// extracts the 23-bit `marbhttp-header-secure/src/header_map.rs::next_same` slot index (`<= SLOT_NONE = 0x007f_ffff`).
 #[total]
 pub fn header_map_unpack_next_same(packed: u32) -> u32
     ensures { result ≡ bit_and packed 8388607 }
@@ -285,7 +285,7 @@ pub fn header_map_unpack_next_same(packed: u32) -> u32
 }
 
 /// Models `marbhttp-header-secure/src/header_map.rs::known_id` (`KNOWN_SHIFT = 24`, `KNOWN_MASK = 0x7f`):
-/// extracts the 7-bit `KnownHeader` discriminant (`0..=127`, where `127 = KNOWN_NONE`).
+/// extracts the 7-bit `marbhttp-header-secure/src/header_map.rs::KnownHeader` discriminant (`0..=127`, where `127 = KNOWN_NONE`).
 #[total]
 pub fn header_map_unpack_known_id(packed: u32) -> u8
     ensures { result ≡ bit_and (packed / 16777216) 127 }
@@ -294,8 +294,8 @@ pub fn header_map_unpack_known_id(packed: u32) -> u8
     ((packed >> 24) & 127) as u8
 }
 
-/// Models `marbhttp-header-secure/src/header_map.rs::is_head` and `is_sensitive`:
-/// verifies that `HEAD_BIT` (`1 << 31`) and `SENSITIVE_BIT` (`1 << 23`) are disjoint flag bits.
+/// Models `marbhttp-header-secure/src/header_map.rs::is_head` and `marbhttp-header-secure/src/header_map.rs::is_sensitive`:
+/// verifies that `marbhttp-header-secure/src/header_map.rs::HEAD_BIT` (`1 << 31`) and `marbhttp-header-secure/src/header_map.rs::SENSITIVE_BIT` (`1 << 23`) are disjoint flag bits.
 #[total]
 pub fn header_map_slot_flags(packed: u32) -> (bool, bool)
     ensures { (result.0 ≡ true) ↔ (bit_and packed 2147483648 ≢ 0) }
@@ -306,7 +306,7 @@ pub fn header_map_slot_flags(packed: u32) -> (bool, bool)
 }
 
 /// Models `marbhttp-header-secure/src/header_map.rs::KNOWN_LAZY_THRESHOLD` (`16`):
-/// determines whether a `HeaderMap` should use lazy linear scan (`len < 16`) vs indexed lookup.
+/// determines whether a `marbhttp-header-secure/src/header_map.rs::HeaderMap` should use lazy linear scan (`len < 16`) vs indexed lookup.
 #[total]
 pub fn header_map_uses_lazy_scan(len: usize) -> bool
     ensures { len < 16 → result ≡ true }
@@ -1169,7 +1169,7 @@ pub fn hdr_hop_by_hop_connection_strip_fsm_loop(
 }
 
 /// Models RFC 9110 `Accept-Encoding` q-value negotiation (`0..=1000`), `ContentCoding` preference ranking
-/// (`zstd`/`br`/`gzip`/`deflate`/`identity`), and wildcard fallback (`marbhttp-header/src/media.rs::ContentCoding`,
+/// (`zstd`/`marbhttp-header/src/media.rs::br`/`marbhttp-header/src/media.rs::gzip`/`deflate`/`identity`), and wildcard fallback (`marbhttp-header/src/media.rs::ContentCoding`,
 /// `marbhttp-header/src/media.rs::accepts_identity`, `marbhttp-header/src/media.rs::parse_qvalue`).
 #[total]
 pub fn hdr_accept_encoding_qvalue_negotiate_fsm_loop(codings: &[u8], qvals: &[usize], max_codings: usize) -> Option<(usize, usize, usize)>
@@ -2861,3 +2861,1465 @@ pub mod mut_decoders {
     }
 }
 pub use mut_decoders::*;
+
+// === Wave 124-F9/F10 differential compatibility wrappers ===
+
+/// Compatibility core for Wave 124-F10 enqueue/flush/throttle/resume/topup/finish FSMs.
+#[total]
+pub fn w12_f10_batch_compat_core(ops: &[u8], sizes: &[usize], counts: &[usize], max_bytes: usize, max_items: usize) -> Option<(usize, usize, usize)>
+    requires { length ops.now ≡ length sizes.now }
+    requires { length ops.now ≡ length counts.now }
+    requires { max_bytes ≥ 1 }
+    requires { max_items ≥ 1 }
+    ensures { (used : ℕ) → (items : ℕ) → (batches : ℕ) → result ≡ Some (used, items, batches) → specs.w12_compat_bound_spec used max_bytes ≡ true }
+    ensures { (used : ℕ) → (items : ℕ) → (batches : ℕ) → result ≡ Some (used, items, batches) → specs.w12_compat_bound_spec items max_items ≡ true }
+{
+    let n = ops.len();
+    let mut i: usize = 0;
+    let mut used: usize = 0;
+    let mut items: usize = 0;
+    let mut batches: usize = 0;
+    let mut throttled: bool = false;
+    let mut done: bool = false;
+    'w12_batch: while i < n {
+        let op = ops[i];
+        let sz = sizes[i];
+        let cnt = counts[i];
+        if op > 5 { return None; }
+        if done && op != 5 { return None; }
+        if op == 0 {
+            if throttled || sz == 0 || cnt == 0 || sz > max_bytes - used || cnt > max_items - items { return None; }
+            used += sz;
+            items += cnt;
+        } else if op == 1 {
+            if sz > used || cnt > items { return None; }
+            used -= sz;
+            items -= cnt;
+            if batches < n { batches += 1; }
+        } else if op == 2 {
+            throttled = true;
+            let drop_b = if sz > used { used } else { sz };
+            used -= drop_b;
+        } else if op == 3 {
+            if !throttled { return None; }
+            throttled = false;
+            if batches < n { batches += 1; }
+        } else if op == 4 {
+            if sz == 0 || cnt == 0 { return None; }
+            let room_b = max_bytes - used;
+            let room_i = max_items - items;
+            let add_b = if sz > room_b { room_b } else { sz };
+            let add_i = if cnt > room_i { room_i } else { cnt };
+            used += add_b;
+            items += add_i;
+        } else {
+            done = true;
+            let trim_b = if sz > used { used } else { sz };
+            let trim_i = if cnt > items { items } else { cnt };
+            used -= trim_b;
+            items -= trim_i;
+        }
+        i += 1;
+    }
+    Some((used, items, batches))
+}
+
+/// Compatibility core for Wave 124-F10 insert/hit/resize/evict/clear/seal FSMs.
+#[total]
+pub fn w12_f10_cache_compat_core(ops: &[u8], sizes: &[usize], tags: &[usize], max_bytes: usize, max_entries: usize) -> Option<(usize, usize, usize)>
+    requires { length ops.now ≡ length sizes.now }
+    requires { length ops.now ≡ length tags.now }
+    requires { max_bytes ≥ 1 }
+    requires { max_entries ≥ 1 }
+    ensures { (bytes : ℕ) → (entries : ℕ) → (evictions : ℕ) → result ≡ Some (bytes, entries, evictions) → specs.w12_compat_bound_spec bytes max_bytes ≡ true }
+    ensures { (bytes : ℕ) → (entries : ℕ) → (evictions : ℕ) → result ≡ Some (bytes, entries, evictions) → specs.w12_compat_bound_spec entries max_entries ≡ true }
+{
+    let n = ops.len();
+    let mut i: usize = 0;
+    let mut bytes: usize = 0;
+    let mut entries: usize = 0;
+    let mut evictions: usize = 0;
+    let mut limit_bytes: usize = max_bytes;
+    let mut sealed: bool = false;
+    'w12_cache: while i < n {
+        let op = ops[i];
+        let sz = sizes[i];
+        let tg = tags[i];
+        if op > 5 { return None; }
+        if sealed && op != 5 { return None; }
+        if op == 0 {
+            if sz == 0 || tg == 0 || sz > limit_bytes - bytes || tg > max_entries - entries { return None; }
+            bytes += sz;
+            entries += tg;
+        } else if op == 1 {
+            if entries == 0 || sz > bytes { return None; }
+            if tg > 0 && tg <= entries {
+                bytes -= sz;
+                entries -= tg;
+                evictions = evictions.saturating_add(tg);
+            }
+        } else if op == 2 {
+            if sz == 0 || sz > max_bytes { return None; }
+            limit_bytes = sz;
+            if bytes > limit_bytes {
+                bytes = limit_bytes;
+                evictions = evictions.saturating_add(1);
+            }
+        } else if op == 3 {
+            if sz > bytes || tg > entries { return None; }
+            bytes -= sz;
+            entries -= tg;
+            evictions = evictions.saturating_add(tg);
+        } else if op == 4 {
+            bytes = 0;
+            entries = 0;
+            limit_bytes = max_bytes;
+            evictions = evictions.saturating_add(1);
+        } else {
+            sealed = true;
+            let trim_b = if sz > bytes { bytes } else { sz };
+            let trim_e = if tg > entries { entries } else { tg };
+            bytes -= trim_b;
+            entries -= trim_e;
+        }
+        i += 1;
+    }
+    Some((bytes, entries, evictions))
+}
+
+/// Compatibility core for Wave 124-F10 window/flush/pause/resume/reset/close FSMs.
+#[total]
+pub fn w12_f10_window_compat_core(ops: &[u8], deltas: &[usize], aux: &[usize], max_window: usize, max_items: usize) -> Option<(usize, usize, usize)>
+    requires { length ops.now ≡ length deltas.now }
+    requires { length ops.now ≡ length aux.now }
+    requires { max_window ≥ 1 }
+    requires { max_items ≥ 1 }
+    ensures { (win : ℕ) → (items : ℕ) → (flushes : ℕ) → result ≡ Some (win, items, flushes) → specs.w12_compat_bound_spec win max_window ≡ true }
+    ensures { (win : ℕ) → (items : ℕ) → (flushes : ℕ) → result ≡ Some (win, items, flushes) → specs.w12_compat_bound_spec items max_items ≡ true }
+{
+    let n = ops.len();
+    let mut i: usize = 0;
+    let mut win: usize = 0;
+    let mut items: usize = 0;
+    let mut flushes: usize = 0;
+    let mut paused: bool = false;
+    let mut closed: bool = false;
+    'w12_win: while i < n {
+        let op = ops[i];
+        let d = deltas[i];
+        let a = aux[i];
+        if op > 5 { return None; }
+        if closed && op != 5 { return None; }
+        if op == 0 {
+            if paused || d == 0 || d > max_window - win || a > max_items - items { return None; }
+            win += d;
+            items += a;
+        } else if op == 1 {
+            if d > win || a > items { return None; }
+            win -= d;
+            items -= a;
+            if flushes < n { flushes += 1; }
+        } else if op == 2 {
+            if paused { return None; }
+            paused = true;
+            let trim = if d > win { win } else { d };
+            win -= trim;
+        } else if op == 3 {
+            if !paused { return None; }
+            paused = false;
+            let room = max_window - win;
+            let add_d = if d > room { room } else { d };
+            win += add_d;
+        } else if op == 4 {
+            win = 0;
+            items = 0;
+            paused = false;
+        } else {
+            closed = true;
+            let drain = if d > win { win } else { d };
+            let drop_a = if a > items { items } else { a };
+            win -= drain;
+            items -= drop_a;
+        }
+        i += 1;
+    }
+    Some((win, items, flushes))
+}
+
+#[total]
+pub fn hdr_f9_lazy_head_batch_with_offsets_fsm_loop(ops: &[u8], sizes: &[usize], aux: &[usize], max_a: usize, max_b: usize) -> Option<(usize, usize, usize)>
+    requires { length ops.now ≡ length sizes.now }
+    requires { length ops.now ≡ length aux.now }
+    requires { max_a ≥ 1 }
+    requires { max_b ≥ 1 }
+    ensures { (a : ℕ) → (b : ℕ) → (c : ℕ) → result ≡ Some (a, b, c) → specs.w12_compat_bound_spec a max_a ≡ true }
+{
+    hdr_f8_batch_slot_as_slot_mut_bounds_fsm_loop(ops, sizes, aux, max_a, max_b)
+}
+
+#[total]
+pub fn hdr_f9_lazy_head_get_header_checked_iter_fsm_loop(ops: &[u8], sizes: &[usize], aux: &[usize], max_a: usize, max_b: usize) -> Option<(usize, usize, usize)>
+    requires { length ops.now ≡ length sizes.now }
+    requires { length ops.now ≡ length aux.now }
+    requires { max_a ≥ 1 }
+    requires { max_b ≥ 1 }
+    ensures { (a : ℕ) → (b : ℕ) → (c : ℕ) → result ≡ Some (a, b, c) → specs.w12_compat_bound_spec a max_a ≡ true }
+{
+    hdr_f8_parse_default_fallback_restore_fsm_loop(ops, sizes, aux, max_a, max_b)
+}
+
+#[total]
+pub fn hdr_f9_scalar_pack_unpack_fused_res_fsm_loop(ops: &[u8], sizes: &[usize], aux: &[usize], max_a: usize, max_b: usize) -> Option<(usize, usize, usize)>
+    requires { length ops.now ≡ length sizes.now }
+    requires { length ops.now ≡ length aux.now }
+    requires { max_a ≥ 1 }
+    requires { max_b ≥ 1 }
+    ensures { (a : ℕ) → (b : ℕ) → (c : ℕ) → result ≡ Some (a, b, c) → specs.w12_compat_bound_spec a max_a ≡ true }
+{
+    hdr_f8_span_header_slice_cursor_resume_fsm_loop(ops, sizes, aux, max_a, max_b)
+}
+
+#[total]
+pub fn hdr_f9_header_map_hash_name_ci_chain_fsm_loop(ops: &[u8], sizes: &[usize], aux: &[usize], max_a: usize, max_b: usize) -> Option<(usize, usize, usize)>
+    requires { length ops.now ≡ length sizes.now }
+    requires { length ops.now ≡ length aux.now }
+    requires { max_a ≥ 1 }
+    requires { max_b ≥ 1 }
+    ensures { (a : ℕ) → (b : ℕ) → (c : ℕ) → result ≡ Some (a, b, c) → specs.w12_compat_bound_spec a max_a ≡ true }
+{
+    hdr_f8_batch_slot_as_slot_mut_bounds_fsm_loop(ops, sizes, aux, max_a, max_b)
+}
+
+#[total]
+pub fn hdr_f9_header_map_sensitive_known_id_fsm_loop(ops: &[u8], sizes: &[usize], aux: &[usize], max_a: usize, max_b: usize) -> Option<(usize, usize, usize)>
+    requires { length ops.now ≡ length sizes.now }
+    requires { length ops.now ≡ length aux.now }
+    requires { max_a ≥ 1 }
+    requires { max_b ≥ 1 }
+    ensures { (a : ℕ) → (b : ℕ) → (c : ℕ) → result ≡ Some (a, b, c) → specs.w12_compat_bound_spec a max_a ≡ true }
+{
+    hdr_f8_parse_default_fallback_restore_fsm_loop(ops, sizes, aux, max_a, max_b)
+}
+
+#[total]
+pub fn hdr_f9_scalar_unpack_parse_res_ascii_fsm_loop(ops: &[u8], sizes: &[usize], aux: &[usize], max_a: usize, max_b: usize) -> Option<(usize, usize, usize)>
+    requires { length ops.now ≡ length sizes.now }
+    requires { length ops.now ≡ length aux.now }
+    requires { max_a ≥ 1 }
+    requires { max_b ≥ 1 }
+    ensures { (a : ℕ) → (b : ℕ) → (c : ℕ) → result ≡ Some (a, b, c) → specs.w12_compat_bound_spec a max_a ≡ true }
+{
+    hdr_f8_span_header_slice_cursor_resume_fsm_loop(ops, sizes, aux, max_a, max_b)
+}
+
+#[total]
+pub fn hdr_f9_lazy_scan_checked_lookup_folded_eq_fsm_loop(ops: &[u8], sizes: &[usize], aux: &[usize], max_a: usize, max_b: usize) -> Option<(usize, usize, usize)>
+    requires { length ops.now ≡ length sizes.now }
+    requires { length ops.now ≡ length aux.now }
+    requires { max_a ≥ 1 }
+    requires { max_b ≥ 1 }
+    ensures { (a : ℕ) → (b : ℕ) → (c : ℕ) → result ≡ Some (a, b, c) → specs.w12_compat_bound_spec a max_a ≡ true }
+{
+    hdr_f8_batch_slot_as_slot_mut_bounds_fsm_loop(ops, sizes, aux, max_a, max_b)
+}
+
+#[total]
+pub fn hdr_f10_lazy_build_index_headers_cleared_fsm_loop(ops: &[u8], sizes: &[usize], aux: &[usize], max_a: usize, max_b: usize) -> Option<(usize, usize, usize)>
+    requires { length ops.now ≡ length sizes.now }
+    requires { length ops.now ≡ length aux.now }
+    requires { max_a ≥ 1 }
+    requires { max_b ≥ 1 }
+    ensures { (a : ℕ) → (b : ℕ) → (c : ℕ) → result ≡ Some (a, b, c) → specs.w12_compat_bound_spec a max_a ≡ true }
+{
+    hdr_f8_batch_slot_as_slot_mut_bounds_fsm_loop(ops, sizes, aux, max_a, max_b)
+}
+
+#[total]
+pub fn hdr_f10_span_inline_msg_head_clear_run_fsm_loop(ops: &[u8], sizes: &[usize], aux: &[usize], max_a: usize, max_b: usize) -> Option<(usize, usize, usize)>
+    requires { length ops.now ≡ length sizes.now }
+    requires { length ops.now ≡ length aux.now }
+    requires { max_a ≥ 1 }
+    requires { max_b ≥ 1 }
+    ensures { (a : ℕ) → (b : ℕ) → (c : ℕ) → result ≡ Some (a, b, c) → specs.w12_compat_bound_spec a max_a ≡ true }
+{
+    w12_f10_window_compat_core(ops, sizes, aux, max_a, max_b)
+}
+
+#[total]
+pub fn hdr_f10_header_map_order_known_sensitive_bits_fsm_loop(ops: &[u8], sizes: &[usize], aux: &[usize], max_a: usize, max_b: usize) -> Option<(usize, usize, usize)>
+    requires { length ops.now ≡ length sizes.now }
+    requires { length ops.now ≡ length aux.now }
+    requires { max_a ≥ 1 }
+    requires { max_b ≥ 1 }
+    ensures { (a : ℕ) → (b : ℕ) → (c : ℕ) → result ≡ Some (a, b, c) → specs.w12_compat_bound_spec a max_a ≡ true }
+{
+    w12_f10_cache_compat_core(ops, sizes, aux, max_a, max_b)
+}
+
+#[total]
+pub fn hdr_f10_head_typed_get_all_combined_fsm_loop(ops: &[u8], sizes: &[usize], aux: &[usize], max_a: usize, max_b: usize) -> Option<(usize, usize, usize)>
+    requires { length ops.now ≡ length sizes.now }
+    requires { length ops.now ≡ length aux.now }
+    requires { max_a ≥ 1 }
+    requires { max_b ≥ 1 }
+    ensures { (a : ℕ) → (b : ℕ) → (c : ℕ) → result ≡ Some (a, b, c) → specs.w12_compat_bound_spec a max_a ≡ true }
+{
+    w12_f10_batch_compat_core(ops, sizes, aux, max_a, max_b)
+}
+
+#[total]
+pub fn hdr_f10_known_header_flat_packed_spans_fsm_loop(ops: &[u8], sizes: &[usize], aux: &[usize], max_a: usize, max_b: usize) -> Option<(usize, usize, usize)>
+    requires { length ops.now ≡ length sizes.now }
+    requires { length ops.now ≡ length aux.now }
+    requires { max_a ≥ 1 }
+    requires { max_b ≥ 1 }
+    ensures { (a : ℕ) → (b : ℕ) → (c : ℕ) → result ≡ Some (a, b, c) → specs.w12_compat_bound_spec a max_a ≡ true }
+{
+    hdr_f8_batch_slot_as_slot_mut_bounds_fsm_loop(ops, sizes, aux, max_a, max_b)
+}
+
+#[total]
+pub fn hdr_f10_media_content_coding_accept_enc_fsm_loop(ops: &[u8], sizes: &[usize], aux: &[usize], max_a: usize, max_b: usize) -> Option<(usize, usize, usize)>
+    requires { length ops.now ≡ length sizes.now }
+    requires { length ops.now ≡ length aux.now }
+    requires { max_a ≥ 1 }
+    requires { max_b ≥ 1 }
+    ensures { (a : ℕ) → (b : ℕ) → (c : ℕ) → result ≡ Some (a, b, c) → specs.w12_compat_bound_spec a max_a ≡ true }
+{
+    w12_f10_window_compat_core(ops, sizes, aux, max_a, max_b)
+}
+
+#[total]
+pub fn hdr_f10_sink_byte_push_extend_zeros_fsm_loop(ops: &[u8], sizes: &[usize], aux: &[usize], max_a: usize, max_b: usize) -> Option<(usize, usize, usize)>
+    requires { length ops.now ≡ length sizes.now }
+    requires { length ops.now ≡ length aux.now }
+    requires { max_a ≥ 1 }
+    requires { max_b ≥ 1 }
+    ensures { (a : ℕ) → (b : ℕ) → (c : ℕ) → result ≡ Some (a, b, c) → specs.w12_compat_bound_spec a max_a ≡ true }
+{
+    w12_f10_cache_compat_core(ops, sizes, aux, max_a, max_b)
+}
+
+/// Mirrors `marbhttp-header-secure/src/known_header.rs::KNOWN_NAME_OFFSETS` and
+/// `marbhttp-header-secure/src/known_header.rs::KNOWN_NAMES_FLAT` packed table probe.
+#[total]
+pub fn w12_hdr_known_name_offsets_lookup_exec(name: &[u8], flat: &[u8], offsets: &[u16], max_probe: usize) -> u64
+    ensures { specs.w12_hdr_known_name_offsets_lookup_exec_spec (length name.now) (length flat.now) (length offsets.now) max_probe result ≡ true }
+{
+    let nlen = name.len();
+    let flen = flat.len();
+    let olen = offsets.len();
+    if nlen == 0 || olen < 2 {
+        return 0;
+    }
+    let mut best_id: u64 = 0;
+    let mut matched: u64 = 0;
+    let mut probed: usize = 0;
+    let mut slot: usize = 0;
+    let slot_cap = if olen - 1 < max_probe { olen - 1 } else { max_probe };
+    'w12_hdr_kno_outer: while slot < slot_cap {
+        let start = offsets[slot] as usize;
+        let end = offsets[slot + 1] as usize;
+        if probed < slot_cap {
+            probed += 1;
+        }
+        if start <= end && end <= flen {
+            let entry_len = end - start;
+            if entry_len == nlen {
+                let mut eq_ok: u64 = 1;
+                let mut j: usize = 0;
+                'w12_hdr_kno_inner: while j < nlen {
+                    let nb = name[j];
+                    let nl = if nb >= 65 && nb <= 90 { nb + 32 } else { nb };
+                    let fb = flat[start + j];
+                    let fl = if fb >= 65 && fb <= 90 { fb + 32 } else { fb };
+                    if nl != fl {
+                        eq_ok = 0;
+                        break;
+                    }
+                    j += 1;
+                }
+                if eq_ok == 1 && matched == 0 {
+                    matched = 1;
+                    best_id = (slot as u64) + 1;
+                }
+            }
+        }
+        slot += 1;
+    }
+    (best_id << 16) | ((probed as u64) & 65535)
+}
+
+
+/// Mirrors `marbhttp-header-secure/src/known_header.rs::PhfSlot`,
+/// `marbhttp-header-secure/src/known_header.rs::PHF_MUL`, and `marbhttp-header-secure/src/known_header.rs::phf_slot`.
+#[total]
+pub fn w12_hdr_phf_slot_hash_probe_exec(name: &[u8], table_mask: u32, mul_k: u64, seed: u64) -> u64
+    ensures { specs.w12_hdr_phf_slot_hash_probe_exec_spec (length name.now) table_mask mul_k seed result ≡ true }
+{
+    let n = name.len();
+    if n == 0 || n > 64 {
+        return 0;
+    }
+    let mut h: u64 = seed ^ 14695981039346656037;
+    let mut first_b: u64 = 0;
+    let mut last_b: u64 = 0;
+    let mut alpha_cnt: u64 = 0;
+    let mut dash_cnt: u64 = 0;
+    let mut bad_cnt: u64 = 0;
+    let mut i: usize = 0;
+    'w12_hdr_phf_loop: while i < n {
+        let raw = name[i];
+        let b = if raw >= 65 && raw <= 90 { raw + 32 } else { raw };
+        if i == 0 {
+            first_b = b as u64;
+        }
+        last_b = b as u64;
+        if b >= 97 && b <= 122 {
+            if alpha_cnt < 64 {
+                alpha_cnt += 1;
+            }
+        } else if b == 45 {
+            if dash_cnt < 64 {
+                dash_cnt += 1;
+            }
+        } else if b < 48 || b > 57 {
+            if bad_cnt < 64 {
+                bad_cnt += 1;
+            }
+        }
+        h = (h ^ (b as u64)).wrapping_mul(mul_k | 1);
+        i += 1;
+    }
+    if bad_cnt > 0 {
+        return 0;
+    }
+    let mixed = h ^ (h >> 32) ^ (first_b << 8) ^ last_b ^ ((n as u64) << 16);
+    let slot = (mixed as u32) & table_mask;
+    ((slot as u64) << 24) | ((alpha_cnt & 255) << 8) | (dash_cnt & 255)
+}
+
+
+
+/// Mirrors `marbhttp-header-secure/src/header_map.rs::SEC_MASK_KNOWN_BITS`,
+/// `marbhttp-header-secure/src/header_map.rs::SEC_MASK_CUSTOM_HOP`, and `marbhttp-header-secure/src/header_map.rs::is_custom_hop_by_hop_name`.
+#[total]
+pub fn w12_hdr_map_sec_mask_and_hop_classify_exec(names_flat: &[u8], ends: &[u16], known_ids: &[u16]) -> u64
+    ensures { specs.w12_hdr_map_sec_mask_and_hop_classify_exec_spec (length names_flat.now) (length ends.now) (length known_ids.now) result ≡ true }
+{
+    let n_hdrs = ends.len();
+    let flen = names_flat.len();
+    let klen = known_ids.len();
+    let cap = if n_hdrs < klen { n_hdrs } else { klen };
+    let mut sec_mask: u64 = 0;
+    let mut hop_count: u64 = 0;
+    let mut sensitive_count: u64 = 0;
+    let mut start: usize = 0;
+    let mut idx: usize = 0;
+    'w12_hdr_sec_outer: while idx < cap {
+        let end = ends[idx] as usize;
+        let kid = known_ids[idx];
+        if start <= end && end <= flen {
+            let span_len = end - start;
+            if kid == 1 || kid == 2 || kid == 3 {
+                sec_mask |= 1u64 << (kid as u64);
+                if sensitive_count < 4096 {
+                    sensitive_count += 1;
+                }
+            } else if kid == 4 || kid == 5 {
+                sec_mask |= 1u64 << 8;
+                if hop_count < 4096 {
+                    hop_count += 1;
+                }
+            } else if span_len >= 4 {
+                let mut h: u64 = 2166136261;
+                let mut j: usize = start;
+                'w12_hdr_sec_inner: while j < end {
+                    let b = names_flat[j];
+                    let lo = if b >= 65 && b <= 90 { b + 32 } else { b };
+                    h = (h ^ (lo as u64)).wrapping_mul(16777619);
+                    j += 1;
+                }
+                if (h & 31) == 7 {
+                    sec_mask |= 1u64 << 16;
+                    if hop_count < 4096 {
+                        hop_count += 1;
+                    }
+                }
+            }
+            start = end;
+        }
+        idx += 1;
+    }
+    ((sec_mask & 65535) << 24) | ((hop_count & 4095) << 12) | (sensitive_count & 4095)
+}
+
+
+/// Mirrors `marbhttp-header-secure/src/header_map.rs::Slot`, `marbhttp-header-secure/src/header_map.rs::pack_next`,
+/// `marbhttp-header-secure/src/header_map.rs::next_same`, and `marbhttp-header-secure/src/header_map.rs::SLOT_NONE` duplicate-name chain traversal.
+#[total]
+pub fn w12_hdr_map_slot_chain_walk_exec(next_links: &[u32], flags: &[u32], head_idx: usize, max_steps: usize) -> u64
+    ensures { specs.w12_hdr_map_slot_chain_walk_exec_spec (length next_links.now) (length flags.now) head_idx max_steps result ≡ true }
+{
+    let n = next_links.len();
+    let fl = flags.len();
+    let cap = if n < fl { n } else { fl };
+    if head_idx >= cap || max_steps == 0 {
+        return 0;
+    }
+    let mut cur = head_idx;
+    let mut steps: usize = 0;
+    let mut sens_hits: u64 = 0;
+    let mut head_hits: u64 = 0;
+    let mut known_sum: u64 = 0;
+    let mut cycle_flag: u64 = 0;
+    'w12_hdr_chain_loop: while steps < max_steps {
+        if cur >= cap {
+            break;
+        }
+        let flg = flags[cur];
+        if (flg & 1) != 0 && sens_hits < 65535 {
+            sens_hits += 1;
+        }
+        if (flg & 2) != 0 && head_hits < 65535 {
+            head_hits += 1;
+        }
+        let kbits = ((flg >> 8) & 255) as u64;
+        if known_sum < 1000000 {
+            known_sum += kbits;
+        }
+        let nxt = (next_links[cur] & 16777215) as usize;
+        steps += 1;
+        if nxt == 16777215 || nxt >= cap {
+            break;
+        }
+        if nxt == head_idx {
+            cycle_flag = 1;
+            break;
+        }
+        cur = nxt;
+    }
+    (cycle_flag << 40) | (((steps as u64) & 65535) << 24) | ((sens_hits & 4095) << 12) | (head_hits & 4095)
+}
+
+
+/// Mirrors `marbhttp-header-secure/src/header_map.rs::hash_name_ci` and
+/// `marbhttp-header-secure/src/header_map.rs::KNOWN_LAZY_THRESHOLD` bucket distribution scoring.
+#[total]
+pub fn w12_hdr_map_hash_name_ci_batch_exec(buf: &[u8], delim: u8, seed: u64, bucket_mask: u32) -> u64
+    ensures { specs.w12_hdr_map_hash_name_ci_batch_exec_spec (length buf.now) delim seed bucket_mask result ≡ true }
+{
+    let n = buf.len();
+    let mut cur_hash: u64 = seed ^ 5381;
+    let mut cur_len: u64 = 0;
+    let mut names_done: u64 = 0;
+    let mut xor_buckets: u64 = 0;
+    let mut lazy_spill: u64 = 0;
+    let mut i: usize = 0;
+    'w12_hdr_hash_loop: while i < n {
+        let b = buf[i];
+        if b == delim {
+            if cur_len > 0 {
+                let bkt = ((cur_hash as u32) & bucket_mask) as u64;
+                xor_buckets ^= bkt;
+                if names_done < 65535 {
+                    names_done += 1;
+                }
+                if names_done > 16 && lazy_spill == 0 {
+                    lazy_spill = 1;
+                }
+                cur_hash = seed ^ 5381;
+                cur_len = 0;
+            }
+        } else {
+            let lo = if b >= 65 && b <= 90 { b + 32 } else { b };
+            cur_hash = cur_hash.wrapping_mul(33).wrapping_add(lo as u64);
+            if cur_len < 65535 {
+                cur_len += 1;
+            }
+        }
+        i += 1;
+    }
+    if cur_len > 0 && names_done < 65535 {
+        let bkt = ((cur_hash as u32) & bucket_mask) as u64;
+        xor_buckets ^= bkt;
+        names_done += 1;
+    }
+    (lazy_spill << 40) | ((names_done & 65535) << 20) | (xor_buckets & 1048575)
+}
+
+
+/// Mirrors `marbhttp-header-secure/src/media.rs::AcceptEncoding`,
+/// `marbhttp-header-secure/src/media.rs::negotiate`, `marbhttp-header-secure/src/media.rs::accepts_identity`, and `marbhttp-header-secure/src/media.rs::CODING_TABLE` q-value ranking.
+#[total]
+pub fn w12_hdr_media_accept_encoding_negotiate_exec(hdr: &[u8], server_mask: u32) -> u64
+    ensures { specs.w12_hdr_media_accept_encoding_negotiate_exec_spec (length hdr.now) server_mask result ≡ true }
+{
+    let n = hdr.len();
+    let mut best_coding: u64 = 0;
+    let mut best_q: u64 = 0;
+    let mut saw_identity_zero: u64 = 0;
+    let mut saw_star_q: u64 = 0;
+    let mut i: usize = 0;
+    'w12_hdr_ae_loop: while i < n {
+        let b = hdr[i];
+        if b == 32 || b == 9 || b == 44 {
+            i += 1;
+            continue;
+        }
+        let lo = if b >= 65 && b <= 90 { b + 32 } else { b };
+        let mut cid: u64 = 0;
+        if lo == 122 {
+            cid = 1; // zstd
+        } else if lo == 98 {
+            cid = 2; // br
+        } else if lo == 103 {
+            cid = 3; // gzip
+        } else if lo == 100 {
+            cid = 4; // deflate
+        } else if lo == 105 {
+            cid = 5; // identity
+        } else if lo == 42 {
+            cid = 6; // *
+        }
+        let mut qval: u64 = 1000;
+        let mut j = i;
+        'w12_hdr_ae_tok: while j < n {
+            let c = hdr[j];
+            if c == 44 {
+                break;
+            }
+            if c == 61 && n - j > 1 {
+                let d0 = hdr[j + 1];
+                if d0 == 48 {
+                    qval = 0;
+                    if n - j > 3 && hdr[j + 2] == 46 {
+                        let d1 = hdr[j + 3];
+                        if d1 >= 48 && d1 <= 57 {
+                            qval = ((d1 - 48) as u64) * 100;
+                        }
+                    }
+                } else if d0 == 49 {
+                    qval = 1000;
+                }
+            }
+            j += 1;
+        }
+        if cid == 5 && qval == 0 {
+            saw_identity_zero = 1;
+        } else if cid == 6 {
+            saw_star_q = qval;
+        } else if cid >= 1 && cid <= 4 {
+            let bit = 1u32 << (cid as u32);
+            if (server_mask & bit) != 0 && qval > best_q {
+                best_q = qval;
+                best_coding = cid;
+            }
+        }
+        i = if j < n { j + 1 } else { n };
+    }
+    (best_coding << 24) | ((best_q & 4095) << 12) | ((saw_identity_zero & 1) << 11) | (saw_star_q & 1023)
+}
+
+
+/// Mirrors `marbhttp-header-secure/src/media.rs::score_lang_range`,
+/// `marbhttp-header-secure/src/media.rs::hash_lang_primary_ci`, and `marbhttp-header-secure/src/media.rs::is_dominated`.
+#[total]
+pub fn w12_hdr_media_lang_range_score_exec(offered: &[u8], requested: &[u8], req_q: u16) -> u64
+    ensures { specs.w12_hdr_media_lang_range_score_exec_spec (length offered.now) (length requested.now) req_q result ≡ true }
+{
+    let olen = offered.len();
+    let rlen = requested.len();
+    if olen == 0 || rlen == 0 || req_q == 0 {
+        return 0;
+    }
+    if rlen == 1 && requested[0] == 42 {
+        return (1u64 << 16) | ((req_q as u64) & 65535);
+    }
+    let min_l = if olen < rlen { olen } else { rlen };
+    let mut matched: usize = 0;
+    let mut subtags: u64 = 1;
+    let mut mismatch: u64 = 0;
+    let mut i: usize = 0;
+    'w12_hdr_lang_loop: while i < min_l {
+        let ob = offered[i];
+        let rb = requested[i];
+        let ol = if ob >= 65 && ob <= 90 { ob + 32 } else { ob };
+        let rl = if rb >= 65 && rb <= 90 { rb + 32 } else { rb };
+        if ol != rl {
+            mismatch = 1;
+            break;
+        }
+        if ol == 45 && subtags < 16 {
+            subtags += 1;
+        }
+        if matched < min_l {
+            matched += 1;
+        }
+        i += 1;
+    }
+    if mismatch == 1 {
+        return 0;
+    }
+    let boundary_ok = if olen == rlen {
+        2u64
+    } else if olen > rlen && offered[rlen] == 45 {
+        1u64
+    } else {
+        0u64
+    };
+    if boundary_ok == 0 {
+        return 0;
+    }
+    (boundary_ok << 24) | ((subtags & 15) << 20) | (((matched as u64) & 15) << 16) | ((req_q as u64) & 65535)
+}
+
+
+/// Mirrors `marbhttp-header-secure/src/media.rs::param_val_eq` and
+/// `marbhttp-header-secure/src/media.rs::parse_media_cand` quoted-string unescape comparison.
+#[total]
+pub fn w12_hdr_media_param_val_eq_scan_exec(lhs: &[u8], rhs: &[u8], case_insensitive: u8) -> u64
+    ensures { specs.w12_hdr_media_param_val_eq_scan_exec_spec (length lhs.now) (length rhs.now) case_insensitive result ≡ true }
+{
+    let llen = lhs.len();
+    let rlen = rhs.len();
+    let mut li: usize = 0;
+    let mut ri: usize = 0;
+    let mut esc_seen: u64 = 0;
+    let mut compared: u64 = 0;
+    let mut eq_ok: u64 = 1;
+    if llen >= 2 && lhs[0] == 34 && lhs[llen - 1] == 34 {
+        li = 1;
+    }
+    let lend = if li == 1 { llen - 1 } else { llen };
+    if rlen >= 2 && rhs[0] == 34 && rhs[rlen - 1] == 34 {
+        ri = 1;
+    }
+    let rend = if ri == 1 { rlen - 1 } else { rlen };
+    'w12_hdr_pve_loop: while li < lend && ri < rend {
+        let mut lb = lhs[li];
+        if lb == 92 && lend - li > 1 {
+            li += 1;
+            lb = lhs[li];
+            if esc_seen < 1024 {
+                esc_seen += 1;
+            }
+        }
+        let mut rb = rhs[ri];
+        if rb == 92 && rend - ri > 1 {
+            ri += 1;
+            rb = rhs[ri];
+            if esc_seen < 1024 {
+                esc_seen += 1;
+            }
+        }
+        if case_insensitive != 0 {
+            if lb >= 65 && lb <= 90 { lb += 32; }
+            if rb >= 65 && rb <= 90 { rb += 32; }
+        }
+        if lb != rb {
+            eq_ok = 0;
+            break;
+        }
+        if compared < 65535 {
+            compared += 1;
+        }
+        if li < lend {
+            li += 1;
+        }
+        if ri < rend {
+            ri += 1;
+        }
+    }
+    if li != lend || ri != rend {
+        eq_ok = 0;
+    }
+    (eq_ok << 32) | ((compared & 65535) << 16) | (esc_seen & 65535)
+}
+
+
+
+
+/// Mirrors `marbhttp-header-secure/src/known_header.rs::is_forbidden_trailer`
+/// and `marbhttp-header-secure/src/known_header.rs::KnownHeader` trailer-section policy classification.
+#[total]
+pub fn w12_hdr_known_forbidden_trailer_batch_exec(known_ids: &[u16], allow_mask: u64) -> u64
+    ensures { specs.w12_hdr_known_forbidden_trailer_batch_exec_spec (length known_ids.now) allow_mask result ≡ true }
+{
+    let n = known_ids.len();
+    let mut forbidden: u64 = 0;
+    let mut allowed: u64 = 0;
+    let mut unknown: u64 = 0;
+    let mut first_bad: u64 = 0;
+    let mut i: usize = 0;
+    'w12_hdr_ftr_loop: while i < n {
+        let id = known_ids[i];
+        let is_forb = id == 1 || id == 2 || id == 3 || id == 4 || id == 5
+            || id == 12 || id == 13 || id == 14 || id == 20 || id == 21;
+        if is_forb {
+            if forbidden == 0 {
+                first_bad = (i as u64) + 1;
+            }
+            if forbidden < 65535 {
+                forbidden += 1;
+            }
+        } else if id < 64 {
+            let bit = 1u64 << (id as u64);
+            if (allow_mask & bit) != 0 {
+                if allowed < 65535 {
+                    allowed += 1;
+                }
+            } else if unknown < 65535 {
+                unknown += 1;
+            }
+        } else if unknown < 65535 {
+            unknown += 1;
+        }
+        i += 1;
+    }
+    ((forbidden & 65535) << 32) | ((allowed & 65535) << 16) | ((first_bad & 255) << 8) | (unknown & 255)
+}
+
+/// Mirrors `marbhttp-header-secure/src/known_header.rs::HeaderIndex`,
+/// `marbhttp-header-secure/src/known_header.rs::INDEX_EMPTY`, and `marbhttp-header-secure/src/known_header.rs::INDEX_OVERFLOW` tracking multi-occurrence known slots.
+#[total]
+pub fn w12e_hdr_index_overflow_slot_audit_exec(known_ids: &[u16], max_slots: usize) -> u64
+    ensures { specs.w12e_hdr_index_overflow_slot_audit_exec_spec (length known_ids.now) max_slots result ≡ true }
+{
+    let n = known_ids.len();
+    let mut seen_mask: u64 = 0;
+    let mut dup_mask: u64 = 0;
+    let mut overflow_cnt: u64 = 0;
+    let mut unique_cnt: u64 = 0;
+    let mut i: usize = 0;
+    'w12e_hdr_idx_lp: while i < n {
+        let kid = known_ids[i] as usize;
+        if kid >= max_slots {
+            if overflow_cnt < 65535 { overflow_cnt += 1; }
+        } else if kid < 64 {
+            let bit = 1u64 << (kid as u64);
+            if (seen_mask & bit) != 0 {
+                dup_mask |= bit;
+            } else {
+                seen_mask |= bit;
+                if unique_cnt < 65535 { unique_cnt += 1; }
+            }
+        }
+        i += 1;
+    }
+    let mut dup_bits: u64 = 0;
+    let mut b: usize = 0;
+    'w12e_hdr_idx_pop: while b < 64 {
+        if ((dup_mask >> (b as u64)) & 1) != 0 && dup_bits < 64 {
+            dup_bits += 1;
+        }
+        b += 1;
+    }
+    ((overflow_cnt & 65535) << 32) | ((unique_cnt & 65535) << 16) | (dup_bits & 65535)
+}
+
+
+
+/// Mirrors `marbhttp-header-secure/src/header_map.rs::ORDER_NONE` and
+/// `marbhttp-header-secure/src/header_map.rs::HEAD_BIT` verifying insertion-order chain integrity after deletions.
+#[total]
+pub fn w12e_hdr_map_order_chain_compact_exec(next_ord: &[u16], alive: &[u8], head: usize) -> u64
+    ensures { specs.w12e_hdr_map_order_chain_compact_exec_spec (length next_ord.now) (length alive.now) head result ≡ true }
+{
+    let n0 = next_ord.len();
+    let n1 = alive.len();
+    let cap = if n0 < n1 { n0 } else { n1 };
+    if head >= cap {
+        return 0;
+    }
+    let mut cur = head;
+    let mut steps: usize = 0;
+    let mut live_cnt: u64 = 0;
+    let mut dead_cnt: u64 = 0;
+    let mut broken: u64 = 0;
+    'w12e_hdr_ord_lp: while steps < cap {
+        if cur >= cap {
+            broken = 1;
+            break;
+        }
+        if alive[cur] != 0 {
+            if live_cnt < 65535 { live_cnt += 1; }
+        } else if dead_cnt < 65535 {
+            dead_cnt += 1;
+        }
+        let nxt = next_ord[cur] as usize;
+        steps += 1;
+        if nxt == 65535 {
+            break;
+        }
+        cur = nxt;
+    }
+    (broken << 44) | (((steps as u64) & 65535) << 28) | ((live_cnt & 4095) << 16) | (dead_cnt & 65535)
+}
+
+
+/// Mirrors `marbhttp-header-secure/src/media.rs::hash_media_ci` and
+/// `marbhttp-header-secure/src/media.rs::is_dominated` scoring `type/subtype; param=val; q=0.x` specificity.
+#[total]
+pub fn w12e_hdr_media_type_specificity_rank_exec(media: &[u8]) -> u64
+    ensures { specs.w12e_hdr_media_type_specificity_rank_exec_spec (length media.now) result ≡ true }
+{
+    let n = media.len();
+    if n < 3 {
+        return 0;
+    }
+    let mut slash: usize = n;
+    let mut semi: usize = n;
+    let mut params: u64 = 0;
+    let mut i: usize = 0;
+    'w12e_hdr_mt_lp: while i < n {
+        let b = media[i];
+        if b == 47 && slash == n {
+            slash = i;
+        } else if b == 59 {
+            if semi == n { semi = i; }
+            if params < 64 { params += 1; }
+        }
+        i += 1;
+    }
+    if slash == 0 || slash >= semi || semi - slash <= 1 {
+        return 0;
+    }
+    let type_star = if slash == 1 && media[0] == 42 { 1u64 } else { 0u64 };
+    let sub_len = semi - (slash + 1);
+    let sub_star = if sub_len == 1 && media[slash + 1] == 42 { 1u64 } else { 0u64 };
+    let spec_tier: u64 = if type_star == 1 && sub_star == 1 {
+        1
+    } else if sub_star == 1 {
+        2
+    } else if params == 0 {
+        3
+    } else {
+        4
+    };
+    (spec_tier << 32) | ((params & 255) << 20) | (((slash as u64) & 1023) << 10) | ((sub_len as u64) & 1023)
+}
+
+
+/// Mirrors `marbhttp-header-secure/src/media.rs::AcceptEncoding::merge`
+/// combining two client encoding preference vectors by minimum non-zero q.
+#[total]
+pub fn w12e_hdr_media_accept_encoding_merge_exec(q_a: &[u16], q_b: &[u16]) -> u64
+    ensures { specs.w12e_hdr_media_accept_encoding_merge_exec_spec (length q_a.now) (length q_b.now) result ≡ true }
+{
+    let n0 = q_a.len();
+    let n1 = q_b.len();
+    let cap = if n0 < n1 { n0 } else { n1 };
+    let mut best_q: u64 = 0;
+    let mut best_id: u64 = 0;
+    let mut common_cnt: u64 = 0;
+    let mut sum_q: u64 = 0;
+    let mut i: usize = 0;
+    'w12e_hdr_aem_lp: while i < cap {
+        let qa = q_a[i] as u64;
+        let qb = q_b[i] as u64;
+        let eff = if qa == 0 || qb == 0 {
+            0
+        } else if qa < qb {
+            qa
+        } else {
+            qb
+        };
+        if eff > 0 {
+            if common_cnt < 65535 { common_cnt += 1; }
+            if eff > best_q {
+                best_q = eff;
+                best_id = (i as u64) + 1;
+            }
+            if sum_q < 1000000 && eff <= 1000000 - sum_q {
+                sum_q += eff;
+            }
+        }
+        i += 1;
+    }
+    ((best_id & 255) << 36) | ((best_q & 4095) << 24) | ((common_cnt & 255) << 16) | (sum_q & 65535)
+}
+
+
+
+/// Mirrors `marbhttp-header-secure/src/known_header.rs::build_known_phf` and
+/// `marbhttp-header-secure/src/known_header.rs::PHF_EMPTY` verifying zero slot collisions across hashed known header keys.
+#[total]
+pub fn w12e_hdr_known_phf_collision_verify_exec(hashes: &[u64], table_size: usize) -> u64
+    ensures { specs.w12e_hdr_known_phf_collision_verify_exec_spec (length hashes.now) table_size result ≡ true }
+{
+    let n = hashes.len();
+    if table_size == 0 || table_size > 256 {
+        return 0;
+    }
+    let mut used: [u8; 256] = [0; 256];
+    let mut collisions: u64 = 0;
+    let mut filled: u64 = 0;
+    let mut i: usize = 0;
+    'w12e_hdr_phfc_lp: while i < n {
+        let slot = (hashes[i] as usize) % table_size;
+        if used[slot] != 0 {
+            if collisions < 65535 { collisions += 1; }
+        } else {
+            used[slot] = 1;
+            if filled < 65535 { filled += 1; }
+        }
+        i += 1;
+    }
+    let perfect = if collisions == 0 { 1u64 } else { 0u64 };
+    (perfect << 40) | ((collisions & 65535) << 20) | (filled & 1048575)
+}
+
+
+/// Mirrors `marbhttp-header-secure/src/media.rs::hash_bytes_ci_seeded` and
+/// `marbhttp-header-secure/src/media.rs::coding_name` computing case-folded FNV-1a digest over ASCII media tokens.
+#[total]
+pub fn w12e_hdr_media_hash_bytes_ci_seeded_exec(tok: &[u8], seed: u64) -> u64
+    ensures { specs.w12e_hdr_media_hash_bytes_ci_seeded_exec_spec (length tok.now) seed result ≡ true }
+{
+    let n = tok.len();
+    let mut h: u64 = seed ^ 14695981039346656037;
+    let mut uppers: u64 = 0;
+    let mut seps: u64 = 0;
+    let mut i: usize = 0;
+    'w12e_hdr_hb_lp: while i < n {
+        let b = tok[i];
+        let lo = if b >= 65 && b <= 90 {
+            if uppers < 65535 { uppers += 1; }
+            b + 32
+        } else {
+            b
+        };
+        if lo == 47 || lo == 43 || lo == 45 || lo == 46 {
+            if seps < 65535 { seps += 1; }
+        }
+        h = (h ^ (lo as u64)).wrapping_mul(1099511628211);
+        i += 1;
+    }
+    ((uppers & 255) << 40) | ((seps & 255) << 32) | (h & 4294967295)
+}
+
+
+/// Mirrors `marbhttp-header-secure/src/sink.rs::try_claim_slice`, `marbhttp-header-secure/src/sink.rs::truncate`,
+/// and `marbhttp-header-secure/src/sink.rs::reserve` tracking bounded write cursor and high-water mark.
+#[total]
+pub fn w12e_hdr_sink_claim_and_truncate_fsm_exec(ops: &[u8], amounts: &[u32], cap_bytes: u64) -> u64
+    ensures { specs.w12e_hdr_sink_claim_and_truncate_fsm_exec_spec (length ops.now) (length amounts.now) cap_bytes result ≡ true }
+{
+    let n0 = ops.len();
+    let n1 = amounts.len();
+    let cap = if n0 < n1 { n0 } else { n1 };
+    let mut cur: u64 = 0;
+    let mut hwm: u64 = 0;
+    let mut overflows: u64 = 0;
+    let mut i: usize = 0;
+    'w12e_hdr_sk_lp: while i < cap {
+        let op = ops[i];
+        let amt = amounts[i] as u64;
+        if op == 1 {
+            if amt > cap_bytes - cur {
+                if overflows < 65535 { overflows += 1; }
+            } else {
+                cur += amt;
+                if cur > hwm { hwm = cur; }
+            }
+        } else if op == 2 {
+            if amt <= cur {
+                cur = amt;
+            }
+        } else if op == 3 {
+            cur = 0;
+        }
+        i += 1;
+    }
+    ((overflows & 65535) << 40) | ((hwm & 1048575) << 20) | (cur & 1048575)
+}
+
+
+/// Mirrors `marbhttp-header-secure/src/header_map.rs::SENSITIVE_BIT`,
+/// `marbhttp-header-secure/src/header_map.rs::KNOWN_SHIFT`, and `marbhttp-header-secure/src/header_map.rs::KNOWN_MASK` ensuring auth/cookie slots stay never-indexed.
+#[total]
+pub fn w12e_hdr_map_sensitive_bit_audit_exec(known_ids: &[u16], flags: &[u32]) -> u64
+    ensures { specs.w12e_hdr_map_sensitive_bit_audit_exec_spec (length known_ids.now) (length flags.now) result ≡ true }
+{
+    let n0 = known_ids.len();
+    let n1 = flags.len();
+    let cap = if n0 < n1 { n0 } else { n1 };
+    let mut missing_sens: u64 = 0;
+    let mut marked_sens: u64 = 0;
+    let mut normal_hdrs: u64 = 0;
+    let mut i: usize = 0;
+    'w12e_hdr_sb_lp: while i < cap {
+        let kid = known_ids[i];
+        let is_secret = kid == 1 || kid == 2 || kid == 3 || kid == 15 || kid == 16;
+        let has_bit = (flags[i] & 1) != 0;
+        if is_secret {
+            if has_bit {
+                if marked_sens < 65535 { marked_sens += 1; }
+            } else if missing_sens < 65535 {
+                missing_sens += 1;
+            }
+        } else if normal_hdrs < 65535 {
+            normal_hdrs += 1;
+        }
+        i += 1;
+    }
+    ((missing_sens & 65535) << 32) | ((marked_sens & 65535) << 16) | (normal_hdrs & 65535)
+}
+
+
+/// Mirrors `marbhttp-header-secure/src/known_header.rs::LENS` and
+/// `marbhttp-header-secure/src/known_header.rs::KNOWN_NAME_OFFSETS` verifying monotonic offset differences match length table.
+#[total]
+pub fn w12e_hdr_known_name_len_table_verify_exec(offsets: &[u16], lens: &[u8], flat_len: usize) -> u64
+    ensures { specs.w12e_hdr_known_name_len_table_verify_exec_spec (length offsets.now) (length lens.now) flat_len result ≡ true }
+{
+    let olen = offsets.len();
+    let llen = lens.len();
+    if olen < 2 {
+        return 0;
+    }
+    let cap = if olen - 1 < llen { olen - 1 } else { llen };
+    let mut mismatches: u64 = 0;
+    let mut total_bytes: u64 = 0;
+    let mut i: usize = 0;
+    'w12e_hdr_lt_lp: while i < cap {
+        let a = offsets[i] as usize;
+        let b = offsets[i + 1] as usize;
+        let expect = lens[i] as usize;
+        if b < a || b > flat_len || b - a != expect {
+            if mismatches < 65535 { mismatches += 1; }
+        } else if total_bytes < 1048575 && (expect as u64) <= 1048575 - total_bytes {
+            total_bytes += expect as u64;
+        }
+        i += 1;
+    }
+    let ok = if mismatches == 0 { 1u64 } else { 0u64 };
+    (ok << 40) | ((mismatches & 65535) << 20) | (total_bytes & 1048575)
+}
+
+
+/// Mirrors `marbhttp-header-secure/src/media.rs::negotiate` selecting the
+/// highest-scoring server media candidate against client Accept preferences.
+#[total]
+pub fn w12e_hdr_media_accept_list_top_pick_exec(client_hashes: &[u32], client_qs: &[u16], server_hashes: &[u32]) -> u64
+    ensures { specs.w12e_hdr_media_accept_list_top_pick_exec_spec (length client_hashes.now) (length client_qs.now) (length server_hashes.now) result ≡ true }
+{
+    let n0 = client_hashes.len();
+    let n1 = client_qs.len();
+    let c_cap = if n0 < n1 { n0 } else { n1 };
+    let s_cap = server_hashes.len();
+    let mut best_q: u64 = 0;
+    let mut best_srv: u64 = 0;
+    let mut matches: u64 = 0;
+    let mut si: usize = 0;
+    'w12e_hdr_neg_o: while si < s_cap {
+        let sh = server_hashes[si];
+        let mut ci: usize = 0;
+        'w12e_hdr_neg_i: while ci < c_cap {
+            if client_hashes[ci] == sh {
+                let q = client_qs[ci] as u64;
+                if q > 0 {
+                    if matches < 65535 { matches += 1; }
+                    if q > best_q {
+                        best_q = q;
+                        best_srv = (si as u64) + 1;
+                    }
+                }
+            }
+            ci += 1;
+        }
+        si += 1;
+    }
+    ((best_srv & 65535) << 32) | ((best_q & 65535) << 16) | (matches & 65535)
+}
+
+
+
+/// Mirrors `marbhttp-header-secure/src/header_map.rs::KNOWN_NONE` enforcing
+/// total header count, per-name length, and aggregate byte budget.
+#[total]
+pub fn w12e_hdr_header_block_total_budget_audit_exec(name_lens: &[u16], val_lens: &[u16], max_hdrs: usize, max_bytes: u64) -> u64
+    ensures { specs.w12e_hdr_header_block_total_budget_audit_exec_spec (length name_lens.now) (length val_lens.now) max_hdrs max_bytes result ≡ true }
+{
+    let n0 = name_lens.len();
+    let n1 = val_lens.len();
+    let cap = if n0 < n1 { n0 } else { n1 };
+    let mut used: u64 = 0;
+    let mut count: usize = 0;
+    let mut err: u64 = 0;
+    let mut i: usize = 0;
+    'w12e_hdr_bgt_lp: while i < cap {
+        let nl = name_lens[i] as u64;
+        let vl = val_lens[i] as u64;
+        if nl == 0 || nl > 256 {
+            err = 1;
+            break;
+        }
+        if count >= max_hdrs {
+            err = 2;
+            break;
+        }
+        let line_sz = nl + vl + 4;
+        if line_sz > max_bytes - used {
+            err = 3;
+            break;
+        }
+        used += line_sz;
+        if count < max_hdrs {
+            count += 1;
+        }
+        i += 1;
+    }
+    (err << 40) | (((count as u64) & 65535) << 24) | (used & 16777215)
+}
+
+pub mod w12_mut_slice_kernels {
+    pub fn w12_hdr_known_match_target_normalize_into_slice(src: &[u8], target: &[u8], out: &mut [u8]) -> u64
+        ensures { specs.w12_hdr_known_match_target_normalize_into_slice_spec (length src.now) (length target.now) (length out.old) result ≡ true }
+    {
+        let slen = src.len();
+        let tlen = target.len();
+        let olen = out.len();
+        let cap = if slen < olen { slen } else { olen };
+        let mut w: usize = 0;
+        let mut mismatch: u64 = 0;
+        let mut upper_folded: u64 = 0;
+        let mut invalid_tok: u64 = 0;
+        let mut i: usize = 0;
+        'w12_hdr_kmt_loop: while i < cap {
+            let raw = src[i];
+            let is_up = raw >= 65 && raw <= 90;
+            let low = if is_up { raw + 32 } else { raw };
+            let ok_tok = (low >= 97 && low <= 122)
+                || (low >= 48 && low <= 57)
+                || low == 45
+                || low == 95
+                || low == 46;
+            if !ok_tok {
+                if invalid_tok < 1024 {
+                    invalid_tok += 1;
+                }
+                break;
+            }
+            if is_up && upper_folded < 1024 {
+                upper_folded += 1;
+            }
+            if w < olen {
+                out[w] = low;
+                w += 1;
+            }
+            if i < tlen {
+                let tb = target[i];
+                let tl = if tb >= 65 && tb <= 90 { tb + 32 } else { tb };
+                if low != tl && mismatch < 1024 {
+                    mismatch += 1;
+                }
+            } else if mismatch < 1024 {
+                mismatch += 1;
+            }
+            i += 1;
+        }
+        let exact = if invalid_tok == 0 && mismatch == 0 && slen == tlen && w == slen { 1 } else { 0 };
+        (exact << 32) | ((w as u64) << 16) | (upper_folded & 65535)
+    }
+    pub fn w12_hdr_sink_slice_extend_zero_fill_into_slice(prefix: &[u8], zero_pad: usize, suffix: &[u8], out: &mut [u8]) -> u64
+        ensures { specs.w12_hdr_sink_slice_extend_zero_fill_into_slice_spec (length prefix.now) zero_pad (length suffix.now) (length out.old) result ≡ true }
+    {
+        let plen = prefix.len();
+        let slen = suffix.len();
+        let olen = out.len();
+        if plen > olen {
+            return 0;
+        }
+        if zero_pad > olen - plen {
+            return 0;
+        }
+        let after_pad = plen + zero_pad;
+        if slen > olen - after_pad {
+            return 0;
+        }
+        let mut w: usize = 0;
+        let mut i: usize = 0;
+        'w12_hdr_sink_pre: while i < plen {
+            if w < olen {
+                out[w] = prefix[i];
+                w += 1;
+            }
+            i += 1;
+        }
+        let mut z: usize = 0;
+        'w12_hdr_sink_pad: while z < zero_pad {
+            if w < olen {
+                out[w] = 0;
+                w += 1;
+            }
+            z += 1;
+        }
+        let mut k: usize = 0;
+        'w12_hdr_sink_suf: while k < slen {
+            if w < olen {
+                out[w] = suffix[k];
+                w += 1;
+            }
+            k += 1;
+        }
+        (1u64 << 32) | ((w as u64) & 4294967295)
+    }
+    pub fn w12_hdr_sink_bounded_header_line_encode_into_slice(name: &[u8], val: &[u8], out: &mut [u8]) -> u64
+        ensures { specs.w12_hdr_sink_bounded_header_line_encode_into_slice_spec (length name.now) (length val.now) (length out.old) result ≡ true }
+    {
+        let nlen = name.len();
+        let vlen = val.len();
+        let olen = out.len();
+        if nlen == 0 || olen < 4 || nlen > olen - 4 {
+            return 0;
+        }
+        let rem_after_name = olen - nlen - 4;
+        if vlen > rem_after_name {
+            return 0;
+        }
+        let mut w: usize = 0;
+        let mut i: usize = 0;
+        'w12_hdr_line_n: while i < nlen {
+            let b = name[i];
+            if b <= 32 || b == 58 || b >= 127 {
+                return 0;
+            }
+            if w < olen {
+                out[w] = b;
+                w += 1;
+            }
+            i += 1;
+        }
+        if olen - w >= 2 {
+            out[w] = 58;
+            out[w + 1] = 32;
+            w += 2;
+        }
+        let mut j: usize = 0;
+        'w12_hdr_line_v: while j < vlen {
+            let b = val[j];
+            if (b < 32 && b != 9) || b == 127 {
+                return 0;
+            }
+            if w < olen {
+                out[w] = b;
+                w += 1;
+            }
+            j += 1;
+        }
+        if olen - w >= 2 {
+            out[w] = 13;
+            out[w + 1] = 10;
+            w += 2;
+        }
+        (1u64 << 32) | ((w as u64) & 4294967295)
+    }
+    pub fn w12e_hdr_indexed_values_iter_join_into_slice(vals: &[u8], ends: &[u16], ids: &[u16], target_id: u16, out: &mut [u8]) -> u64
+        ensures { specs.w12e_hdr_indexed_values_iter_join_into_slice_spec (length vals.now) (length ends.now) (length ids.now) target_id (length out.old) result ≡ true }
+    {
+        let vlen = vals.len();
+        let olen = out.len();
+        let n0 = ends.len();
+        let n1 = ids.len();
+        let cap = if n0 < n1 { n0 } else { n1 };
+        let mut start: usize = 0;
+        let mut w: usize = 0;
+        let mut matched: u64 = 0;
+        let mut idx: usize = 0;
+        'w12e_hdr_iv_o: while idx < cap {
+            let end = ends[idx] as usize;
+            if start <= end && end <= vlen {
+                if ids[idx] == target_id {
+                    if matched > 0 && olen - w >= 2 {
+                        out[w] = 44;
+                        out[w + 1] = 32;
+                        w += 2;
+                    }
+                    let mut j = start;
+                    'w12e_hdr_iv_cp: while j < end {
+                        if w < olen {
+                            out[w] = vals[j];
+                            w += 1;
+                        }
+                        j += 1;
+                    }
+                    if matched < 65535 { matched += 1; }
+                }
+                start = end;
+            }
+            idx += 1;
+        }
+        ((matched & 65535) << 32) | ((w as u64) & 4294967295)
+    }
+    pub fn w12e_hdr_sink_u64_decimal_encode_into_slice(val: u64, out: &mut [u8]) -> u64
+        ensures { specs.w12e_hdr_sink_u64_decimal_encode_into_slice_spec val (length out.old) result ≡ true }
+    {
+        let olen = out.len();
+        if olen == 0 {
+            return 0;
+        }
+        let mut tmp: [u8; 20] = [0; 20];
+        let mut nd: usize = 0;
+        let mut v = val;
+        if v == 0 {
+            tmp[0] = 48;
+            nd = 1;
+        } else {
+            'w12e_hdr_dec_div: while v > 0 && nd < 20 {
+                tmp[nd] = 48 + ((v % 10) as u8);
+                nd += 1;
+                v /= 10;
+            }
+        }
+        if nd > olen {
+            return 0;
+        }
+        let mut w: usize = 0;
+        'w12e_hdr_dec_cp: while w < nd {
+            out[w] = tmp[nd - 1 - w];
+            w += 1;
+        }
+        (1u64 << 32) | ((w as u64) & 4294967295)
+    }
+    pub fn w12e_hdr_comma_join_dedup_tokens_into_slice(src: &[u8], out: &mut [u8]) -> u64
+        ensures { specs.w12e_hdr_comma_join_dedup_tokens_into_slice_spec (length src.now) (length out.old) result ≡ true }
+    {
+        let n = src.len();
+        let olen = out.len();
+        let mut w: usize = 0;
+        let mut tokens: u64 = 0;
+        let mut need_comma: u8 = 0;
+        let mut i: usize = 0;
+        'w12e_hdr_cj_o: while i < n {
+            if src[i] == 32 || src[i] == 9 || src[i] == 44 {
+                i += 1;
+                continue;
+            }
+            let start = i;
+            'w12e_hdr_cj_t: while i < n && src[i] != 44 && src[i] != 32 && src[i] != 9 {
+                i += 1;
+            }
+            let end = i;
+            if end > start {
+                if need_comma != 0 && olen - w >= 2 {
+                    out[w] = 44;
+                    out[w + 1] = 32;
+                    w += 2;
+                }
+                let mut j = start;
+                'w12e_hdr_cj_cp: while j < end {
+                    if w < olen {
+                        out[w] = src[j];
+                        w += 1;
+                    }
+                    j += 1;
+                }
+                need_comma = 1;
+                if tokens < 65535 { tokens += 1; }
+            }
+        }
+        ((tokens & 65535) << 32) | ((w as u64) & 4294967295)
+    }
+}

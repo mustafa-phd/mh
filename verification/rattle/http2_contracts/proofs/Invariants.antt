@@ -1,5 +1,46 @@
 from RattleGenerated.Prelude use ThisTarget
 mod invariants ⦃this_target : ThisTarget⦄ where
+from Rattle.http2_contracts.crate.given use
+    w12g_h2_stream_state_transition_fsm_exec-given,
+    w12g_h2_continuation_stream_lock_audit_exec-given,
+    w12g_h2_goaway_frame_encode_v2_into_slice-given,
+    w12g_h2_rst_stream_frame_encode_into_slice-given,
+    w12g_h2_window_update_frame_encode_into_slice-given,
+    w12g_h2_empty_frame_flood_guard_exec-given,
+    w12g_h2_ping_flood_budget_guard_exec-given,
+    w12g_h2_settings_initial_window_delta_adjust_exec-given,
+    w12g_h2_push_promise_disable_audit_exec-given,
+    w12g_h2_content_length_vs_data_sum_exec-given,
+    w12g_h2_frame_stream_zero_rule_audit_exec-given,
+    w12g_h2_h2c_upgrade_settings_b64url_decode_exec-given,
+    w12g_h2_alt_svc_frame_payload_parse_exec-given,
+    w12g_h2_origin_frame_entries_parse_exec-given
+from Rattle.http2_contracts.crate.given use
+    w12_h2_settings_frame_payload_decode_exec-given,
+    w12_h2_settings_frame_encode_into_slice-given,
+    w12_h2_window_update_delta_ledger_exec-given,
+    w12_h2_ping_frame_echo_into_slice-given,
+    w12_h2_rst_stream_rapid_reset_guard_exec-given,
+    w12_h2_data_frame_padding_strip_exec-given,
+    w12_h2_stream_id_monotonic_parity_audit_exec-given,
+    w12_h2_preface_client_magic_verify_exec-given,
+    w12_h2_frame_header_9byte_encode_into_slice-given,
+    w12_h2_priority_update_frame_parse_exec-given,
+    w12_h2_header_list_size_accounting_exec-given,
+    w12_h2_flow_control_send_quota_split_exec-given
+
+from Rattle.http2_contracts.crate.given use
+    w12_h2_frame_header_and_payload_encode_into-given,
+    w12_h2_settings_frame_encode_into-given,
+    w12_h2_settings_frame_apply_decode_kernel-given,
+    w12_h2_stream_rfc9113_lifecycle_fsm_kernel-given,
+    w12_h2_conn_and_stream_flow_control_ledger_kernel-given,
+    w12_h2_goaway_frame_encode_into-given,
+    w12_h2_header_continuation_sequence_fsm_kernel-given,
+    w12_h2_bdp_autotune_window_fsm_kernel-given,
+    w12_h2_rfc9218_urgency_bucket_scheduler_kernel-given
+
+from Rattle.http2_contracts.crate.given use w12_f10_batch_compat_core-given, w12_f10_cache_compat_core-given, w12_f10_window_compat_core-given
 
 from Rattle.http2_contracts.crate.given use
     h2_settings_6byte_pairs_parse_kernel-given, h2_frame_headers_batch_walk_kernel-given,
@@ -853,4 +894,236 @@ abbrev pub h2_client_preface_verify_kernel {𝓁} : h2_client_preface_verify_ker
 h2_client_preface_verify_kernel = record {
   h2prf_cmp = λ now. now.i ≤ 24;
   h2prf_cmp-measure = λ now. 24 - now.i;
+}
+
+abbrev pub w12_f10_batch_compat_core {𝓁} : w12_f10_batch_compat_core-given {𝓁, _}
+w12_f10_batch_compat_core = record {
+  w12_batch = λ now. (now.i ≤ length now.ops.now) × (now.used ≤ now.max_bytes) × (now.items ≤ now.max_items);
+  w12_batch-measure = λ now. length now.ops - now.i;
+}
+
+abbrev pub w12_f10_cache_compat_core {𝓁} : w12_f10_cache_compat_core-given {𝓁, _}
+w12_f10_cache_compat_core = record {
+  w12_cache = λ now. (now.i ≤ length now.ops.now) × (now.limit_bytes ≤ now.max_bytes) × (now.bytes ≤ now.limit_bytes) × (now.entries ≤ now.max_entries);
+  w12_cache-measure = λ now. length now.ops - now.i;
+}
+
+abbrev pub w12_f10_window_compat_core {𝓁} : w12_f10_window_compat_core-given {𝓁, _}
+w12_f10_window_compat_core = record {
+  w12_win = λ now. (now.i ≤ length now.ops.now) × (now.win ≤ now.max_window) × (now.items ≤ now.max_items);
+  w12_win-measure = λ now. length now.ops - now.i;
+}
+
+abbrev pub w12_h2_frame_header_and_payload_encode_into {𝓁} : w12_h2_frame_header_and_payload_encode_into-given {𝓁, _}
+w12_h2_frame_header_and_payload_encode_into = record {
+  w12_h2fh_cp = λ now. (now.i ≤ length now.payload.now) × (now.pos ≤ length now.out.old);
+  w12_h2fh_cp-measure = λ now. length now.payload - now.i;
+}
+
+abbrev pub w12_h2_settings_frame_encode_into {𝓁} : w12_h2_settings_frame_encode_into-given {𝓁, _}
+w12_h2_settings_frame_encode_into = record {
+  w12_h2se_lp = λ now. (now.i ≤ length now.ids.now) × (now.pos ≤ length now.out.old);
+  w12_h2se_lp-measure = λ now. length now.ids - now.i;
+}
+
+abbrev pub w12_h2_settings_frame_apply_decode_kernel {𝓁} : w12_h2_settings_frame_apply_decode_kernel-given {𝓁, _}
+w12_h2_settings_frame_apply_decode_kernel = record {
+  w12_h2sd_lp = λ now. now.pos ≤ length now.payload.now;
+  w12_h2sd_lp-measure = λ now. length now.payload - now.pos;
+}
+
+abbrev pub w12_h2_stream_rfc9113_lifecycle_fsm_kernel {𝓁} : w12_h2_stream_rfc9113_lifecycle_fsm_kernel-given {𝓁, _}
+w12_h2_stream_rfc9113_lifecycle_fsm_kernel = record {
+  w12_h2sf_lp = λ now. (now.i ≤ length now.events.now) × (now.state ≤ 6);
+  w12_h2sf_lp-measure = λ now. length now.events - now.i;
+}
+
+abbrev pub w12_h2_conn_and_stream_flow_control_ledger_kernel {𝓁} : w12_h2_conn_and_stream_flow_control_ledger_kernel-given {𝓁, _}
+w12_h2_conn_and_stream_flow_control_ledger_kernel = record {
+  w12_h2fc_lp = λ now. (now.i ≤ length now.ops.now) × (now.conn_win ≤ 2147483647) × (now.stream_win ≤ 2147483647);
+  w12_h2fc_lp-measure = λ now. length now.ops - now.i;
+}
+
+abbrev pub w12_h2_goaway_frame_encode_into {𝓁} : w12_h2_goaway_frame_encode_into-given {𝓁, _}
+w12_h2_goaway_frame_encode_into = record {
+  w12_h2go_cp = λ now. (now.i ≤ length now.debug.now) × (now.pos ≤ length now.out.old);
+  w12_h2go_cp-measure = λ now. length now.debug - now.i;
+}
+
+abbrev pub w12_h2_header_continuation_sequence_fsm_kernel {𝓁} : w12_h2_header_continuation_sequence_fsm_kernel-given {𝓁, _}
+w12_h2_header_continuation_sequence_fsm_kernel = record {
+  w12_h2cs_lp = λ now. (now.i ≤ length now.ftypes.now) × (now.blocks ≤ length now.ftypes.now);
+  w12_h2cs_lp-measure = λ now. length now.ftypes - now.i;
+}
+
+abbrev pub w12_h2_bdp_autotune_window_fsm_kernel {𝓁} : w12_h2_bdp_autotune_window_fsm_kernel-given {𝓁, _}
+w12_h2_bdp_autotune_window_fsm_kernel = record {
+  w12_h2bd_lp = λ now. (now.i ≤ length now.bytes_acked.now) × (now.target_win ≤ now.max_win);
+  w12_h2bd_lp-measure = λ now. length now.bytes_acked - now.i;
+}
+
+abbrev pub w12_h2_rfc9218_urgency_bucket_scheduler_kernel {𝓁} : w12_h2_rfc9218_urgency_bucket_scheduler_kernel-given {𝓁, _}
+w12_h2_rfc9218_urgency_bucket_scheduler_kernel = record {
+  w12_h2ps_o = λ now. now.u ≤ 8;
+  w12_h2ps_o-measure = λ now. 8 - now.u;
+  w12_h2ps_i = λ now. (now.i ≤ length now.urgencies.now) × (now.dispatches ≤ length now.urgencies.now);
+  w12_h2ps_i-measure = λ now. length now.urgencies - now.i;
+}
+
+
+abbrev pub w12_h2_settings_frame_payload_decode_exec {𝓁} : w12_h2_settings_frame_payload_decode_exec-given {𝓁, _}
+w12_h2_settings_frame_payload_decode_exec = record {
+  w12_h2_set_lp = λ now. (now.i ≤ now.n) × (now.count ≤ 65535);
+  w12_h2_set_lp-measure = λ now. now.n - now.i;
+}
+
+abbrev pub w12_h2_settings_frame_encode_into_slice {𝓁} : w12_h2_settings_frame_encode_into_slice-given {𝓁, _}
+w12_h2_settings_frame_encode_into_slice = record {
+  w12_h2_se_lp = λ now. (now.i ≤ now.cap) × (now.w ≤ now.olen);
+  w12_h2_se_lp-measure = λ now. now.cap - now.i;
+}
+
+abbrev pub w12_h2_window_update_delta_ledger_exec {𝓁} : w12_h2_window_update_delta_ledger_exec-given {𝓁, _}
+w12_h2_window_update_delta_ledger_exec = record {
+  w12_h2_wu_lp = λ now. (now.i ≤ now.n) × (now.win ≤ 2147483647) × (now.applied ≤ 65535);
+  w12_h2_wu_lp-measure = λ now. now.n - now.i;
+}
+
+abbrev pub w12_h2_ping_frame_echo_into_slice {𝓁} : w12_h2_ping_frame_echo_into_slice-given {𝓁, _}
+w12_h2_ping_frame_echo_into_slice = record {
+  w12_h2_pg_cp = λ now. now.i ≤ 8;
+  w12_h2_pg_cp-measure = λ now. 8 - now.i;
+}
+
+abbrev pub w12_h2_rst_stream_rapid_reset_guard_exec {𝓁} : w12_h2_rst_stream_rapid_reset_guard_exec-given {𝓁, _}
+w12_h2_rst_stream_rapid_reset_guard_exec = record {
+  w12_h2_rr_lp = λ now. (now.i ≤ now.n) × (now.total_rst ≤ now.max_resets) × (now.cur_burst ≤ now.max_burst);
+  w12_h2_rr_lp-measure = λ now. now.n - now.i;
+}
+
+abbrev pub w12_h2_data_frame_padding_strip_exec {𝓁} : w12_h2_data_frame_padding_strip_exec-given {𝓁, _}
+w12_h2_data_frame_padding_strip_exec = record {
+  w12_h2_dp_lp = λ now. (now.i ≤ now.cap) × (now.data_bytes ≤ 1099511627775) × (now.padded_cnt ≤ 65535);
+  w12_h2_dp_lp-measure = λ now. now.cap - now.i;
+}
+
+abbrev pub w12_h2_stream_id_monotonic_parity_audit_exec {𝓁} : w12_h2_stream_id_monotonic_parity_audit_exec-given {𝓁, _}
+w12_h2_stream_id_monotonic_parity_audit_exec = record {
+  w12_h2_sid_lp = λ now. (now.i ≤ now.n) × (now.opened ≤ now.max_concurrent);
+  w12_h2_sid_lp-measure = λ now. now.n - now.i;
+}
+
+abbrev pub w12_h2_preface_client_magic_verify_exec {𝓁} : w12_h2_preface_client_magic_verify_exec-given {𝓁, _}
+w12_h2_preface_client_magic_verify_exec = record {
+  w12_h2_mag_lp = λ now. (now.i ≤ 24) × (now.matched ≤ 24);
+  w12_h2_mag_lp-measure = λ now. 24 - now.i;
+}
+
+abbrev pub w12_h2_frame_header_9byte_encode_into_slice {𝓁} : w12_h2_frame_header_9byte_encode_into_slice-given {𝓁, _}
+w12_h2_frame_header_9byte_encode_into_slice = record {
+  w12_h2_fh_cp = λ now. (now.i ≤ now.plen) × (now.w ≤ now.olen);
+  w12_h2_fh_cp-measure = λ now. now.plen - now.i;
+}
+
+abbrev pub w12_h2_priority_update_frame_parse_exec {𝓁} : w12_h2_priority_update_frame_parse_exec-given {𝓁, _}
+w12_h2_priority_update_frame_parse_exec = record {
+  w12_h2_pu_lp = λ now. now.i ≤ now.n;
+  w12_h2_pu_lp-measure = λ now. now.n - now.i;
+}
+
+abbrev pub w12_h2_header_list_size_accounting_exec {𝓁} : w12_h2_header_list_size_accounting_exec-given {𝓁, _}
+w12_h2_header_list_size_accounting_exec = record {
+  w12_h2_hls_lp = λ now. (now.i ≤ now.cap) × (now.total ≤ now.max_list_size) × (now.accepted ≤ 65535);
+  w12_h2_hls_lp-measure = λ now. now.cap - now.i;
+}
+
+abbrev pub w12_h2_flow_control_send_quota_split_exec {𝓁} : w12_h2_flow_control_send_quota_split_exec-given {𝓁, _}
+w12_h2_flow_control_send_quota_split_exec = record {
+  w12_h2_fc_lp = λ now. (now.i ≤ now.cap) × (now.blocked ≤ 65535) × (now.sent_total ≤ 1099511627775);
+  w12_h2_fc_lp-measure = λ now. now.cap - now.i;
+}
+
+
+abbrev pub w12g_h2_stream_state_transition_fsm_exec {𝓁} : w12g_h2_stream_state_transition_fsm_exec-given {𝓁, _}
+w12g_h2_stream_state_transition_fsm_exec = record {
+  w12g_h2_fsm = λ now. (now.i ≤ now.n) × (now.transitions ≤ 65535);
+  w12g_h2_fsm-measure = λ now. now.n - now.i;
+}
+
+abbrev pub w12g_h2_continuation_stream_lock_audit_exec {𝓁} : w12g_h2_continuation_stream_lock_audit_exec-given {𝓁, _}
+w12g_h2_continuation_stream_lock_audit_exec = record {
+  w12g_h2_cont = λ now. (now.i ≤ now.cap) × (now.blocks_done ≤ 65535);
+  w12g_h2_cont-measure = λ now. now.cap - now.i;
+}
+
+abbrev pub w12g_h2_goaway_frame_encode_v2_into_slice {𝓁} : w12g_h2_goaway_frame_encode_v2_into_slice-given {𝓁, _}
+w12g_h2_goaway_frame_encode_v2_into_slice = record {
+  w12g_h2_ga = λ now. (now.i ≤ now.dlen) × (now.w ≤ now.olen);
+  w12g_h2_ga-measure = λ now. now.dlen - now.i;
+}
+
+abbrev pub w12g_h2_rst_stream_frame_encode_into_slice {𝓁} : w12g_h2_rst_stream_frame_encode_into_slice-given {𝓁, _}
+w12g_h2_rst_stream_frame_encode_into_slice = record {
+  w12g_h2_rs = λ now. now.i ≤ 13;
+  w12g_h2_rs-measure = λ now. 13 - now.i;
+}
+
+abbrev pub w12g_h2_window_update_frame_encode_into_slice {𝓁} : w12g_h2_window_update_frame_encode_into_slice-given {𝓁, _}
+w12g_h2_window_update_frame_encode_into_slice = record {
+  w12g_h2_wu = λ now. now.i ≤ 13;
+  w12g_h2_wu-measure = λ now. 13 - now.i;
+}
+
+abbrev pub w12g_h2_empty_frame_flood_guard_exec {𝓁} : w12g_h2_empty_frame_flood_guard_exec-given {𝓁, _}
+w12g_h2_empty_frame_flood_guard_exec = record {
+  w12g_h2_ef = λ now. (now.i ≤ now.cap) × (now.run ≤ now.max_empty_run) × (now.peak ≤ now.max_empty_run);
+  w12g_h2_ef-measure = λ now. now.cap - now.i;
+}
+
+abbrev pub w12g_h2_ping_flood_budget_guard_exec {𝓁} : w12g_h2_ping_flood_budget_guard_exec-given {𝓁, _}
+w12g_h2_ping_flood_budget_guard_exec = record {
+  w12g_h2_pf = λ now. (now.i ≤ now.n) × (now.pending ≤ now.max_pending) × (now.peak ≤ now.max_pending);
+  w12g_h2_pf-measure = λ now. now.n - now.i;
+}
+
+abbrev pub w12g_h2_settings_initial_window_delta_adjust_exec {𝓁} : w12g_h2_settings_initial_window_delta_adjust_exec-given {𝓁, _}
+w12g_h2_settings_initial_window_delta_adjust_exec = record {
+  w12g_h2_iw = λ now. (now.i ≤ now.n) × (now.overflow_cnt ≤ 65535) × (now.neg_cnt ≤ 65535) × (now.pos_cnt ≤ 65535);
+  w12g_h2_iw-measure = λ now. now.n - now.i;
+}
+
+abbrev pub w12g_h2_push_promise_disable_audit_exec {𝓁} : w12g_h2_push_promise_disable_audit_exec-given {𝓁, _}
+w12g_h2_push_promise_disable_audit_exec = record {
+  w12g_h2_pp = λ now. (now.i ≤ now.n) × (now.push_seen ≤ 65535) × (now.other_cnt ≤ 65535);
+  w12g_h2_pp-measure = λ now. now.n - now.i;
+}
+
+abbrev pub w12g_h2_content_length_vs_data_sum_exec {𝓁} : w12g_h2_content_length_vs_data_sum_exec-given {𝓁, _}
+w12g_h2_content_length_vs_data_sum_exec = record {
+  w12g_h2_cl = λ now. (now.i ≤ now.n) × (now.sum ≤ now.declared_cl);
+  w12g_h2_cl-measure = λ now. now.n - now.i;
+}
+
+abbrev pub w12g_h2_frame_stream_zero_rule_audit_exec {𝓁} : w12g_h2_frame_stream_zero_rule_audit_exec-given {𝓁, _}
+w12g_h2_frame_stream_zero_rule_audit_exec = record {
+  w12g_h2_s0 = λ now. (now.i ≤ now.cap) × (now.ok_cnt ≤ 65535) × (now.err_cnt ≤ 65535);
+  w12g_h2_s0-measure = λ now. now.cap - now.i;
+}
+
+abbrev pub w12g_h2_h2c_upgrade_settings_b64url_decode_exec {𝓁} : w12g_h2_h2c_upgrade_settings_b64url_decode_exec-given {𝓁, _}
+w12g_h2_h2c_upgrade_settings_b64url_decode_exec = record {
+  w12g_h2_b64 = λ now. now.i ≤ now.n;
+  w12g_h2_b64-measure = λ now. now.n - now.i;
+}
+
+abbrev pub w12g_h2_alt_svc_frame_payload_parse_exec {𝓁} : w12g_h2_alt_svc_frame_payload_parse_exec-given {𝓁, _}
+w12g_h2_alt_svc_frame_payload_parse_exec = record {
+  w12g_h2_as = λ now. now.i ≤ now.n;
+  w12g_h2_as-measure = λ now. now.n - now.i;
+}
+
+abbrev pub w12g_h2_origin_frame_entries_parse_exec {𝓁} : w12g_h2_origin_frame_entries_parse_exec-given {𝓁, _}
+w12g_h2_origin_frame_entries_parse_exec = record {
+  w12g_h2_or = λ now. (now.pos ≤ now.n) × (now.origins ≤ now.max_origins);
+  w12g_h2_or-measure = λ now. (now.n - now.pos) + (now.max_origins - now.origins);
 }
