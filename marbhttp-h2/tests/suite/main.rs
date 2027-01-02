@@ -8,6 +8,7 @@ mod hardening_and_rfc;
 mod hpack;
 mod lifecycle;
 mod parity;
+mod perf_and_async_parity;
 mod sched;
 mod server_push;
 #[cfg(feature = "tokio-async")]

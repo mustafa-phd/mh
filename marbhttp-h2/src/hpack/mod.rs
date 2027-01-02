@@ -11,12 +11,12 @@
 mod decode;
 mod encode;
 mod table;
-pub(crate) use self::decode::HpackStreamState;
 pub use self::{
     decode::HpackDecoder,
     encode::HpackEncoder,
     table::{DynamicTable, HeaderBlockScratch},
 };
+pub(crate) use self::{decode::HpackStreamState, encode::EncHit};
 use crate::error::H2Error;
 use alloc::vec::Vec;
 pub use marbhttp_header_secure::binary_http::IndexingMode;
@@ -189,7 +189,7 @@ pub(super) const fn static_span_header(m: u32) -> SpanHeader {
 }
 pub(super) const BLOCK_HDR_MAX: usize = 64;
 pub(super) const CACHE_SETS: usize = 8;
-pub(super) const CACHE_SLOTS: usize = CACHE_SETS * 4;
+pub(crate) const CACHE_SLOTS: usize = CACHE_SETS * 4;
 pub(super) const CACHE_RECENT_LEN: usize = 64;
 /// Decodes an RFC 7541 §5.1 variable-length integer with `prefix_bits` in `1..=8`, returning `(value, bytes_consumed)`.
 #[inline]
