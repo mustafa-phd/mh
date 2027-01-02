@@ -2225,7 +2225,7 @@ async fn p1_p2_pool_singleflight_select_target_goaway_and_cancel() {
     };
     use tokio::sync::Notify;
 
-    let pcfg = PoolConfig { max_active_per_origin: 1, ..Default::default() };
+    let pcfg = PoolConfig::new().with_max_active_per_origin(1);
     let pool = Arc::new(QuinnH3ClientPool::new(pcfg, Default::default()));
     let key = PoolKey::new(b"https", b"sf.example", 443);
 

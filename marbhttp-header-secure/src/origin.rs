@@ -56,6 +56,7 @@ impl<'a> Iterator for OriginPayloadIter<'a> {
 impl core::iter::FusedIterator for OriginPayloadIter<'_> {}
 doc_err_enum! {
     /// Error returned while validating or encoding an RFC 8336 / RFC 9412 `ORIGIN` payload.
+    #[non_exhaustive]
     #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
     pub enum OriginEncodeError {
         OriginTooLong => "An individual origin byte slice exceeded the 16-bit length prefix (`u16::MAX`).", "ORIGIN entry exceeded 65535-byte 16-bit length prefix";

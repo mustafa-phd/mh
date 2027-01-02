@@ -69,11 +69,10 @@ pub mod prefixed_int {
             encode_multi_into(hi | (mask as u8), value - mask, out)
         }
     }
-    #[doc = "Encodes `value` using an RFC 7541 §5.1 / RFC 9204 §4.1.1 prefixed integer with `prefix_bits` in `1..=8` and high-bit `first_byte_prefix`."]
     #[cfg(feature = "alloc")]
-    #[inline(always)]
-    pub fn encode(value: u64, prefix_bits: u8, first_byte_prefix: u8, out: &mut Vec<u8>) {
-        let _ = encode_into(value, prefix_bits, first_byte_prefix, out);
+    crate::pub_getters! {
+        #[inline(always)] "Encodes `value` using an RFC 7541 §5.1 / RFC 9204 §4.1.1 prefixed integer with `prefix_bits` in `1..=8` and high-bit `first_byte_prefix`." =>
+            fn encode(value: u64, prefix_bits: u8, first_byte_prefix: u8, out: &mut Vec<u8>) -> () = { let _ = encode_into(value, prefix_bits, first_byte_prefix, out); };
     }
     #[doc = "Returns the encoded byte length of `value` for `prefix_bits` in `1..=8`."]
     #[inline(always)]
@@ -245,20 +244,14 @@ pub fn encode_string_prefixed<S: ByteSink + ?Sized>(input: &[u8], prefix_bits: u
     crate::ret_if!(!use_huffman && input.len() < max_1b && input.len() <= 31, write_short_literal(input, first_byte_prefix, max_1b, out));
     encode_string_prefixed_dyn(input, prefix_bits, h_bit_mask, first_byte_prefix, use_huffman, &mut crate::sink::DynSinkRef(out))
 }
-#[doc = "Encodes an RFC 7541/9204 prefixed string directly into `Vec<u8>` in a single pass."]
-#[cfg(feature = "alloc")]
-#[inline]
-pub fn encode_string_prefixed_vec(input: &[u8], prefix_bits: u8, h_bit_mask: u8, first_byte_prefix: u8, use_huffman: bool, out: &mut Vec<u8>) {
-    let _ = encode_string_prefixed(input, prefix_bits, h_bit_mask, first_byte_prefix, use_huffman, out);
-}
-#[doc = "Decodes an RFC 7541/9204 prefixed string from `buf` into `out`, enforcing `max_out_len` and returning bytes consumed."]
-#[cfg(feature = "alloc")]
-#[inline]
-pub fn decode_string_prefixed(buf: &[u8], prefix_bits: u8, h_bit_mask: u8, out: &mut Vec<u8>, max_out_len: usize) -> Result<usize, StringCodecError> {
-    decode_string_prefixed_into(buf, prefix_bits, h_bit_mask, out, max_out_len)
-}
 crate::pub_getters! {
-#[inline(always)] #[doc(hidden)] "SWAR-accelerated byte-slice equality check for equal-length slices." => fn eq_bytes_eqlen(a: &[u8], b: &[u8]) -> bool = eq_diff_eqlen::<true>(a, b) == 0;
+    #[cfg(feature = "alloc")] "Encodes an RFC 7541/9204 prefixed string directly into `Vec<u8>` in a single pass." =>
+        fn encode_string_prefixed_vec(input: &[u8], prefix_bits: u8, h_bit_mask: u8, first_byte_prefix: u8, use_huffman: bool, out: &mut Vec<u8>) -> ()
+        = { let _ = encode_string_prefixed(input, prefix_bits, h_bit_mask, first_byte_prefix, use_huffman, out); };
+    #[cfg(feature = "alloc")] "Decodes an RFC 7541/9204 prefixed string from `buf` into `out`, enforcing `max_out_len` and returning bytes consumed." =>
+        fn decode_string_prefixed(buf: &[u8], prefix_bits: u8, h_bit_mask: u8, out: &mut Vec<u8>, max_out_len: usize) -> Result<usize, StringCodecError>
+        = decode_string_prefixed_into(buf, prefix_bits, h_bit_mask, out, max_out_len);
+    #[inline(always)] #[doc(hidden)] "SWAR-accelerated byte-slice equality check for equal-length slices." => fn eq_bytes_eqlen(a: &[u8], b: &[u8]) -> bool = eq_diff_eqlen::<true>(a, b) == 0;
 }
 #[doc = "Encodes a short RFC 7541/9204 prefixed string into a fixed stack slice `buf` at `*pos`, returning `false` if it does not fit."]
 #[doc(hidden)]
@@ -304,27 +297,20 @@ pub type StageBuf = StageBufN<256>;
 #[cfg(feature = "alloc")]
 impl<const N: usize> StageBufN<N> {
     crate::pub_getters! {
-    #[inline(always)] fn new(reserve: usize) -> Self =>
-                Self { buf: crate::sink::StackSpillBuf::with_zeroed(reserve) }, "Creates a new [`StageBuf`] with `reserve` leading bytes reserved for a later prefix.";
-    #[inline(always)] is_inline(&self) -> bool => self.buf.is_inline(), "Returns `true` if the staged bytes still reside in the inline stack buffer.";
-    #[inline(always)] payload_from(&self, start: usize) -> &[u8] => &self.buf.as_slice()[start..], "Returns the staged bytes starting at `start`.";
-    }
-    #[doc = "Returns mutable access to the inline stack buffer and current write cursor if not yet spilled."]
-    #[inline(always)]
-    pub fn inline_slice_mut(&mut self) -> Option<(&mut [u8; N], usize)> {
-        self.buf.inline_slice_mut()
-    }
-    #[doc = "Appends a single byte to the staging buffer."]
-    #[inline(always)]
-    pub fn push_byte(&mut self, b: u8) {
-        let _ = self.buf.try_push(b);
+        #[inline(always)] fn new(reserve: usize) -> Self =>
+            Self { buf: crate::sink::StackSpillBuf::with_zeroed(reserve) }, "Creates a new [`StageBuf`] with `reserve` leading bytes reserved for a later prefix.";
+        #[inline(always)] is_inline(&self) -> bool => self.buf.is_inline(), "Returns `true` if the staged bytes still reside in the inline stack buffer.";
+        #[inline(always)] payload_from(&self, start: usize) -> &[u8] => &self.buf.as_slice()[start..], "Returns the staged bytes starting at `start`.";
+        #[inline(always)] "Returns mutable access to the inline stack buffer and current write cursor if not yet spilled." =>
+            fn inline_slice_mut(&mut self) -> Option<(&mut [u8; N], usize)> = self.buf.inline_slice_mut();
+        #[inline(always)] "Appends a single byte to the staging buffer." => fn push_byte(&mut self, b: u8) -> () = { let _ = self.buf.try_push(b); };
     }
     #[doc = "Appends an RFC 7541/9204 prefixed integer to the staging buffer."]
     #[inline(always)]
     pub fn push_prefixed_int(&mut self, val: u64, prefix_bits: u8, prefix: u8) {
         let max1 = (1u64 << prefix_bits) - 1;
         if val < max1 {
-            self.push_byte(prefix | (val as u8));
+            self.push_byte(prefix | (val as u8))
         } else {
             let _ = prefixed_int::encode_into(val, prefix_bits, prefix, self);
         }
@@ -582,11 +568,14 @@ pub fn copy_short_padded(dst: &mut [u8], dst_off: usize, src: &[u8], src_off: us
         copy_long_cold(&mut dst[dst_off..dst_off + len], &src[src_off..src_off + len]);
     }
 }
-#[doc = "Reads a native-endian `u64` from the start of `s`, returning `0` if `s.len() < 8`."]
-#[doc(hidden)]
-#[inline(always)]
-pub fn read_u64_ne(s: &[u8]) -> u64 {
-    s.first_chunk::<8>().map_or(0, |&b| u64::from_ne_bytes(b))
+crate::pub_getters! {
+    #[inline(always)] #[doc(hidden)] "Reads a native-endian `u64` from the start of `s`, returning `0` if `s.len() < 8`." =>
+        fn read_u64_ne(s: &[u8]) -> u64 = s.first_chunk::<8>().map_or(0, |&b| u64::from_ne_bytes(b));
+    #[inline(always)] #[doc(hidden)] "Expands a 4-bit header provenance mask into 4 16-bit lane bits at bit 0 of each lane." =>
+        const fn pack_prov(flags: u8) -> u64 = ((flags & 0x0F) as u64).wrapping_mul(0x0000_2000_4000_8001) & 0x0001_0001_0001_0001;
+    #[inline(always)] #[doc(hidden)] "Unpacks a 4x16-bit provenance word into [`crate::binary_http::ValidationProvenance`]." =>
+        const fn unpack_prov16(prov: u64) -> crate::binary_http::ValidationProvenance =
+            crate::binary_http::ValidationProvenance { valid_name: prov & 0xffff, valid_value: (prov >> 16) & 0xffff, non_forbidden: (prov >> 32) & 0xffff, valid_pchar: prov >> 48 };
 }
 #[doc = "Copies `len` bytes from `src` into `dst` in 32-byte padded strides."]
 #[doc(hidden)]
@@ -597,18 +586,6 @@ pub fn copy_padded_32(dst: &mut [u8], src: &[u8], len: usize) {
         dst[i..i + 32].copy_from_slice(&src[i..i + 32]);
         i += 32;
     }
-}
-#[doc = "Expands a 4-bit header provenance mask into 4 16-bit lane bits at bit 0 of each lane."]
-#[doc(hidden)]
-#[inline(always)]
-pub const fn pack_prov(flags: u8) -> u64 {
-    ((flags & 0x0F) as u64).wrapping_mul(0x0000_2000_4000_8001) & 0x0001_0001_0001_0001
-}
-#[doc = "Unpacks a 4x16-bit provenance word into [`crate::binary_http::ValidationProvenance`]."]
-#[doc(hidden)]
-#[inline(always)]
-pub const fn unpack_prov16(prov: u64) -> crate::binary_http::ValidationProvenance {
-    crate::binary_http::ValidationProvenance { valid_name: prov & 0xffff, valid_value: (prov >> 16) & 0xffff, non_forbidden: (prov >> 32) & 0xffff, valid_pchar: prov >> 48 }
 }
 /// Shared RFC 9000 §16 QUIC variable-length integer (`u64` up to `2^62 - 1`) codec.
 ///
@@ -716,16 +693,9 @@ pub mod capsule {
         },
     }
     impl<'a> Capsule<'a> {
-        /// Constructs a generic [`Capsule`] from a raw `(capsule_type, value)` pair.
-        #[inline(always)]
-        pub const fn from_raw(capsule_type: u64, value: &'a [u8]) -> Self {
-            if capsule_type == CAPSULE_TYPE_DATAGRAM {
-                Self::Datagram { payload: value }
-            } else {
-                Self::Unknown { capsule_type, value }
-            }
-        }
         crate::pub_getters! {
+            #[inline(always)] "Constructs a generic [`Capsule`] from a raw `(capsule_type, value)` pair." =>
+                const fn from_raw(capsule_type: u64, value: &'a [u8]) -> Self = if capsule_type == CAPSULE_TYPE_DATAGRAM { Self::Datagram { payload: value } } else { Self::Unknown { capsule_type, value } };
             #[inline(always)] const fn capsule_type(&self) -> u64 =>
                 match *self { Self::Datagram { .. } => CAPSULE_TYPE_DATAGRAM, Self::Unknown { capsule_type, .. } => capsule_type, }, "Returns the wire VarInt capsule type identifier.";
             #[inline(always)] const fn payload(&self) -> &'a [u8] =>
@@ -733,16 +703,12 @@ pub mod capsule {
             #[inline(always)] const is_unknown(&self) -> bool => matches!(self, Self::Unknown { .. }), "Returns `true` if this capsule has an unrecognized type.";
         }
     }
-    /// Decodes a single generic RFC 9297 §3.2 [`Capsule`] from `buf`, returning `(capsule, bytes_consumed)`.
-    #[inline]
-    pub fn decode_capsule(buf: &[u8], max_capsule_len: usize) -> Result<(Capsule<'_>, usize), CapsuleCodecError> {
-        let (ty, value, total) = decode_raw_capsule(buf, max_capsule_len)?;
-        Ok((Capsule::from_raw(ty, value), total))
-    }
-    #[doc = "Encodes a generic RFC 9297 §3.2 [`Capsule`] directly into any [`ByteSink`]."]
-    #[inline(always)]
-    pub fn encode_capsule<S: ByteSink + ?Sized>(capsule: &Capsule<'_>, out: &mut S) -> Result<usize, CapsuleCodecError> {
-        encode_raw_capsule_parts(capsule.capsule_type(), &[], capsule.payload(), out)
+    crate::pub_getters! {
+        "Decodes a single generic RFC 9297 §3.2 [`Capsule`] from `buf`, returning `(capsule, bytes_consumed)`." =>
+            fn decode_capsule(buf: &[u8], max_capsule_len: usize) -> Result<(Capsule<'_>, usize), CapsuleCodecError>
+            = decode_raw_capsule(buf, max_capsule_len).map(|(ty, value, total)| (Capsule::from_raw(ty, value), total));
+        #[inline(always)] "Encodes a generic RFC 9297 §3.2 [`Capsule`] directly into any [`ByteSink`]." =>
+            fn encode_capsule[S: ByteSink + ?Sized](capsule: &Capsule<'_>, out: &mut S) -> Result<usize, CapsuleCodecError> = encode_raw_capsule_parts(capsule.capsule_type(), &[], capsule.payload(), out);
     }
     doc_err_enum! { /// Error returned when framing or reassembling an RFC 9297 HTTP Capsule.
     #[non_exhaustive] #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)] pub enum CapsuleCodecError { Incomplete => "Input ended before the capsule header or payload completed.", "incomplete HTTP capsule";
@@ -796,10 +762,10 @@ pub mod capsule {
         write_atomic(out, |o| crate::sink::write_slices::<128>(o, &[&hdr[..hdr_len], prefix, payload]))?;
         Ok(total)
     }
-    #[doc = "Encodes an RFC 9297 §3.2 capsule header plus optional `prefix` and `payload` slices atomically into any [`ByteSink`]."]
-    #[inline]
-    pub fn encode_raw_capsule_parts<S: ByteSink + ?Sized>(capsule_type: u64, prefix: &[u8], payload: &[u8], out: &mut S) -> Result<usize, CapsuleCodecError> {
-        encode_raw_capsule_parts_dyn(capsule_type, prefix, payload, &mut crate::sink::DynSinkRef(out))
+    crate::pub_getters! {
+        "Encodes an RFC 9297 §3.2 capsule header plus optional `prefix` and `payload` slices atomically into any [`ByteSink`]." =>
+            fn encode_raw_capsule_parts[S: ByteSink + ?Sized](capsule_type: u64, prefix: &[u8], payload: &[u8], out: &mut S) -> Result<usize, CapsuleCodecError>
+            = encode_raw_capsule_parts_dyn(capsule_type, prefix, payload, &mut crate::sink::DynSinkRef(out));
     }
     #[doc = "Bounded streaming RFC 9297 §3.2 HTTP Capsule reassembler shared by HTTP/2 and HTTP/3."]
     #[cfg(feature = "alloc")]
@@ -813,32 +779,18 @@ pub mod capsule {
     }
     #[cfg(feature = "alloc")]
     impl RawCapsuleReader {
-        #[doc = "Creates a new [`RawCapsuleReader`] enforcing `max_capsule_len` bytes per capsule payload."]
-        #[inline]
-        pub const fn new(max_capsule_len: usize) -> Self {
-            Self { max_capsule_len, hdr_buf: [0; 16], hdr_len: 0, parsed: None, payload: Vec::new() }
-        }
         crate::pub_getters! {
-        #[inline] const fn finish(&self) -> Result<(), CapsuleCodecError> =>
-                        if self.is_empty() { Ok(()) } else { Err(CapsuleCodecError::Incomplete) }, "Verifies that no truncated trailing capsule bytes remain at stream end.";
-        }
-        #[doc = "Resets all buffered partial capsule state."]
-        #[inline]
-        pub fn clear(&mut self) {
-            (self.hdr_len, self.parsed) = (0, None);
-            self.payload.clear();
-        }
-        crate::pub_getters! {
-        "Returns the configured maximum capsule payload length in bytes." => const max_capsule_len(&self) -> usize = self.max_capsule_len;
-        "Returns `true` if no partial capsule header or payload bytes are currently buffered." => const is_empty(&self) -> bool = self.hdr_len == 0 && self.parsed.is_none();
-        "Returns the number of partial capsule bytes currently buffered awaiting completion." => buffered_len(&self) -> usize = self.hdr_len as usize + self.payload.len();
-        "Verifies that no truncated trailing capsule bytes remain at stream end, mapping any error via `map_err`." =>
-                        fn finish_or[E](&self, map_err: impl FnOnce(CapsuleCodecError) -> E) -> Result<(), E> = self.finish().map_err(map_err);
-        }
-        #[doc = "Updates the maximum capsule payload length in bytes."]
-        #[inline]
-        pub fn set_max_capsule_len(&mut self, max_capsule_len: usize) {
-            self.max_capsule_len = max_capsule_len
+            "Creates a new [`RawCapsuleReader`] enforcing `max_capsule_len` bytes per capsule payload." =>
+                const fn new(max_capsule_len: usize) -> Self = Self { max_capsule_len, hdr_buf: [0; 16], hdr_len: 0, parsed: None, payload: Vec::new() };
+            #[inline] const fn finish(&self) -> Result<(), CapsuleCodecError> =>
+                if self.is_empty() { Ok(()) } else { Err(CapsuleCodecError::Incomplete) }, "Verifies that no truncated trailing capsule bytes remain at stream end.";
+            "Resets all buffered partial capsule state." => fn clear(&mut self) -> () = { (self.hdr_len, self.parsed) = (0, None); self.payload.clear(); };
+            "Returns the configured maximum capsule payload length in bytes." => const max_capsule_len(&self) -> usize = self.max_capsule_len;
+            "Returns `true` if no partial capsule header or payload bytes are currently buffered." => const is_empty(&self) -> bool = self.hdr_len == 0 && self.parsed.is_none();
+            "Returns the number of partial capsule bytes currently buffered awaiting completion." => buffered_len(&self) -> usize = self.hdr_len as usize + self.payload.len();
+            "Verifies that no truncated trailing capsule bytes remain at stream end, mapping any error via `map_err`." =>
+                fn finish_or[E](&self, map_err: impl FnOnce(CapsuleCodecError) -> E) -> Result<(), E> = self.finish().map_err(map_err);
+            "Updates the maximum capsule payload length in bytes." => fn set_max_capsule_len(&mut self, max_capsule_len: usize) -> () = { self.max_capsule_len = max_capsule_len; };
         }
         #[doc = "Feeds an incremental stream `DATA` slice, parsing each raw `(capsule_type, payload)` via `parse` and forwarding the parsed capsule to `on_capsule`."]
         #[inline]
