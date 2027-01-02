@@ -24,6 +24,7 @@ use marbhttp_header::span::{parse_request_secure, RequestN, SecureStatus};
 use marbhttp_header_secure::{SecureConfig, SecureError, SecureOutcome};
 
 use self::handlers::{DispatchAction, DripPlan};
+use crate::conn_slab::ConnSlab;
 
 const READ_TIMEOUT: Duration = Duration::from_secs(2);
 const HEADER_TIMEOUT: Duration = Duration::from_secs(2);
@@ -35,7 +36,7 @@ const BODY_READ_CHUNK: usize = 64 * 1024;
 const MAX_CHUNK_META_BYTES: usize = 256 * 1024;
 const INITIAL_RESP_CAP: usize = 2 * 1024;
 const INITIAL_JSON_CAP: usize = 2 * 1024;
-pub(crate) const MAX_IDLE_BUF_CAP: usize = 64 * 1024;
+pub(crate) const MAX_IDLE_BUF_CAP: usize = 512 * 1024;
 const MAX_POOL_BUFS: usize = 8;
 const MAX_POOLED_BUF_CAP: usize = 1024 * 1024;
 const MAX_POOL_SIZE: usize = 128;
@@ -308,6 +309,7 @@ impl ConnState {
 
     /// Resets transient buffers and caps oversized allocations before returning to [`ConnStatePool`].
     pub fn reset_for_pool(&mut self) {
+        const MAX_POOL_RESP_CAP: usize = 64 * 1024;
         self.resp_buf.clear();
         self.body_buf.clear();
         self.json_buf.clear();
@@ -315,6 +317,10 @@ impl ConnState {
         self.inline_body = None;
         self.resp_body = RespBody::Inline;
         self.shrink_for_idle(0);
+        if self.resp_buf.capacity() > MAX_POOL_RESP_CAP {
+            let old = std::mem::replace(&mut self.resp_buf, Vec::with_capacity(INITIAL_RESP_CAP));
+            return_large_buf(old);
+        }
         self.req.count = 0;
     }
 
@@ -1345,95 +1351,6 @@ fn build_error_response(state: &mut ConnState, status: u16, reason: &str) {
     );
 }
 
-/// O(1) indexed generational slab keyed by packed `u64` tokens stored in `epoll_event.data`.
-/// Token encoding: `(generation << 32) | (slot_index + 1)`, reserving `0` for `LISTENER_TOKEN`.
-struct ConnSlab<T> {
-    slots: Vec<SlabSlot<T>>,
-    free: Vec<u32>,
-    active: usize,
-}
-
-struct SlabSlot<T> {
-    generation: u32,
-    item: Option<T>,
-}
-
-impl<T> ConnSlab<T> {
-    fn with_capacity(cap: usize) -> Self {
-        Self { slots: Vec::with_capacity(cap), free: Vec::with_capacity(cap), active: 0 }
-    }
-
-    #[inline]
-    fn len(&self) -> usize {
-        self.active
-    }
-
-    #[inline]
-    fn encode(idx: usize, generation: u32) -> u64 {
-        (u64::from(generation) << 32) | ((idx as u64) + 1)
-    }
-
-    #[inline]
-    fn decode(token: u64) -> Option<(usize, u32)> {
-        let low = (token & 0xffff_ffff) as u32;
-        if low == 0 {
-            return None;
-        }
-        Some(((low - 1) as usize, (token >> 32) as u32))
-    }
-
-    #[inline]
-    fn insert(&mut self, item: T) -> u64 {
-        self.active += 1;
-        if let Some(idx_u32) = self.free.pop() {
-            let idx = idx_u32 as usize;
-            let slot = &mut self.slots[idx];
-            slot.item = Some(item);
-            Self::encode(idx, slot.generation)
-        } else {
-            let idx = self.slots.len();
-            self.slots.push(SlabSlot { generation: 0, item: Some(item) });
-            Self::encode(idx, 0)
-        }
-    }
-
-    #[inline]
-    fn get(&self, token: u64) -> Option<&T> {
-        let (idx, generation) = Self::decode(token)?;
-        let slot = self.slots.get(idx)?;
-        if slot.generation == generation {
-            slot.item.as_ref()
-        } else {
-            None
-        }
-    }
-
-    #[inline]
-    fn get_mut(&mut self, token: u64) -> Option<&mut T> {
-        let (idx, generation) = Self::decode(token)?;
-        let slot = self.slots.get_mut(idx)?;
-        if slot.generation == generation {
-            slot.item.as_mut()
-        } else {
-            None
-        }
-    }
-
-    #[inline]
-    fn remove(&mut self, token: u64) -> Option<T> {
-        let (idx, generation) = Self::decode(token)?;
-        let slot = self.slots.get_mut(idx)?;
-        if slot.generation != generation {
-            return None;
-        }
-        let item = slot.item.take()?;
-        slot.generation = slot.generation.wrapping_add(1);
-        self.free.push(idx as u32);
-        self.active -= 1;
-        Some(item)
-    }
-}
-
 pub(crate) trait EventReactor {
     fn on_add(&mut self, conn: &mut Connection, token: u64) -> bool;
     fn on_update(&mut self, conn: &mut Connection, token: u64) -> bool;
@@ -1634,14 +1551,12 @@ impl EventLoopState {
     #[cfg(unix)]
     #[inline]
     fn sweep_expired<R: EventReactor>(&mut self, now: Instant, reactor: &mut R) {
-        if self.conns.len() > 0 && now.duration_since(self.last_sweep) >= Duration::from_millis(250) {
+        if !self.conns.is_empty() && now.duration_since(self.last_sweep) >= Duration::from_millis(250) {
             self.last_sweep = now;
             self.expired_conns.clear();
-            for (idx, slot) in self.conns.slots.iter().enumerate() {
-                if let Some(ref conn) = slot.item
-                    && conn.is_timed_out(now)
-                {
-                    self.expired_conns.push(ConnSlab::<Connection>::encode(idx, slot.generation));
+            for (tok, conn) in self.conns.iter() {
+                if conn.is_timed_out(now) {
+                    self.expired_conns.push(tok);
                 }
             }
             for i in 0..self.expired_conns.len() {
@@ -1808,18 +1723,16 @@ fn serve_poll_fallback(listener: TcpListener, stop: Option<Arc<AtomicBool>>) -> 
         pollfds.clear();
         tokens.clear();
         pollfds.push(PollFd { fd: listener.as_raw_fd(), events: POLLIN, revents: 0 });
-        for (idx, slot) in state.conns.slots.iter().enumerate() {
-            if let Some(ref conn) = slot.item {
-                let mut ev = 0i16;
-                if conn.want_read() {
-                    ev |= POLLIN;
-                }
-                if conn.want_write() {
-                    ev |= POLLOUT;
-                }
-                pollfds.push(PollFd { fd: conn.stream.as_raw_fd(), events: ev, revents: 0 });
-                tokens.push(ConnSlab::<Connection>::encode(idx, slot.generation));
+        for (tok, conn) in state.conns.iter() {
+            let mut ev = 0i16;
+            if conn.want_read() {
+                ev |= POLLIN;
             }
+            if conn.want_write() {
+                ev |= POLLOUT;
+            }
+            pollfds.push(PollFd { fd: conn.stream.as_raw_fd(), events: ev, revents: 0 });
+            tokens.push(tok);
         }
 
         let _ = poll_sys::wait(&mut pollfds, timeout_ms)?;
@@ -1858,10 +1771,8 @@ fn serve_poll_fallback(listener: TcpListener, stop: Option<Arc<AtomicBool>>) -> 
         refresh_cached_date_if_due(now);
         let mut did_work = state.accept_ready(&listener, now, &mut reactor, false);
         tokens.clear();
-        for (idx, slot) in state.conns.slots.iter().enumerate() {
-            if slot.item.is_some() {
-                tokens.push(ConnSlab::<Connection>::encode(idx, slot.generation));
-            }
+        for (tok, _) in state.conns.iter() {
+            tokens.push(tok);
         }
         for tok in tokens.drain(..) {
             if state.drive_token(tok, now, DriveReason::Poll, &mut reactor) {

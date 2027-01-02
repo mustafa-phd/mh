@@ -2228,45 +2228,26 @@ fn title_case_header(name: &[u8]) -> String {
     out
 }
 
-/// Formats query parameters directly into `out` as sorted Python-compatible JSON
-/// (`single -> "val"`, `multiple -> ["v1", "v2"]`, `empty -> {}`) with zero heap allocation
-/// for empty or single-parameter unencoded queries.
-fn write_query_args_json(out: &mut Vec<u8>, query: &str, depth: Option<usize>) {
-    if query.is_empty() {
-        out.extend_from_slice(b"{}");
-        return;
-    }
-    if !query.contains('&') {
-        let (k_raw, v_raw) = query.split_once('=').unwrap_or((query, ""));
-        let k = percent_decode_cow(k_raw, true);
-        let v = percent_decode_cow(v_raw, true);
-        let inner = depth.map(|d| d + 1);
-        out.push(b'{');
-        write_entry_sep(out, 0, inner);
-        write_json_str(out, &k);
-        out.extend_from_slice(b": ");
-        write_json_str(out, &v);
-        if let Some(d) = depth {
-            write_nl_indent(out, d);
+const INLINE_QUERY_PAIRS: usize = 16;
+
+/// Stable zero-allocation insertion sort by key for small query-parameter slices.
+#[inline]
+fn stable_sort_query_pairs(pairs: &mut [(Cow<'_, str>, Cow<'_, str>)]) {
+    for i in 1..pairs.len() {
+        let mut j = i;
+        while j > 0 && pairs[j - 1].0 > pairs[j].0 {
+            pairs.swap(j - 1, j);
+            j -= 1;
         }
-        out.push(b'}');
-        return;
     }
-    let mut pairs: Vec<(Cow<'_, str>, Cow<'_, str>)> = Vec::new();
-    for pair in query.split('&') {
-        if pair.is_empty() {
-            continue;
-        }
-        let (k_raw, v_raw) = pair.split_once('=').unwrap_or((pair, ""));
-        pairs.push((percent_decode_cow(k_raw, true), percent_decode_cow(v_raw, true)));
-    }
+}
+
+/// Writes a sorted slice of `(key, val)` query pairs as Python-compatible JSON.
+fn write_sorted_query_pairs_json(out: &mut Vec<u8>, pairs: &[(Cow<'_, str>, Cow<'_, str>)], depth: Option<usize>) {
     if pairs.is_empty() {
         out.extend_from_slice(b"{}");
         return;
     }
-    // `slice::sort_by` is stable, preserving duplicate value order per key.
-    pairs.sort_by(|a, b| a.0.cmp(&b.0));
-
     let inner = depth.map(|d| d + 1);
     let arr_inner = depth.map(|d| d + 2);
     out.push(b'{');
@@ -2300,6 +2281,64 @@ fn write_query_args_json(out: &mut Vec<u8>, query: &str, depth: Option<usize>) {
         write_nl_indent(out, d);
     }
     out.push(b'}');
+}
+
+/// Formats query parameters directly into `out` as sorted Python-compatible JSON
+/// (`single -> "val"`, `multiple -> ["v1", "v2"]`, `empty -> {}`) with zero heap allocation
+/// for empty, single-parameter, or up to 16 unencoded query parameters.
+fn write_query_args_json(out: &mut Vec<u8>, query: &str, depth: Option<usize>) {
+    if query.is_empty() {
+        out.extend_from_slice(b"{}");
+        return;
+    }
+    if !query.contains('&') {
+        let (k_raw, v_raw) = query.split_once('=').unwrap_or((query, ""));
+        let k = percent_decode_cow(k_raw, true);
+        let v = percent_decode_cow(v_raw, true);
+        let inner = depth.map(|d| d + 1);
+        out.push(b'{');
+        write_entry_sep(out, 0, inner);
+        write_json_str(out, &k);
+        out.extend_from_slice(b": ");
+        write_json_str(out, &v);
+        if let Some(d) = depth {
+            write_nl_indent(out, d);
+        }
+        out.push(b'}');
+        return;
+    }
+    let mut stack: [(Cow<'_, str>, Cow<'_, str>); INLINE_QUERY_PAIRS] = [const { (Cow::Borrowed(""), Cow::Borrowed("")) }; INLINE_QUERY_PAIRS];
+    let mut len = 0usize;
+    let mut spilled: Option<Vec<(Cow<'_, str>, Cow<'_, str>)>> = None;
+    for pair in query.split('&') {
+        if pair.is_empty() {
+            continue;
+        }
+        let (k_raw, v_raw) = pair.split_once('=').unwrap_or((pair, ""));
+        let decoded = (percent_decode_cow(k_raw, true), percent_decode_cow(v_raw, true));
+        if let Some(ref mut vec) = spilled {
+            vec.push(decoded);
+        } else if len < INLINE_QUERY_PAIRS {
+            stack[len] = decoded;
+            len += 1;
+        } else {
+            let mut vec = Vec::with_capacity(INLINE_QUERY_PAIRS * 2);
+            for slot in &mut stack {
+                vec.push(std::mem::replace(slot, (Cow::Borrowed(""), Cow::Borrowed(""))));
+            }
+            vec.push(decoded);
+            spilled = Some(vec);
+        }
+    }
+    if let Some(mut pairs) = spilled {
+        // `slice::sort_by` is stable, preserving duplicate value order per key.
+        pairs.sort_by(|a, b| a.0.cmp(&b.0));
+        write_sorted_query_pairs_json(out, &pairs, depth);
+    } else {
+        let pairs = &mut stack[..len];
+        stable_sort_query_pairs(pairs);
+        write_sorted_query_pairs_json(out, pairs, depth);
+    }
 }
 
 #[inline]
