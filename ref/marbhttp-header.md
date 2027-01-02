@@ -3,8 +3,8 @@
 `marbhttp-header` is a `no_std`-capable, zero-copy, SIMD-accelerated HTTP/1.x head parser (`httparse`-compatible
 + offset-based `span` + on-demand `lazy` APIs), paired with SIMD-accelerated RFC 9110 `range` and RFC 3986 `uri`
 fast paths plus thin re-exports of `marbhttp-header-secure`'s RFC 9111 `cache`, `media`, `cond`,
-`content_disposition`, and typed security header suites (`15` source files, `10,771` total LOC / `9,530` non-Kani
-LOC at `HEAD` `fb9fb223`, post-PR `#1082`).
+`content_disposition`, and typed security header suites (`15` source files, `10,907` total LOC / `9,665` non-Kani
+LOC at `HEAD` `4a204342`, post-PR `#1113`).
 
 - **Crate root**: `marbhttp-header/src/lib.rs`
 - **Safety**: `#![cfg_attr(not(feature = "std"), no_std)]`, `#![deny(unsafe_op_in_unsafe_fn)]`,
@@ -20,48 +20,48 @@ LOC at `HEAD` `fb9fb223`, post-PR `#1082`).
 
 ## Part 1: Structure, Module Hierarchy & Cross-Crate Communication
 
-### Directory & File Tree (`15` source files, `10,771` LOC / `9,530` non-Kani LOC at `HEAD` `fb9fb223`)
+### Directory & File Tree (`15` source files, `10,907` LOC / `9,665` non-Kani LOC at `HEAD` `4a204342` — `0` Omitted)
 
 ```text
 marbhttp-header/
-├── Cargo.toml                  # edition 2024, MSRV 1.89 (AVX-512 intrinsics stabilized in 1.89)
-├── README.md / SECURITY.md / VERIFICATION.md
-├── docs/security-audit.md
-├── examples/parse_request.rs
-├── src/ (15 files, 10,771 total LOC / 9,530 non-Kani LOC at HEAD fb9fb223)
-│   ├── lib.rs            (868 lines) # Crate root, Request/Response compat API, ParserConfig, Method, StatusCode,
-│   │                                 # Allow, parse_chunk_size*, inline SIMD wrappers: range & uri
-│   ├── span.rs         (1,952 lines) # Offset-based zero-copy parser, RequestN/ResponseN, ParseCursor, SpanConfig,
-│   │                                 # fused secure parsing, pipelined batch APIs, diagnostic mod (#![forbid(unsafe_code)])
-│   ├── simd.rs           (940 lines) # Modular SIMD root: InitBuf<'_, T>, HeaderOut, parse_compat_in_place + RestoreGuard,
-│   │                                 # SIMD_LUTS, #[forbid(unsafe_code)] mod safe_plan, 7 simd/* mods, #[cfg(kani)] kani_proofs
-│   ├── simd/                         # 7 modular SIMD submodules (5,012 LOC combined; 5,952 LOC with simd.rs)
-│   │   ├── dispatch.rs   (997 lines) # Runtime CPUID cache (FEAT_SSE42/AVX2/AVX512), BatchSlots, compat/fused/resume dispatch
-│   │   ├── sse.rs        (260 lines) # x86/x86-64 SSE2 & SSE4.2 (16B pshufb LUT) header/value scanners & lazy batch
-│   │   ├── avx2.rs     (1,286 lines) # x86-64 AVX2 + BMI1/BMI2 & non-BMI AVX2 32B/64B native & fused secure CTL kernels
-│   │   ├── avx512.rs     (210 lines) # x86-64 AVX-512F/BW/VL 64B masked loads & CTL/lazy/batch kernels
-│   │   ├── neon.rs       (375 lines) # AArch64 NEON/SVE2 16B vqtbl1q_u8 / vceqq_u8 CTL, lazy & batch kernels
-│   │   ├── uri_range.rs(1,043 lines) # SIMD RFC 9110 byte-range, path, reason, host, and RFC 3986 URI scanners (x86 + NEON)
-│   │   └── lazy_scan.rs  (841 lines) # Generic SimdBlock trait, blank-line search, folded-line, checked lookup & HeaderIndex
-│   ├── scalar.rs         (541 lines) # Portable SWAR & scalar header/path/EOL/lookup/URI helpers, bit-packed result codecs
-│   ├── lazy.rs           (187 lines) # On-demand LazyHead parser, parse_heads_batch*, get_header[_checked], HeaderIndex
-│   ├── cache.rs           (12 lines) # Thin re-export of marbhttp_header_secure::cache::* (#![forbid(unsafe_code)])
-│   ├── media.rs           (18 lines) # Thin re-export of marbhttp_header_secure::media::* (#![forbid(unsafe_code)])
-│   └── kani_proofs.rs  (1,241 lines) # 40 #[cfg(kani)] bounded proofs (SIMD windows, direct-unsafe, batch uninit, unwind guard)
+├── marbhttp-header/Cargo.toml                    # edition 2024, MSRV 1.89 (AVX-512 intrinsics stabilized in 1.89)
+├── marbhttp-header/LICENSE-APACHE (201L) / marbhttp-header/LICENSE-MIT (21L)
+├── marbhttp-header/README.md (435L) / marbhttp-header/SECURITY.md (506L) / marbhttp-header/VERIFICATION.md (154L)
+├── marbhttp-header/docs/security-audit.md (347L)
+├── marbhttp-header/examples/parse_request.rs (46L)
+├── src/ (15 files, 10,907 total LOC / 9,665 non-Kani LOC at HEAD 4a204342)
+│   ├── marbhttp-header/src/lib.rs            (874 lines) # Crate root, Request/Response compat API, ParserConfig, Method, StatusCode, Allow, parse_chunk_size*, range & uri
+│   ├── marbhttp-header/src/span.rs         (2,026 lines) # Offset-based zero-copy parser, RequestN/ResponseN, ParseCursor, SpanConfig, fused secure, pipelined batch, diagnostic
+│   ├── marbhttp-header/src/simd.rs           (923 lines) # Modular SIMD root: InitBuf<'_, T>, HeaderOut, parse_compat_in_place + RestoreGuard, SIMD_LUTS, safe_plan, 7 simd/* mods
+│   ├── src/simd/                                         # 7 modular SIMD submodules (5,084 LOC combined; 6,007 LOC with simd.rs)
+│   │   ├── marbhttp-header/src/simd/dispatch.rs (1,008L) # Runtime CPUID/AUXV cache (FEAT_SSE42/AVX2/AVX512/FEAT_SVE2, allow_sve2_fast), BatchSlots, compat/fused/resume dispatch
+│   │   ├── marbhttp-header/src/simd/sse.rs        (260L) # x86/x86-64 SSE2 & SSE4.2 (16B pshufb LUT) header/value scanners & lazy batch
+│   │   ├── marbhttp-header/src/simd/avx2.rs     (1,314L) # x86-64 AVX2 + BMI1/BMI2 & non-BMI AVX2 32B/64B native & fused secure CTL kernels
+│   │   ├── marbhttp-header/src/simd/avx512.rs     (210L) # x86-64 AVX-512F/BW/VL 64B masked loads & CTL/lazy/batch kernels
+│   │   ├── marbhttp-header/src/simd/neon.rs       (395L) # AArch64 NEON + SVE2 dispatch tier (`parse_request_sve2`, `88` aarch64 cfg blocks, `6` NEON fns)
+│   │   ├── marbhttp-header/src/simd/uri_range.rs(1,052L) # SIMD RFC 9110 byte-range, path, reason, host, and RFC 3986 URI scanners (x86 + NEON)
+│   │   └── marbhttp-header/src/simd/lazy_scan.rs  (845L) # Generic SimdBlock trait, blank-line search, folded-line, checked lookup & HeaderIndex
+│   ├── marbhttp-header/src/scalar.rs         (541 lines) # Portable SWAR & scalar header/path/EOL/lookup/URI helpers, bit-packed result codecs
+│   ├── marbhttp-header/src/lazy.rs           (187 lines) # On-demand LazyHead parser, parse_heads_batch*, get_header[_checked], HeaderIndex
+│   ├── marbhttp-header/src/cache.rs           (12 lines) # Thin re-export of marbhttp_header_secure::cache::* (#![forbid(unsafe_code)])
+│   ├── marbhttp-header/src/media.rs           (18 lines) # Thin re-export of marbhttp_header_secure::media::* (#![forbid(unsafe_code)])
+│   └── marbhttp-header/src/kani_proofs.rs  (1,242 lines) # 40 #[cfg(kani)] bounded proofs (SIMD windows, direct-unsafe, batch uninit, unwind guard)
 ├── fuzz/
-│   ├── Cargo.toml / Cargo.lock
-│   └── fuzz_targets/
-│       └── fuzz_all.rs               # Standalone libFuzzer target (root workspace hosts 9 additional targets in fuzz/)
-└── tests/ (23 files)
-    ├── integration.rs     (44 lines) # Consolidated integration test binary wiring all 20 cases/* modules
-    ├── common/ (mod.rs, tiers.rs)    # Shared SIMD tier-override & parity helpers
-    └── cases/ (20 test modules)      # api_and_perf, avx2_uri_range_security_parity, batch_and_simd_opt, builders,
-                                      # cache_policy, cache_policy_alloc, content_and_preconditions,
-                                      # fused_secure_and_errors_parity, hot_path_opt_tests, parsers_uri_resume,
-                                      # perf_security_opt, safety_simd_perf_regression, simd_cliffs_regression,
-                                      # simd_parity, simd_perf_parity_new, simd_safety_and_perf_regressions,
-                                      # simd_tier_parity_and_bailout, single_pass_bailout,
-                                      # soundness_and_batch_uninit, suite
+│   ├── marbhttp-header/fuzz/Cargo.toml (24L) / marbhttp-header/fuzz/Cargo.lock (457L)
+│   └── marbhttp-header/fuzz/fuzz_targets/fuzz_all.rs (25L) # Standalone libFuzzer target (root workspace hosts 11 additional targets in fuzz/)
+└── tests/ (23 files — complete index)
+    ├── marbhttp-header/tests/integration.rs (44L), marbhttp-header/tests/common/mod.rs (19L), marbhttp-header/tests/common/tiers.rs (377L)
+    └── cases/ (20 test modules):
+        marbhttp-header/tests/cases/api_and_perf.rs (1,475L), marbhttp-header/tests/cases/avx2_uri_range_security_parity.rs (719L),
+        marbhttp-header/tests/cases/batch_and_simd_opt.rs (373L), marbhttp-header/tests/cases/builders.rs (241L),
+        marbhttp-header/tests/cases/cache_policy.rs (621L), marbhttp-header/tests/cases/cache_policy_alloc.rs (121L),
+        marbhttp-header/tests/cases/content_and_preconditions.rs, marbhttp-header/tests/cases/fused_secure_and_errors_parity.rs (602L),
+        marbhttp-header/tests/cases/hot_path_opt_tests.rs (319L), marbhttp-header/tests/cases/parsers_uri_resume.rs (871L),
+        marbhttp-header/tests/cases/perf_security_opt.rs (176L), marbhttp-header/tests/cases/safety_simd_perf_regression.rs (201L),
+        marbhttp-header/tests/cases/simd_cliffs_regression.rs (539L), marbhttp-header/tests/cases/simd_parity.rs (1,265L),
+        marbhttp-header/tests/cases/simd_perf_parity_new.rs (221L), marbhttp-header/tests/cases/simd_safety_and_perf_regressions.rs (633L),
+        marbhttp-header/tests/cases/simd_tier_parity_and_bailout.rs (276L), marbhttp-header/tests/cases/single_pass_bailout.rs (98L),
+        marbhttp-header/tests/cases/soundness_and_batch_uninit.rs (274L), marbhttp-header/tests/cases/suite.rs (2,347L)
 ```
 
 ### Module Hierarchy & Re-exports

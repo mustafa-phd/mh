@@ -1,8 +1,8 @@
 # `marbhttp-h2` — Technical Reference
 
-`marbhttp-h2` is a pure-safe (`#![forbid(unsafe_code)]`), `no_std + alloc` HTTP/2 (RFC 9113), HPACK (RFC 7541), `h2c` upgrade, Extended CONNECT (RFC 8441), RFC 8470 Early-Data, Extensible Priorities (RFC 9218), Capsule Protocol (RFC 9297), and WebTransport over HTTP/2 (`draft-ietf-webtrans-http2`) sans-IO codec and connection state machine with zero default external runtime dependencies beyond `marbhttp-header-secure` (plus an opt-in `tokio-async` driver & client pool).
+`marbhttp-h2` is a pure-safe (`#![forbid(unsafe_code)]`), `no_std + alloc` HTTP/2 (RFC 9113), HPACK (RFC 7541), `h2c` upgrade, Extended CONNECT (RFC 8441), RFC 8470 Early-Data, Extensible Priorities (RFC 9218), Capsule Protocol (RFC 9297), and WebTransport over HTTP/2 (`draft-ietf-webtrans-http2`) sans-IO codec and connection state machine with zero default external runtime dependencies beyond `marbhttp-header-secure` (plus an opt-in `tokio-async` driver & client pool with vectored zero-copy sends, bounded backpressure, and extended async protocol APIs).
 
-- **Crate root**: `marbhttp-h2/src/lib.rs` (audited at `HEAD` `640119ef`)
+- **Crate root**: `marbhttp-h2/src/lib.rs` (audited at `HEAD` `4a204342`, post-PR `#1113`)
 - **Safety & Attributes**: `#![cfg_attr(not(feature = "std"), no_std)]`, `#![forbid(unsafe_code)]`, `#![deny(missing_docs)]`
 - **Dependencies**: `marbhttp-header-secure` (`default-features = false, features = ["alloc", "proto-h2-h3"]`); optional `tokio` (`#[cfg(feature = "tokio-async")]`, also enabling `marbhttp-header-secure/pool`).
 - **Features**: `default = ["std"]`, `alloc = []`, `std = ["alloc", "marbhttp-header-secure/std"]`, `tokio-async = ["std", "dep:tokio", "marbhttp-header-secure/pool"]`.
@@ -11,39 +11,47 @@
 
 ## Part 1: Structure, Module Hierarchy & Cross-Crate Communication
 
-### Directory & File Tree (`16` source files, `12,928` LOC at `HEAD` `640119ef`)
+### Directory & File Tree (`16` source files, `14,086` LOC at `HEAD` `4a204342` — `0` Omitted)
 
 ```text
 marbhttp-h2/
-├── Cargo.toml
-├── README.md
-├── examples/h2_roundtrip.rs          (64 lines)
+├── marbhttp-h2/Cargo.toml (28L)
+├── marbhttp-h2/LICENSE-APACHE (201L) / marbhttp-h2/LICENSE-MIT (19L)
+├── marbhttp-h2/README.md (185L)
+├── marbhttp-h2/examples/h2_roundtrip.rs (64L)
 ├── src/
-│   ├── lib.rs             (316 lines) # ErrorCode, ErrorScope, StreamErrorContext, huffman, validate, RFC 8470 early_data, H2* aliases, tokio_async re-exports
-│   ├── frame.rs           (915 lines) # RFC 9113 9-byte frame codec, FrameSegments (IoSlice), batch encode/decode, capsules
-│   ├── hpack/             (2,339 LOC)
-│   │   ├── mod.rs         (200 lines) # 61-entry RFC 7541 STATIC_TABLE, STATIC_NAME_HASH, prefixed int & proto_shared re-exports
-│   │   ├── table.rs       (342 lines) # DynamicTable, HeaderBlockScratch, zero-alloc Cookie crumbling/recombination
-│   │   ├── decode.rs      (930 lines) # HpackDecoder, HpackStreamState, incremental CONTINUATION
-│   │   └── encode.rs      (867 lines) # HpackEncoder, transactional tx log, batch encode, single-pass StageBuf sinks
-│   ├── conn/              (3,929 LOC)
-│   │   ├── mod.rs       (1,516 lines) # H2Connection, H2Config (new/strict/secure), H2Role, StreamState, H2Event, ColdQueues
-│   │   ├── inbound.rs   (1,205 lines) # feed_preface, feed_frame, feed_frame_into, feed_capsule_data, CONTINUATION
-│   │   ├── outbound.rs    (829 lines) # send_request/response/trailers/data/vectored/ping/goaway/rst/too_early/capsule/webtransport
-│   │   └── settings.rs    (379 lines) # RemoteSettingsState, local settings collection, SETTINGS ACK tracking
-│   ├── sched.rs         (1,291 lines) # PriorityScheduler delegating to proto_shared::SlabPriorityScheduler<u32>, 4-slot inline StreamTable
-│   ├── lifecycle.rs       (640 lines) # Graceful GOAWAY, BDP ping/window auto-tuning, timers, rapid-reset token bucket
-│   ├── outbound.rs        (161 lines) # OutboundPriority, H2OutboundValidator, HEADERS/CONTINUATION frame writer
-│   ├── h2c.rs             (790 lines) # CleartextProtocol detection, HTTP2-Settings base64url, h2c upgrade parser
-│   ├── webtransport.rs    (678 lines) # WebTransport over HTTP/2 sessions, WtCapsule, delegates handshake/origin/constants to header-secure::webtransport
-│   └── tokio_async.rs   (1,869 lines) # #[cfg(feature = "tokio-async")] TokioH2Driver<IO>, split TokioH2Handle/TokioH2Connection/ServerAccept, TokioH2ClientPool<C>
-└── tests/
-    ├── suite/ (15 files)              # main.rs, common.rs + 13 modules (api_gaps, capsule, conn, extensions, h2c,
-    │                                  # hardening_and_rfc, hpack, lifecycle, parity, sched, server_push, tokio_async, webtransport)
-    ├── h2_split_server_drop_goaway.rs # Split server drop & graceful GOAWAY integration tests
-    ├── security_read_buffer_bounds.rs # Read-buffer bound & framing security tests
-    ├── wave122b_async.rs              # TokioH2ClientPool & Wave 122-B async integration tests
-    └── wave124e2_async_coverage.rs    # Wave 124-E2 async driver/pool coverage tests
+│   ├── marbhttp-h2/src/lib.rs             (317 lines) # ErrorCode, ErrorScope, StreamErrorContext, huffman, validate, RFC 8470 early_data, H2* aliases, tokio_async re-exports
+│   ├── marbhttp-h2/src/frame.rs           (915 lines) # RFC 9113 9-byte frame codec, FrameSegments (IoSlice), batch encode/decode, capsules
+│   ├── hpack/                           (2,359 LOC)
+│   │   ├── marbhttp-h2/src/hpack/mod.rs   (200 lines) # 61-entry RFC 7541 STATIC_TABLE, STATIC_NAME_HASH, prefixed int & proto_shared re-exports
+│   │   ├── marbhttp-h2/src/hpack/table.rs (342 lines) # DynamicTable, HeaderBlockScratch, zero-alloc Cookie crumbling/recombination
+│   │   ├── marbhttp-h2/src/hpack/decode.rs(950 lines) # HpackDecoder, HpackStreamState, incremental CONTINUATION
+│   │   └── marbhttp-h2/src/hpack/encode.rs(867 lines) # HpackEncoder, transactional tx log, batch encode, single-pass StageBuf sinks
+│   ├── conn/                            (3,950 LOC)
+│   │   ├── marbhttp-h2/src/conn/mod.rs   (1,523 lines) # H2Connection, H2Config (new/strict/secure), H2Role, StreamState, H2Event, ColdQueues
+│   │   ├── marbhttp-h2/src/conn/inbound.rs(1,206 lines) # feed_preface, feed_frame, feed_frame_into, feed_capsule_data, CONTINUATION
+│   │   ├── marbhttp-h2/src/conn/outbound.rs(834 lines) # send_request/response/trailers/data/vectored/ping/goaway/rst/too_early/capsule/webtransport
+│   │   └── marbhttp-h2/src/conn/settings.rs(387 lines) # RemoteSettingsState, local settings collection, SETTINGS ACK tracking
+│   ├── marbhttp-h2/src/sched.rs         (1,314 lines) # PriorityScheduler delegating to proto_shared::SlabPriorityScheduler<u32>, 4-slot inline StreamTable
+│   ├── marbhttp-h2/src/lifecycle.rs       (642 lines) # Graceful GOAWAY, BDP ping/window auto-tuning, timers, rapid-reset token bucket
+│   ├── marbhttp-h2/src/outbound.rs        (161 lines) # OutboundPriority, H2OutboundValidator, HEADERS/CONTINUATION frame writer
+│   ├── marbhttp-h2/src/h2c.rs             (839 lines) # CleartextProtocol detection, HTTP2-Settings base64url, h2c upgrade parser
+│   ├── marbhttp-h2/src/webtransport.rs    (687 lines) # WebTransport over HTTP/2 sessions, WtCapsule, delegates handshake/origin/constants to header-secure::webtransport
+│   └── marbhttp-h2/src/tokio_async.rs   (2,902 lines) # #[cfg(feature = "tokio-async")] TokioH2Driver<IO> (vectored zero-copy sends, bounded backpressure, extended async protocol API, zero-port origin guard), TokioH2ClientPool<C>
+└── tests/ (21 files — complete index)
+    ├── suite/ (15 files):
+    │   marbhttp-h2/tests/suite/main.rs (2,568L), marbhttp-h2/tests/suite/common.rs (496L),
+    │   marbhttp-h2/tests/suite/api_gaps.rs (438L), marbhttp-h2/tests/suite/capsule.rs, marbhttp-h2/tests/suite/conn.rs (1,930L),
+    │   marbhttp-h2/tests/suite/extensions.rs, marbhttp-h2/tests/suite/h2c.rs (824L), marbhttp-h2/tests/suite/hardening_and_rfc.rs,
+    │   marbhttp-h2/tests/suite/hpack.rs (2,600L), marbhttp-h2/tests/suite/lifecycle.rs (273L), marbhttp-h2/tests/suite/parity.rs (832L),
+    │   marbhttp-h2/tests/suite/sched.rs, marbhttp-h2/tests/suite/server_push.rs (555L),
+    │   marbhttp-h2/tests/suite/tokio_async.rs (317L), marbhttp-h2/tests/suite/webtransport.rs (1,138L)
+    ├── marbhttp-h2/tests/h2_split_server_drop_goaway.rs (791L)
+    ├── marbhttp-h2/tests/hpack_stale_span_regression.rs (160L)
+    ├── marbhttp-h2/tests/security_read_buffer_bounds.rs (211L)
+    ├── marbhttp-h2/tests/wave122b_async.rs (825L)
+    ├── marbhttp-h2/tests/wave124e2_async_coverage.rs (639L)
+    └── marbhttp-h2/tests/wave127e_vectored_backpressure_api.rs (369L)
 ```
 
 ### Cross-Crate Reuse with `marbhttp-header-secure`

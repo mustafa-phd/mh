@@ -1,6 +1,6 @@
 # `scripts/` & `.githooks/` — Verification Scripts & Git Hooks Reference
 
-Complete operational and line-cited reference for all **8** shell scripts under `scripts/` and both versioned Git hooks under `.githooks/` in `mustafa-phd/mh` at `origin/main` (`640119ef`), plus cross-references to `bench/verify/run_security_verify.sh` (`2,512` lines). Heavy verification is intentionally executed locally via these scripts and hooks rather than GitHub Actions (`.github/workflows/instant-merge.yml` is lightweight auto-merge only).
+Complete operational and line-cited reference for all **8** shell scripts under `scripts/` and both versioned Git hooks under `.githooks/` in `mustafa-phd/mh` at `origin/main` (`4a204342`, post-PR `#1113`), plus cross-references to `bench/verify/run_security_verify.sh` (`2,695` lines). Heavy verification is intentionally executed locally via these scripts and hooks rather than GitHub Actions (`.github/workflows/instant-merge.yml` is lightweight auto-merge only).
 
 Enable the versioned hooks once per clone:
 ```bash
@@ -13,63 +13,61 @@ git config core.hooksPath .githooks
 
 ```text
 scripts/
-├── _bench_gate_common.sh       (209 lines) # scripts/_bench_gate_common.sh:1-209  — Shared CLI, allowlist, httpbin workload & native RUSTFLAGS helpers
-├── _compliance_common.sh       (451 lines) # scripts/_compliance_common.sh:1-451  — Shared POSIX-sh fast-linker, compliance, corpora, httpbin, Kani, aarch64 & bloat helpers
+├── _bench_gate_common.sh       (218 lines) # scripts/_bench_gate_common.sh:1-218  — Shared CLI, allowlist, httpbin workload & native RUSTFLAGS helpers
+├── _compliance_common.sh       (527 lines) # scripts/_compliance_common.sh:1-527  — Shared POSIX-sh fast-linker, compliance, corpora, httpbin/go-httpbin, Kani, aarch64 & bloat helpers
 ├── miri_verify.sh              (483 lines) # scripts/miri_verify.sh:1-483         — Strict-provenance Miri UB verification (--quick / --full / --check-targets)
 ├── perf_stat_gate.sh           (632 lines) # scripts/perf_stat_gate.sh:1-632      — Linux perf stat hardware PMU counter regression gate (+ e2e_bench & httpbin_mh)
-├── pgo_bolt_gate.sh            (618 lines) # scripts/pgo_bolt_gate.sh:1-618       — Multi-stage PGO (-Cprofile-generate/use) + optional llvm-bolt gate
-├── run_no_std_tests.sh          (97 lines) # scripts/run_no_std_tests.sh:1-97     — Split no_std, no_std+alloc, isolated/pairwise codec/feature slices & no_std doctests
+├── pgo_bolt_gate.sh            (642 lines) # scripts/pgo_bolt_gate.sh:1-642       — Multi-stage PGO (-Cprofile-generate/use) + optional llvm-bolt gate
+├── run_no_std_tests.sh          (93 lines) # scripts/run_no_std_tests.sh:1-93     — Split no_std, no_std+alloc, isolated/pairwise codec/feature slices & no_std doctests
 ├── test_debug_fast.sh          (490 lines) # scripts/test_debug_fast.sh:1-490     — Non-contending debug build + LPT parallel tests + cached parallel doctests
-└── verify_guardrails.sh      (2,039 lines) # scripts/verify_guardrails.sh:1-2039  — Static guardrails, formal audit, Kani, 5 standards docs, 27 corpora, aarch64 & --json
+└── verify_guardrails.sh      (2,245 lines) # scripts/verify_guardrails.sh:1-2245  — Static guardrails, formal audit, Kani, 5 standards docs + TECH_AND_STANDARDS.md, 35 corpora, aarch64 & --json
 
 .githooks/
 ├── pre-commit                   (11 lines) # .githooks/pre-commit:1-11            — Standards check + verify_guardrails.sh --pre-commit --strict-provenance
-└── pre-push                    (196 lines) # .githooks/pre-push:1-196             — Full local CI (metadata, tests, single-codec, tokio-async, bench clippy, conformance, httpbin, bloat, fuzz, doc, no_std, SIMD+override, aarch64, Miri, Kani, competitor rustfmt)
+└── pre-push                    (169 lines) # .githooks/pre-push:1-169             — Full local CI (metadata, tests, single-codec, tokio-async, bench clippy, conformance, httpbin, bloat, fuzz, doc, no_std, SIMD+override, aarch64, Miri, Kani, competitor rustfmt)
 ```
 
 ---
 
 ## Part 2: Scripts Reference (`scripts/`, Line-Cited)
 
-### 1. `scripts/verify_guardrails.sh` (`scripts/verify_guardrails.sh:1-2039`)
+### 1. `scripts/verify_guardrails.sh` (`scripts/verify_guardrails.sh:1-2245`)
 Automated static guardrail, formal-verification, and machine-readable compliance JSON gate invoked by both `.githooks/pre-commit` (with `--pre-commit`) and `.githooks/pre-push`.
 
 - **CLI, Fast Linker & Compliance JSON Infrastructure**:
-  - `log_msg` (`scripts/verify_guardrails.sh:25-31`), `usage` (`scripts/verify_guardrails.sh:33-112`), `record_check` (`scripts/verify_guardrails.sh:226-243`).
-  - `emit_compliance_report` (`scripts/verify_guardrails.sh:244-462`) & `cleanup_and_report` (`scripts/verify_guardrails.sh:463-470`): Emits schema v1 compliance JSON (`--json` / `--report-json <path>`) with `compliance_metadata` (`framework_versions` OWASP ASVS `5.0` / NIST SP 800-53 `Rev. 5` / NIST SSDF `SP 800-218 v1.1` / `iso_29119` + `check_totals`), truthful `compliance_summary` (only verified `pass` checks populate top-level arrays; skipped/failed checks go exclusively to `by_status.skipped` / `by_status.failed` with `control_status` precedence `failed > skipped > verified`), and genuine OWASP ASVS 5.0 IDs.
-  - Invokes `mh_enable_fast_linker` (`scripts/verify_guardrails.sh:2001`) before running `--feature-matrix` / pre-commit cargo subcommands so `mold`/`lld` is auto-enabled whenever installed without clobbering user `RUSTFLAGS`.
-- **Static & Formal Enforcement Phases (`scripts/verify_guardrails.sh:668-1712`)**:
-  1. **Forbidden attributes (`scripts/verify_guardrails.sh:668-680`)**: Scans all `296` workspace Rust files for `#[allow(...)]`, `#![allow(...)]`, `#[ignore]`, and `#[rustfmt::skip]`.
-  2. **Inline `#[cfg(*test*)]`, panic-freedom & strict-provenance (`scripts/verify_guardrails.sh:681-760`)**: Scans all `112` library `src/` files for zero inline `#[cfg(*test*)]`, zero `.unwrap()` / `todo!(` / `unimplemented!(`, zero hot-path/unaudited `.expect(` / `panic!(` / `unreachable!(`, and `0` raw ptr-to-int casts (`STRICT_PROVENANCE=1` by default; `--strict-provenance-zero` rejects legacy sites too).
-  3. **Formal proof-shortcut & hole sweep (`scripts/verify_guardrails.sh:761-807`)**: Scans all `118` verification files for `unproved`, `proved = False`, `--unproved`, `sorry`, `admit`, `axiom`/`"axioms"`, and open AnTT holes (`?` / `?name`).
-  4. **Staged Rattle crate wiring & AnTT contract syntax (`scripts/verify_guardrails.sh:808-845`)**: Verifies all `18` crates under `verification/rattle/` have `BUILD.bazel`, `specs/Lib.antt`, `proofs/Invariants.antt`, and `proofs/Lib.antt`, are listed in `verification/rattle/BUILD.bazel`, and use valid AnTT contract operators.
-  5. **Rust symbol-citation drift sweep (`scripts/verify_guardrails.sh:846-958`)**: Verifies all `4,758` `marbhttp-*/src/*.rs::Symbol` citations across `verification/` resolve against live Rust source.
-  6. **Static Kani harness audit (`scripts/verify_guardrails.sh:959-1019`)**: Audits all `136` Kani harnesses (`96` in `bench/src/kani_proofs.rs` + `40` in `marbhttp-header/src/kani_proofs.rs`) for zero `kani::assume(false)`, vacuous `kani::assert(true)`, or empty stubs.
-  7. **5-Document standards guardrail (`scripts/verify_guardrails.sh:1020-1141`)**: Enforces all **5** required docs under `ref/standards/` (`README.md`, `certifications-and-security.md`, `compliance-traceability.md`, `perf-and-simd-tech.md`, `test-suites-and-corpora.md`) exist and are non-empty, and verifies every backticked file/brace/symbol ref and cited `cargo test -p <crate> --test <target>` target resolves on disk.
-  8. **Official corpora synchronization (`scripts/verify_guardrails.sh:1142-1176`)**: Verifies 1:1 parity between `bench/verify/fetch_official_corpora.sh` (`26` pinned fetches, expanding `wpt-cookies-cors` into `wpt-cookies` + `wpt-cors`) and `bench/src/bin/rfc_conformance.rs::run_official_corpora` (**`27` official corpora synchronized**).
-  9. **`aarch64` NEON `cfg` sweep (`scripts/verify_guardrails.sh:1177-1234`)**: Verifies `80` `aarch64` `cfg` blocks and `6` NEON functions across `marbhttp-header/src/`.
-  10. **Per-domain Rattle coverage tracker & non-regression ratchets (`scripts/verify_guardrails.sh:1235-1712`)**: Measures `2,689` `#[total]` kernels / `2,039` slice+loop / `120,503` fn LOC across `7` domains, and enforces the honest `dedup_exec` ratchets (`scripts/verify_guardrails.sh:1611-1635`: global `dedup_exec >= 61,000` [currently `61,783 / 118,446 = 52.16%`] and per-domain floor `>= 50.0%` across all 7 domains [currently `7/7 >= 51.1%`]).
-- **Dynamic Formal, Differential & Cross-Arch Gates (`scripts/verify_guardrails.sh:1713-2039`)**:
-  - `resolve_antt_bin` (`L1713-1716`), `resolve_rattle_module_dir` (`L1717-1720`), `run_cmd_logged` (`L1721-1728`).
-  - **6a. Stage 1 AnTT (`L1729-1753`)**, **6b. Stage 2 Rattle Bazel (`L1754-1784`)**, **6c. Rattle differential parity (`L1785-1801`, `220/220` tests, skipped with `--skip-rattle-diff`)**, **6d. Local Kani (`L1802-1830`, hollow-run refusal)**, **6e. Offline self-tests (`L1831-1897`, skipped with `--skip-offline-tests`)**, **6f. `aarch64` cross-compile & QEMU NEON test visibility (`L1898-1964`, skipped with `--skip-aarch64`)**, **`--pre-commit` (`L1965-1999`)**, and **`--feature-matrix` (`L2000-2039`)**.
+  - `log_msg`, `usage`, `record_check`, `emit_compliance_report`, and `cleanup_and_report`: Emits schema v1 compliance JSON (`--json` / `--report-json <path>`) with `compliance_metadata` (`framework_versions` OWASP ASVS `5.0` / NIST SP 800-53 `Rev. 5` / NIST SSDF `SP 800-218 v1.1` / `iso_29119` + `check_totals`), truthful `compliance_summary` (only verified `pass` checks populate top-level arrays; skipped/failed checks go exclusively to `by_status.skipped` / `by_status.failed` with `control_status` precedence `failed > skipped > verified`), `tech_standards_symbols_verified`, and genuine OWASP ASVS 5.0 IDs.
+  - Invokes `mh_enable_fast_linker` before running `--feature-matrix` / pre-commit cargo subcommands so `mold`/`lld` is auto-enabled whenever installed without clobbering user `RUSTFLAGS`.
+- **Static & Formal Enforcement Phases**:
+  1. **Forbidden attributes**: Scans all `300` workspace Rust files for `#[allow(...)]`, `#![allow(...)]`, `#[ignore]`, and `#[rustfmt::skip]`.
+  2. **Inline `#[cfg(*test*)]`, panic-freedom & strict-provenance**: Scans all `112` library `src/` files for zero inline `#[cfg(*test*)]`, zero `.unwrap()` / `todo!(` / `unimplemented!(`, zero hot-path/unaudited `.expect(` / `panic!(` / `unreachable!(`, and `0` raw ptr-to-int casts (`STRICT_PROVENANCE=1` by default; `--strict-provenance-zero` rejects legacy sites too).
+  3. **Formal proof-shortcut & hole sweep**: Scans all `118` verification files for `unproved`, `proved = False`, `--unproved`, `sorry`, `admit`, `axiom`/`"axioms"`, and open AnTT holes (`?` / `?name`).
+  4. **Staged Rattle crate wiring & AnTT contract syntax**: Verifies all `18` crates under `verification/rattle/` have `BUILD.bazel`, `specs/Lib.antt`, `proofs/Invariants.antt`, and `proofs/Lib.antt`, are listed in `verification/rattle/BUILD.bazel`, and use valid AnTT contract operators.
+  5. **Rust symbol-citation drift sweep**: Verifies all `4,940` `marbhttp-*/src/*.rs::Symbol` citations across `verification/` resolve against live Rust source.
+  6. **Static Kani harness audit**: Audits all `142` Kani harnesses (`102` in `bench/src/kani_proofs.rs` + `40` in `marbhttp-header/src/kani_proofs.rs`) for zero `kani::assume(false)`, vacuous `kani::assert(true)`, or empty stubs.
+  7. **5-Document standards & `TECH_AND_STANDARDS.md` guardrail**: Enforces all **5** required docs under `ref/standards/` (`664` path refs, `12` symbols, `106` test targets verified) AND `TECH_AND_STANDARDS.md` (`676` path refs, `129` Rust symbols verified, `0` lines `> 220` chars, unambiguous `**Used**` / `**Not Used**` table statuses, and live count parity for `18` Rattle crates, `3,020` specs, `2,842` kernels, `244/244` `rattle_differential`, `142` Kani harnesses, `12` libFuzzer targets / `132` seeds, `35` corpora, `go-httpbin` `**Used**`, and ARM SVE2 `**Used**`).
+  8. **Official corpora synchronization**: Verifies 1:1 parity between `bench/verify/fetch_official_corpora.sh` (`34` pinned fetches, expanding `wpt-cookies-cors` into `wpt-cookies` + `wpt-cors`) and `bench/src/bin/rfc_conformance.rs::run_official_corpora` (**`35` official corpora synchronized**).
+  9. **`aarch64` NEON `cfg` sweep**: Verifies `88` `aarch64` `cfg` blocks and `6` NEON functions across `marbhttp-header/src/`.
+  10. **Per-domain Rattle coverage tracker & non-regression ratchets**: Measures `2,842` `#[total]` kernels / `2,186` slice+loop / `126,131` fn LOC across `7` domains, and enforces the honest `dedup_exec` ratchets (global `dedup_exec >= 61,000` [currently `65,456 / 121,251 = 53.98%`] and per-domain floor `>= 50.0%` across all 7 domains [currently `7/7 >= 53.1%`]).
+- **Dynamic Formal, Differential & Cross-Arch Gates**:
+  - **6a. Stage 1 AnTT**, **6b. Stage 2 Rattle Bazel**, **6c. Rattle differential parity (`244/244` tests, skipped with `--skip-rattle-diff`)**, **6d. Local Kani (hollow-run refusal)**, **6e. Offline self-tests (skipped with `--skip-offline-tests`)**, **6f. `aarch64` cross-compile & QEMU NEON test visibility (skipped with `--skip-aarch64`)**, **`--pre-commit`**, and **`--feature-matrix`**.
 
-### 2. `scripts/_compliance_common.sh` (`scripts/_compliance_common.sh:1-451`)
+### 2. `scripts/_compliance_common.sh` (`scripts/_compliance_common.sh:1-527`)
 Shared POSIX-`sh` helper library sourced by `.githooks/pre-commit`, `.githooks/pre-push`, `scripts/verify_guardrails.sh`, `scripts/run_no_std_tests.sh`, `scripts/test_debug_fast.sh`, and `bench/verify/run_security_verify.sh`:
 - **Fast Linker & Workspace Package Matrices**:
-  - `mh_enable_fast_linker` (`scripts/_compliance_common.sh:16-29`): Auto-enables `mold` or `lld` (`-C link-arg=-fuse-ld=...`) via `RUSTFLAGS` when available on Linux/x86-64 without overwriting existing caller flags or `-fuse-ld=` overrides.
+  - `mh_enable_fast_linker`: Auto-enables `mold` or `lld` (`-C link-arg=-fuse-ld=...`) via `RUSTFLAGS` when available on Linux/x86-64 without overwriting existing caller flags or `-fuse-ld=` overrides.
   - Shared package/feature lists (`MH_H1_PKGS`, `MH_H23_PKGS`, `MH_ALL_LIB_PKGS`, `MH_BODY_CODEC_FEATURES`, `MH_HEADER_SECURE_ISOLATED_FEATURES`, `MH_HEADER_SECURE_PAIRWISE_FEATURES`, `MH_H3_SLICE_FEATURES`) ensuring `.githooks/pre-push`, `scripts/run_no_std_tests.sh`, `scripts/verify_guardrails.sh`, and `bench/verify/run_security_verify.sh` test the exact same `no_std`/feature matrices.
 - **Lockfiles, Standards Docs & Corpora**:
-  - `mh_check_lockfiles` (`L30-42`): Locked `cargo metadata --locked --format-version 1` across root workspace, `fuzz/`, and `marbhttp-header/fuzz/`.
-  - `mh_check_standards_docs` (`L43-58`): Verifies all **5** required `ref/standards/*.md` files exist and are non-empty.
-  - `mh_resolve_h2spec_bin` (`L59-74`), `mh_has_h2spec` (`L75-78`), `mh_resolve_cached_corpora_dir` (`L79-107`): Probes `H2SPEC_BIN`/`H2SPEC_DIR`/`PATH` and `MH_CORPORA_DIR` / `$XDG_CACHE_HOME/mh_corpora` / `/tmp/mh_corpora`.
-  - `mh_run_rfc_conformance` (`L108-137`): Runs `rfc_conformance` with cached corpora (and `--strict` when `STRICT_CONFORMANCE=1` or `h2spec` is present).
-- **`httpbin_mh` Differential Parity & Code-Size Bloat Gate**:
-  - `mh_run_httpbin_test_suite` (`L138-178`), `mh_run_httpbin_judge_suite` (`L179-263`), `mh_run_httpbin_python_and_judge_tests` (`L264-350`): Runs `bench/rattle-benchmark/test_httpbin.py` and differential `judge.py` against live `httpbin_mh` (strict non-skip by default when `python3` is available; `STRICT_HTTPBIN_DIFF=0` opts out explicitly).
-  - `mh_run_httpbin_mh_tests` (`L351-357`) & `mh_run_bytesink_bloat_gate` (`L358-363`): Runs `httpbin_mh_smoke` + `httpbin_mh_parity` + Python/judge parity, and `bench/verify/check_bytesink_bloat.sh`.
+  - `mh_check_lockfiles`: Locked `cargo metadata --locked --format-version 1` across root workspace, `fuzz/`, and `marbhttp-header/fuzz/`.
+  - `mh_check_standards_docs`: Verifies all **5** required `ref/standards/*.md` files exist and are non-empty.
+  - `mh_resolve_h2spec_bin`, `mh_has_h2spec`, `mh_resolve_cached_corpora_dir`: Probes `H2SPEC_BIN`/`H2SPEC_DIR`/`PATH` and `MH_CORPORA_DIR` / `$XDG_CACHE_HOME/mh_corpora` / `/tmp/mh_corpora`.
+  - `mh_run_rfc_conformance`: Runs `rfc_conformance` with cached corpora (and `--strict` when `STRICT_CONFORMANCE=1` or `h2spec` is present).
+- **`httpbin_mh` & `go-httpbin` Differential Parity + Code-Size Bloat Gate**:
+  - `mh_run_httpbin_test_suite`, `mh_run_httpbin_judge_suite`, `mh_run_httpbin_python_and_judge_tests`, and `go-httpbin` side-by-side differential helper: Runs `bench/rattle-benchmark/test_httpbin.py` and differential `judge.py` against live `httpbin_mh` (and `go-httpbin` when built/configured).
+  - `mh_run_httpbin_mh_tests` & `mh_run_bytesink_bloat_gate`: Runs `httpbin_mh_smoke` + `httpbin_mh_parity` + Python/judge parity, and `bench/verify/check_bytesink_bloat.sh`.
 - **Formal Tooling & Cross-Arch Probes**:
-  - `mh_resolve_antt_bin` (`L364-385`), `mh_resolve_rattle_module_dir` (`L386-398`), `mh_resolve_bazel_bin` (`L399-410`), `mh_list_kani_packages` (`L411-423`), `mh_kani_count_verified` (`L424-432`), `mh_has_aarch64_target` (`L433-436`), `mh_resolve_qemu_aarch64_bin` (`L437-448`), `mh_has_aarch64_linker` (`L449-451`).
+  - `mh_resolve_antt_bin`, `mh_resolve_rattle_module_dir`, `mh_resolve_bazel_bin`, `mh_list_kani_packages`, `mh_kani_count_verified`, `mh_has_aarch64_target`, `mh_resolve_qemu_aarch64_bin`, `mh_has_aarch64_linker`.
 
-### 3. `scripts/run_no_std_tests.sh` (`scripts/run_no_std_tests.sh:1-97`)
+### 3. `scripts/run_no_std_tests.sh` (`scripts/run_no_std_tests.sh:1-93`)
 Dedicated split `no_std`, `no_std + alloc`, and isolated/pairwise feature-slice verification runner (replaces duplicated inline loops across `.githooks/pre-push` and manual local runs):
 - `usage` (`scripts/run_no_std_tests.sh:13-34`): Supports `--check-only` (fast `cargo check` compile-only mode) and `--skip-doc`.
 - Invokes `mh_enable_fast_linker` (`L58`) and defines `run_cargo` (`L60-66`).
@@ -90,19 +88,19 @@ Primary fast local debug test runner shared by `.githooks/pre-push`, `scripts/ru
 Miri undefined-behavior and strict-provenance verification script:
 - `usage` (`scripts/miri_verify.sh:10-40`), `run_miri` (`scripts/miri_verify.sh:93-170`): Enforces `-Zmiri-strict-provenance` by default (`STRICT_PROVENANCE=1`), fails non-zero if any invocation executes `0` tests, and supports `--quick`, `--full`, and `--check-targets` (validates every Miri target resolves via stable `cargo test --list`).
 
-### 6. `scripts/_bench_gate_common.sh` (`scripts/_bench_gate_common.sh:1-209`)
+### 6. `scripts/_bench_gate_common.sh` (`scripts/_bench_gate_common.sh:1-218`)
 Shared Bash helper sourced by `scripts/perf_stat_gate.sh` and `scripts/pgo_bolt_gate.sh`:
-- `gate_require_val` (`L8-17`), `gate_require_pos_int` (`L18-27`), `gate_require_nonneg_float` (`L28-39`), `gate_parse_bins` (`L40-62`, validating `--bins` CSV against the supported hot-benchmark allowlist including `e2e_bench` and `httpbin_mh`), `gate_bench_feature_args` (`L63-78`), `gate_run_httpbin_workload` (`L79-194`, drives loopback `httpbin_mh` training/PMU traffic), and `gate_native_rustflags` (`L195-209`).
+- `gate_require_val`, `gate_require_pos_int`, `gate_require_nonneg_float`, `gate_parse_bins` (validating `--bins` CSV against the supported hot-benchmark allowlist including `e2e_bench` and `httpbin_mh`), `gate_bench_feature_args`, `gate_run_httpbin_workload` (drives loopback `httpbin_mh` training/PMU traffic), and `gate_native_rustflags`.
 
 ### 7. `scripts/perf_stat_gate.sh` (`scripts/perf_stat_gate.sh:1-632`)
 Local Linux `perf stat` hardware PMU counter regression gate (`cycles`, `instructions`, `IPC`, `L1-dcache-load-misses`, `branch-misses`, `LLC-load-misses`):
-- `log_msg` (`scripts/perf_stat_gate.sh:25-31`), `usage` (`scripts/perf_stat_gate.sh:33-92`), `analyze_perf_results` (`scripts/perf_stat_gate.sh:194-395`), `run_self_test` (`scripts/perf_stat_gate.sh:397-524`), `degrade_or_fail` (`scripts/perf_stat_gate.sh:526-540`).
+- `log_msg`, `usage`, `analyze_perf_results`, `run_self_test`, `degrade_or_fail`.
 - Supports `--bins <csv>` (including `e2e_bench` and `httpbin_mh` via `_bench_gate_common.sh`), `--iters <N>`, `--save-baseline` / `--compare-baseline`, `--strict`, `--check` / `--dry-run`, `--self-test` (exercised offline by `verify_guardrails.sh`), and `--json`.
 - Gracefully degrades in virtualized containers where hardware PMU counters are unavailable unless `--strict` is passed.
 
-### 8. `scripts/pgo_bolt_gate.sh` (`scripts/pgo_bolt_gate.sh:1-618`)
+### 8. `scripts/pgo_bolt_gate.sh` (`scripts/pgo_bolt_gate.sh:1-642`)
 Multi-stage PGO (`-Cprofile-generate` -> `llvm-profdata merge` -> `-Cprofile-use`) + optional post-link `llvm-bolt` (`-reorder-blocks=ext-tsp -reorder-functions=hfsort -split-functions`) regression gate:
-- `log_msg` (`scripts/pgo_bolt_gate.sh:22-28`), `usage` (`scripts/pgo_bolt_gate.sh:30-94`), `compare_pgo_results` (`scripts/pgo_bolt_gate.sh:161-275`), `run_self_test` (`scripts/pgo_bolt_gate.sh:277-387`), `resolve_llvm_profdata` (`scripts/pgo_bolt_gate.sh:389-410`).
+- `log_msg`, `usage`, `compare_pgo_results`, `run_self_test`, `resolve_llvm_profdata`.
 - Supports `--bins <csv>`, `--max-regression-pct <float>` (default `5.0%`), `--min-delta-ns <float>` (default `1.5 ns`), `--strict`, `--check` / `--dry-run`, `--self-test` (exercised offline by `verify_guardrails.sh`), and `--json`.
 
 ---
@@ -112,25 +110,26 @@ Multi-stage PGO (`-Cprofile-generate` -> `llvm-profdata merge` -> `-Cprofile-use
 ### 1. `.githooks/pre-commit` (POSIX `sh`, `.githooks/pre-commit:1-11`)
 - Sources `scripts/_compliance_common.sh` (`.githooks/pre-commit:7-8`), runs `mh_check_standards_docs pre-commit` (`.githooks/pre-commit:10`), and delegates to `bash scripts/verify_guardrails.sh --pre-commit --strict-provenance "$@"` (`.githooks/pre-commit:11`), which runs static guardrails, locked metadata (workspace + both fuzz crates), `rustfmt`, and split `no_std` / `alloc` / workspace / fuzz Clippy (`-D warnings`).
 
-### 2. `.githooks/pre-push` (POSIX `sh`, `.githooks/pre-push:1-196`)
-Comprehensive local CI orchestrated via `run_step` (`.githooks/pre-push:18-31`):
-- **Fast Linker & `RUSTDOCFLAGS` Preservation**: Calls `mh_enable_fast_linker` (`.githooks/pre-push:15`) and constructs `DOC_FLAGS="${RUSTDOCFLAGS:+${RUSTDOCFLAGS} }-D warnings"` (`.githooks/pre-push:16`) so caller-provided `RUSTDOCFLAGS` are preserved rather than overwritten.
-- **Helper Functions**: `check_lockfile` (`L33-36`), `check_standards_compliance` (`L37-41`, running `verify_guardrails.sh --strict-provenance --skip-aarch64`), `check_rustfmt_fuzz` (`L42-46`), `check_rustfmt_competitors` (`L47-63`, standalone `rustfmt --config-path rustfmt.toml --edition 2024` diff check over `bench/competitors_ext/**/*.rs`), `check_build_fuzz` (`L64-68`), `check_clippy_fuzz` (`L69-72`).
-- **Gate Sequence (`L74-196`)**:
+### 2. `.githooks/pre-push` (POSIX `sh`, `.githooks/pre-push:1-169`)
+Comprehensive local CI orchestrated via `run_step`:
+- **Fast Linker & `RUSTDOCFLAGS` Preservation**: Calls `mh_enable_fast_linker` and constructs `DOC_FLAGS="${RUSTDOCFLAGS:+${RUSTDOCFLAGS} }-D warnings"` so caller-provided `RUSTDOCFLAGS` are preserved rather than overwritten.
+- **Helper Functions**: `check_lockfile`, `check_standards_compliance` (running `verify_guardrails.sh --strict-provenance --skip-aarch64`), `check_rustfmt_fuzz`, `check_rustfmt_competitors` (standalone `rustfmt --config-path rustfmt.toml --edition 2024` diff check over `bench/competitors_ext/**/*.rs`), `check_build_fuzz`, `check_clippy_fuzz`.
+- **Gate Sequence**:
   - `check_lockfile`, `check_standards_compliance`, `scripts/test_debug_fast.sh`, release `--workspace --lib --tests --bins`, `mh_run_rfc_conformance`, `mh_run_httpbin_mh_tests`, `mh_run_bytesink_bloat_gate`, `sec_diff`, `difffuzz --iters 2000`, `fuzz_all --iters 500`, `proto_harness --self-test`.
-  - 5-matrix `env RUSTDOCFLAGS="$DOC_FLAGS" cargo doc` (`L85-89`: workspace, H1 `no_std`, H2/H3 `no_std`, all-lib `alloc`, and `marbhttp-h3` Quinn features).
-  - Split `no_std`, `alloc`, and isolated single-codec (`deflate`/`brotli`/`zstd`) tests for `marbhttp-body` and `marbhttp-body-secure`, `marbhttp-h2 --features tokio-async` Clippy + tests, `bench --all-features` Clippy, and unconditional `marbhttp-h3 --features std,quinn-proto,quinn-proto-ring,quinn` Clippy + tests (`L90-99`).
-  - 5-tier x86-64 SIMD matrix + `simd-tier-override` tests (`L100-118`) and `aarch64` cross-check / QEMU NEON tests (`L119-159`, strict when `STRICT_AARCH64=1`).
-  - `miri_verify.sh --check-targets` (+ optional `--quick`, `L160-163`), optional `verify_guardrails.sh --verify-kani` (`L164-168`), optional `marbhttp-h3 --features tokio-quiche` (`L169-180`), offline competitor tests (`bench/competitors_ext/test_*.sh` + `test_merge_report.py`, `L181-193`), `check_rustfmt_competitors` (`L194`), and locked fuzz fmt/check/Clippy across both `fuzz/` and `marbhttp-header/fuzz/` (`L195-196`).
+  - 5-matrix `env RUSTDOCFLAGS="$DOC_FLAGS" cargo doc` (workspace, H1 `no_std`, H2/H3 `no_std`, all-lib `alloc`, and `marbhttp-h3` Quinn features).
+  - Split `no_std`, `alloc`, and isolated single-codec (`deflate`/`brotli`/`zstd`) tests for `marbhttp-body` and `marbhttp-body-secure`, `marbhttp-h2 --features tokio-async` Clippy + tests, `bench --all-features` Clippy, and unconditional `marbhttp-h3 --features std,quinn-proto,quinn-proto-ring,quinn` Clippy + tests.
+  - 5-tier x86-64 SIMD matrix + `simd-tier-override` tests and `aarch64` cross-check / QEMU NEON tests (strict when `STRICT_AARCH64=1`).
+  - `miri_verify.sh --check-targets` (+ optional `--quick`), optional `verify_guardrails.sh --verify-kani`, optional `marbhttp-h3 --features tokio-quiche`, offline competitor tests (`bench/competitors_ext/test_*.sh` + `test_merge_report.py`), `check_rustfmt_competitors`, and locked fuzz fmt/check/Clippy across both `fuzz/` and `marbhttp-header/fuzz/`.
 
 ---
 
-## Part 4: Cross-Reference — `bench/verify/run_security_verify.sh` (`bench/verify/run_security_verify.sh:1-2512`)
+## Part 4: Cross-Reference — `bench/verify/run_security_verify.sh` (`bench/verify/run_security_verify.sh:1-2695`)
 
-While tracked under `bench/verify/` (see `ref/bench.md`), `bench/verify/run_security_verify.sh` shares `scripts/_compliance_common.sh` (`mh_enable_fast_linker` at `bench/verify/run_security_verify.sh:11`) and mirrors/extends the script gates:
-- **Self-Test Coverage (`bench/verify/run_security_verify.sh:1665-1679`)**: Verifies `mh_enable_fast_linker` and `RUSTDOCFLAGS` preservation alongside compliance JSON schema truthfulness and oracle gating (`--self-test`).
-- **Feature, Single-Codec & `simd-tier-override` Matrices (`bench/verify/run_security_verify.sh:1816-1828`)**: Runs `simd-tier-override` and single-codec (`deflate`/`brotli`/`zstd`) checks in addition to full `no_std`/`alloc` and `tokio-async`/`quinn` matrices.
-- **Native / Cross-Check / QEMU `aarch64` NEON Matrix (`bench/verify/run_security_verify.sh:1829-1870`)**: Executes native `aarch64` NEON tests on ARM64 hosts, or cross-compiles and runs `marbhttp-header` NEON tests under `qemu-aarch64` on x86-64 hosts (recording truthful `pass`/`skip`/`fail` status in `--json` / `--report-json`).
+While tracked under `bench/verify/` (see `ref/bench.md`), `bench/verify/run_security_verify.sh` shares `scripts/_compliance_common.sh` (`mh_enable_fast_linker`) and mirrors/extends the script gates:
+- **Self-Test Coverage**: Verifies `mh_enable_fast_linker` and `RUSTDOCFLAGS` preservation alongside compliance JSON schema truthfulness and oracle gating (`--self-test`).
+- **H1 Wire-Conformance Oracle & `go-httpbin`**: Includes `run_h1_wire_conformance_oracle` and side-by-side `go-httpbin` differential parity checks against `httpbin_mh`.
+- **Feature, Single-Codec & `simd-tier-override` Matrices**: Runs `simd-tier-override` and single-codec (`deflate`/`brotli`/`zstd`) checks in addition to full `no_std`/`alloc` and `tokio-async`/`quinn` matrices.
+- **Native / Cross-Check / QEMU `aarch64` NEON Matrix**: Executes native `aarch64` NEON tests on ARM64 hosts, or cross-compiles and runs `marbhttp-header` NEON tests under `qemu-aarch64` on x86-64 hosts (recording truthful `pass`/`skip`/`fail` status in `--json` / `--report-json`).
 
 ---
 

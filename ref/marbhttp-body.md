@@ -1,14 +1,14 @@
 # `marbhttp-body` — Technical Reference
 
-`marbhttp-body` is a pure-safe (`#![forbid(unsafe_code)]`), `#![no_std]`-capable HTTP/1.1 body framing, feature-gated streaming compression, structured payload, vectored I/O, and digest crate with zero external runtime dependencies beyond `marbhttp-header-secure` (`12` `.rs` source modules + `brotli_dict.bin`, `30,266` LOC at `HEAD` `640119ef`; `18` total source modules together with `marbhttp-body-secure`).
+`marbhttp-body` is a pure-safe (`#![forbid(unsafe_code)]`), `#![no_std]`-capable HTTP/1.1 body framing, feature-gated streaming compression (including RFC 7692 `ws_deflate`), structured payload, vectored I/O, and digest crate with zero external runtime dependencies beyond `marbhttp-header-secure` (`12` `.rs` source modules + `marbhttp-body/src/brotli_dict.bin`, `31,060` LOC at `HEAD` `4a204342`, post-PR `#1113`; `18` total source modules together with `marbhttp-body-secure`).
 
-- **Crate root**: `marbhttp-body/src/lib.rs` (audited at `HEAD` `640119ef`)
+- **Crate root**: `marbhttp-body/src/lib.rs` (audited at `HEAD` `4a204342`; re-exports `ws_deflate` codecs from `codec.rs`)
 - **Safety & Attributes**: `#![cfg_attr(not(feature = "std"), no_std)]`, `#![forbid(unsafe_code)]`, `#![deny(missing_docs)]`
 - **Dependencies**: `marbhttp-header-secure` (`default-features = false`) only.
 - **Features (`marbhttp-body/Cargo.toml`)**:
   - `default = ["std", "deflate", "brotli", "zstd"]`
   - `alloc = ["marbhttp-header-secure/alloc"]`
-  - `deflate = ["alloc"]` (gates RFC 1951/1950/1952 `Deflate*`/`Zlib*`/`Gzip*` codecs)
+  - `deflate = ["alloc"]` (gates RFC 1951/1950/1952 `Deflate*`/`Zlib*`/`Gzip*` and RFC 7692 `ws_deflate` codecs)
   - `brotli = ["alloc"]` (gates RFC 7932 `Brotli*` and RFC 9842 `Dcb*` codecs)
   - `zstd = ["alloc"]` (gates RFC 8878 `Zstd*` and RFC 9842 `Dcz*` codecs)
   - `std = ["alloc", "marbhttp-header-secure/std", "deflate", "brotli", "zstd"]`
@@ -17,36 +17,40 @@
 
 ## Part 1: Structure, Module Hierarchy & Cross-Crate Communication
 
-### Directory & File Tree (`12` `.rs` source modules + `brotli_dict.bin`, `30,266` LOC at `HEAD` `640119ef`)
+### Directory & File Tree (`12` `.rs` source modules + `brotli_dict.bin`, `31,060` LOC at `HEAD` `4a204342` — `0` Omitted)
 
 ```text
 marbhttp-body/
-├── Cargo.toml
-├── README.md
-├── examples/chunked_roundtrip.rs       (49 lines) # Self-contained chunked encode/decode roundtrip example
+├── marbhttp-body/Cargo.toml
+├── marbhttp-body/LICENSE-APACHE (201L) / marbhttp-body/LICENSE-MIT (20L)
+├── marbhttp-body/README.md (271L)
+├── marbhttp-body/examples/chunked_roundtrip.rs (49L) # Self-contained chunked encode/decode roundtrip example
 ├── src/
-│   ├── lib.rs            (4,667 lines) # Chunked (pull/buffered/in-place/split), CL, CloseDelimited, BodyDecoder,
-│   │                                   # ChunkedEncoder, BodyEncoder, VectoredChunk, encode mod, CollectedBody
-│   ├── body.rs           (1,323 lines) # Body trait, BodyFrame, Empty, Full, Limited, Either, WithTrailers, IterBody, PullByteSource
-│   ├── codec.rs          (6,354 lines) # StreamCodec, DecompressionGuard, BoundedDecoder, Aligned64 CRC32/Adler32 & Huffman tables,
-│   │                                   # shared canonical_next_codes/fill_huff_stride, feature-gated Deflate/Zlib/Gzip + RFC 9842 dcb/dcz, CodecWriter/Reader
-│   ├── brotli.rs         (3,775 lines) # Feature `brotli`: RFC 7932 BrotliDecoder, BrotliEncoder, BrotliSharedDictionary, lazy BROTLI_STATIC_DICT_INDEX, Aligned64 LUTs
-│   ├── brotli_dict.bin                 # Embedded RFC 7932 static dictionary (122,784 bytes)
-│   ├── zstd.rs           (3,824 lines) # Feature `zstd`: RFC 8878 ZstdDecoder, ZstdEncoder, ZstdDecoderDictionary/EncoderDictionary, Aligned64 FSE/code tables
-│   ├── multipart.rs      (4,083 lines) # Multipart streaming decoder/encoder (is_tchar_byte, PullByteSource, vectored IoSlice writes), builders
-│   ├── form.rs           (1,048 lines) # application/x-www-form-urlencoded decoder/encoder, FormIter, FormWriter
-│   ├── sse.rs            (1,656 lines) # WHATWG Server-Sent Events SseDecoder/SseEncoder/SseEvent, IoSliceBatch vectored SseWriter, SseBody
-│   ├── ndjson.rs           (719 lines) # NDJSON & RFC 7464 json-seq decoder/encoder/reader, IoSliceBatch vectored NdjsonWriter
-│   ├── digest.rs           (596 lines) # RFC 9530 Digest negotiation + re-exports Sha256/Sha384/Sha512 from marbhttp-header-secure::sig_crypto
-│   ├── io.rs             (1,313 lines) # std::io IoSliceBatch, BodyReader/BodyWriter (vectored I/O), BufferedReaderCore (PullByteSource)/WriterCore
-│   └── transcode.rs        (908 lines) # Streaming Content-Encoding negotiation (zero-cost AcceptEncoding wrapper), ContentTranscoder, TranscodeBody
-└── tests/
-    ├── integration.rs                  # Consolidated integration test binary
-    ├── common/ (4 files)               # mod.rs, codec.rs, drivers.rs, io.rs
-    ├── mp_common/ (2 files)            # mod.rs, driver.rs
-    └── cases/ (13 case modules)        # api_coverage.rs, body_trait.rs, brotli_conformance.rs, chunked.rs,
-                                        # codec_parity_transcode.rs, competitor_parity.rs, digest.rs, gzip_zstd_brotli.rs,
-                                        # multipart.rs, sse_form.rs, streaming_codecs.rs, zstd_conformance.rs, zstd_dict.rs
+│   ├── marbhttp-body/src/lib.rs            (4,671 lines) # Chunked (pull/buffered/in-place/split), CL, CloseDelimited, BodyDecoder, ChunkedEncoder, BodyEncoder, VectoredChunk, encode, CollectedBody, ws_deflate re-exports
+│   ├── marbhttp-body/src/body.rs           (1,323 lines) # Body trait, BodyFrame, Empty, Full, Limited, Either, WithTrailers, IterBody, PullByteSource
+│   ├── marbhttp-body/src/codec.rs          (6,748 lines) # StreamCodec, DecompressionGuard, BoundedDecoder, Aligned64 CRC32/Adler32 & Huffman tables, Deflate/Zlib/Gzip + ws_deflate (RFC 7692) + RFC 9842 dcb/dcz, CodecWriter/Reader
+│   ├── marbhttp-body/src/brotli.rs         (3,908 lines) # Feature `brotli`: RFC 7932 BrotliDecoder, BrotliEncoder, BrotliSharedDictionary, lazy BROTLI_STATIC_DICT_INDEX, Aligned64 LUTs
+│   ├── marbhttp-body/src/brotli_dict.bin     (431 lines) # Embedded RFC 7932 static dictionary (122,784 bytes)
+│   ├── marbhttp-body/src/zstd.rs           (3,927 lines) # Feature `zstd`: RFC 8878 ZstdDecoder, ZstdEncoder, ZstdDecoderDictionary/EncoderDictionary, Aligned64 FSE/code tables
+│   ├── marbhttp-body/src/multipart.rs      (4,083 lines) # Multipart streaming decoder/encoder (is_tchar_byte, PullByteSource, vectored IoSlice writes), builders
+│   ├── marbhttp-body/src/form.rs           (1,048 lines) # application/x-www-form-urlencoded decoder/encoder, FormIter, FormWriter
+│   ├── marbhttp-body/src/sse.rs            (1,664 lines) # WHATWG Server-Sent Events SseDecoder/SseEncoder/SseEvent, IoSliceBatch vectored SseWriter, SseBody
+│   ├── marbhttp-body/src/ndjson.rs           (719 lines) # NDJSON & RFC 7464 json-seq decoder/encoder/reader, IoSliceBatch vectored NdjsonWriter
+│   ├── marbhttp-body/src/digest.rs           (596 lines) # RFC 9530 Digest negotiation + re-exports Sha256/Sha384/Sha512 from marbhttp-header-secure::sig_crypto
+│   ├── marbhttp-body/src/io.rs             (1,362 lines) # std::io IoSliceBatch, BodyReader/BodyWriter (vectored I/O), BufferedReaderCore (PullByteSource)/WriterCore
+│   └── marbhttp-body/src/transcode.rs      (1,011 lines) # Streaming Content-Encoding negotiation (zero-cost AcceptEncoding wrapper), ContentTranscoder, TranscodeBody
+└── tests/ (20 files — complete index)
+    ├── marbhttp-body/tests/integration.rs (40L)
+    ├── common/ (4 files): marbhttp-body/tests/common/mod.rs (121L), marbhttp-body/tests/common/codec.rs (205L), marbhttp-body/tests/common/drivers.rs (281L), marbhttp-body/tests/common/io.rs (230L)
+    ├── mp_common/ (2 files): marbhttp-body/tests/mp_common/mod.rs (22L), marbhttp-body/tests/mp_common/driver.rs (63L)
+    └── cases/ (13 case modules):
+        marbhttp-body/tests/cases/api_coverage.rs (924L), marbhttp-body/tests/cases/body_trait.rs (835L),
+        marbhttp-body/tests/cases/brotli_conformance.rs (497L), marbhttp-body/tests/cases/chunked.rs (2,046L),
+        marbhttp-body/tests/cases/codec_parity_transcode.rs (945L), marbhttp-body/tests/cases/competitor_parity.rs (607L),
+        marbhttp-body/tests/cases/digest.rs, marbhttp-body/tests/cases/gzip_zstd_brotli.rs (961L),
+        marbhttp-body/tests/cases/multipart.rs (1,700L), marbhttp-body/tests/cases/sse_form.rs (739L),
+        marbhttp-body/tests/cases/streaming_codecs.rs (1,860L), marbhttp-body/tests/cases/zstd_conformance.rs (895L),
+        marbhttp-body/tests/cases/zstd_dict.rs (322L)
 ```
 
 ### Policy-Parameterized Architecture (Shared with `marbhttp-body-secure`)
@@ -55,7 +59,7 @@ Rather than duplicating parser state machines, `marbhttp-body` parameterizes its
 - `BodyDecoder<P>`, `ClDecoder<P>`, `CloseDelimitedDecoder<P>`, `ChunkedEncoder<P>`, `BodyEncoder<P>`
 - `MultipartDecoder<P>` / `MultipartPolicy`, `FormDecoder<P>` / `FormPolicy`, `SseDecoder<P>` / `SsePolicy`, `NdjsonEncoder<P>` / `NdjsonEncodePolicy`
 
-`marbhttp-body-secure` (`6` source modules, `2,734` LOC; total `18` source modules across both body crates) plugs fail-closed security policies into these exact state machines with zero code duplication.
+`marbhttp-body-secure` (`6` source modules, `2,796` LOC; total `18` source modules across both body crates) plugs fail-closed security policies into these exact state machines with zero code duplication.
 
 ```text
 marbhttp-header-secure (ByteSink, Span, KnownHeader, TrailerAllowlist, ResponseFraming, Aligned64, is_tchar_byte)
