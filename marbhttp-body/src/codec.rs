@@ -581,12 +581,11 @@ fn crc32_fold_lut(vec: u32, lut: &[[u32; 16]; 8]) -> u32 {
 #[inline(always)]
 fn crc32_step8(c: u32, ch: [u8; 8]) -> u32 {
     let t = &CRC32_TABLES.0;
-    let lo = u32::from_le_bytes([ch[0], ch[1], ch[2], ch[3]]) ^ c;
-    let hi = u32::from_le_bytes([ch[4], ch[5], ch[6], ch[7]]);
-    let lo_hi = lo >> 16;
-    let hi_hi = hi >> 16;
-    ((t[7][(lo & 0xFF) as usize] ^ t[6][((lo >> 8) & 0xFF) as usize]) ^ (t[5][(lo_hi & 0xFF) as usize] ^ t[4][(lo_hi >> 8) as usize]))
-        ^ ((t[3][(hi & 0xFF) as usize] ^ t[2][((hi >> 8) & 0xFF) as usize]) ^ (t[1][(hi_hi & 0xFF) as usize] ^ t[0][(hi_hi >> 8) as usize]))
+    let q = u64::from_le_bytes(ch) ^ u64::from(c);
+    let lo = q as u32;
+    let hi = (q >> 32) as u32;
+    ((t[7][(lo & 0xFF) as usize] ^ t[6][((lo >> 8) & 0xFF) as usize]) ^ (t[5][((lo >> 16) & 0xFF) as usize] ^ t[4][(lo >> 24) as usize]))
+        ^ ((t[3][(hi & 0xFF) as usize] ^ t[2][((hi >> 8) & 0xFF) as usize]) ^ (t[1][((hi >> 16) & 0xFF) as usize] ^ t[0][(hi >> 24) as usize]))
 }
 #[inline(always)]
 fn crc32_4lane_block<'a, const BLK: usize, const LANE: usize>(mut c: u32, data: &'a [u8], lut: &[[u32; 16]; 8]) -> (u32, &'a [u8]) {
@@ -599,11 +598,11 @@ fn crc32_4lane_block<'a, const BLK: usize, const LANE: usize>(mut c: u32, data: 
         let (q2, _) = l2.as_chunks::<8>();
         let (q3, _) = l3.as_chunks::<8>();
         let (mut c0, mut c1, mut c2, mut c3) = (c, 0u32, 0u32, 0u32);
-        for (((&a, &b), &d), &e) in q0.iter().zip(q1).zip(q2).zip(q3) {
-            c0 = crc32_step8(c0, a);
-            c1 = crc32_step8(c1, b);
-            c2 = crc32_step8(c2, d);
-            c3 = crc32_step8(c3, e);
+        for i in 0..(LANE / 8) {
+            c0 = crc32_step8(c0, q0[i]);
+            c1 = crc32_step8(c1, q1[i]);
+            c2 = crc32_step8(c2, q2[i]);
+            c3 = crc32_step8(c3, q3[i]);
         }
         c = crc32_fold_lut(crc32_fold_lut(crc32_fold_lut(c0, lut) ^ c1, lut) ^ c2, lut) ^ c3;
     }
@@ -1574,10 +1573,9 @@ mod lz_common {
             self.pos = len;
         }
     }
-    /// Shared non-zero code-length scanner used by DEFLATE canonical Huffman builders.
-    #[cfg(feature = "deflate")]
+    /// Shared non-zero code-length scanner used by canonical Huffman builders.
     #[inline(always)]
-    pub(super) fn for_each_nonzero_len(lengths: &[u8], mut f: impl FnMut(usize, u8) -> Result<(), CodecError>) -> Result<(), CodecError> {
+    pub(super) fn for_each_nonzero_len(lengths: &[u8], mut f: impl FnMut(usize, u8) -> Result<(), super::CodecError>) -> Result<(), super::CodecError> {
         let (chunks, rem) = lengths.as_chunks::<8>();
         for (ci, ch) in chunks.iter().enumerate() {
             let mut w = u64::from_le_bytes(*ch);
@@ -2040,11 +2038,10 @@ mod lz_common {
         let bl_count = build_huff_core(n, max_bits, lens, a, sym_ids);
         if let Some(codes) = codes {
             let mut next_code = canonical_next_codes(&bl_count, usize::from(max_bits));
-            for (s, &l) in lens[..limit].iter().enumerate() {
-                if l > 0 {
-                    codes[s] = next_rev_code(&mut next_code, l);
-                }
-            }
+            let _ = for_each_nonzero_len(&lens[..limit], |s, l| {
+                codes[s] = next_rev_code(&mut next_code, l);
+                Ok(())
+            });
         }
     }
     /// Sparse Moffat-Katajainen Huffman code-length + canonical code builder operating only on pre-collected `active` symbol indices (caller guarantees `lens` is pre-zeroed).

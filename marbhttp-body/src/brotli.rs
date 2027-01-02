@@ -1622,12 +1622,14 @@ impl BrotliDecInner {
             dst.fill(sym as u8);
             return (dst.len(), None);
         }
-        let no_sub = trees_l.fast_slice_if_no_sub(0);
-        let (l_fast, l_fast_mask) = no_sub.unwrap_or_else(|| trees_l.fast_slice(0));
-        let mut n = if no_sub.is_some() { Self::decode_fast_literals::<false, false>(br, l_fast, l_fast_mask, dst).unwrap_or(0) } else { 0 };
+        if let Some((l_fast, l_fast_mask)) = trees_l.fast_slice_if_no_sub(0) {
+            return Self::decode_fast_literals::<false, true>(br, l_fast, l_fast_mask, dst);
+        }
+        let (l_fast, l_fast_mask) = trees_l.fast_slice(0);
+        let mut n = 0usize;
         while n < dst.len() {
-            if no_sub.is_none() && !l_fast.is_empty() && dst.len() - n >= 4 {
-                n += Self::decode_fast_literals::<true, false>(br, l_fast, l_fast_mask, &mut dst[n..]).unwrap_or(0);
+            if !l_fast.is_empty() && dst.len() - n >= 4 {
+                n += Self::decode_fast_literals::<true, false>(br, l_fast, l_fast_mask, &mut dst[n..]).0;
                 if n >= dst.len() {
                     break;
                 }
@@ -1848,7 +1850,7 @@ impl BrotliDecInner {
         }
     }
     #[inline(always)]
-    fn decode_fast_literals<const CHECK_SUB: bool, const HANDLE_TAIL: bool>(br: &mut BitReader<'_>, fast: &[u16], fast_mask: usize, dst: &mut [u8]) -> Result<usize, BrReadErr> {
+    fn decode_fast_literals<const CHECK_SUB: bool, const HANDLE_TAIL: bool>(br: &mut BitReader<'_>, fast: &[u16], fast_mask: usize, dst: &mut [u8]) -> (usize, Option<BrReadErr>) {
         let src = br.src;
         let (mut byte_pos, mut bits, mut nbits, mut p) = (br.byte_pos, br.bits, br.nbits, 0usize);
         let (chunks, _) = dst.as_chunks_mut::<4>();
@@ -1880,25 +1882,34 @@ impl BrotliDecInner {
             *chunk = [e0 as u8, e1 as u8, e2 as u8, e3 as u8];
             p += 4;
         }
-        if HANDLE_TAIL {
-            while p < dst.len() {
-                if nbits < 10 {
-                    Self::refill_fast_bits(src, &mut byte_pos, &mut bits, &mut nbits);
+        if HANDLE_TAIL && p < dst.len() {
+            if nbits < 30 {
+                Self::refill_fast_bits(src, &mut byte_pos, &mut bits, &mut nbits);
+            }
+            if nbits >= 30 && dst.len() - p <= 3 {
+                for slot in &mut dst[p..] {
+                    let e = fast[(bits as usize) & fast_mask];
+                    let l = (e >> 11) as u8;
+                    (bits, nbits, *slot) = (bits >> l, nbits - l, e as u8);
                 }
-                let e = fast[(bits as usize) & fast_mask];
-                let l = (e >> 11) as u8;
-                if nbits < l {
-                    (br.byte_pos, br.bits, br.nbits) = (byte_pos, bits, nbits);
-                    return Err(BrReadErr::NeedMore);
+                p = dst.len();
+            } else {
+                while p < dst.len() {
+                    if nbits < 10 {
+                        Self::refill_fast_bits(src, &mut byte_pos, &mut bits, &mut nbits);
+                    }
+                    let e = fast[(bits as usize) & fast_mask];
+                    let l = (e >> 11) as u8;
+                    if nbits < l {
+                        (br.byte_pos, br.bits, br.nbits) = (byte_pos, bits, nbits);
+                        return (p, Some(BrReadErr::NeedMore));
+                    }
+                    (bits, nbits, dst[p], p) = (bits >> l, nbits - l, e as u8, p + 1);
                 }
-                bits >>= l;
-                nbits -= l;
-                dst[p] = e as u8;
-                p += 1;
             }
         }
         (br.byte_pos, br.bits, br.nbits) = (byte_pos, bits, nbits);
-        Ok(p)
+        (p, None)
     }
     #[inline(always)]
     fn decode_fast_no_sub(br: &mut BitReader<'_>, tbl: &[u16], mask: usize) -> Result<usize, BrReadErr> {
@@ -1928,6 +1939,7 @@ impl BrotliDecInner {
         let (mut prev1, mut prev2, mode) = if SINGLE_TREE { (0, 0, 0) } else { (self.prev1, self.prev2, self.ctx_modes[0]) };
         let (trees_l, trees_i, trees_d) = (&self.trees_l, &self.trees_i, &self.trees_d);
         let (cmap_l, cmap_d) = (if SINGLE_TREE { &[][..] } else { &self.cmap_l[..64] }, if SINGLE_TREE { &[][..] } else { &self.cmap_d[..4] });
+        let l_fast = if SINGLE_TREE { trees_l.fast_slice_if_no_sub(0) } else { None };
         let i_fast = trees_i.fast_slice_if_no_sub(0);
         let i_single = trees_i.single_sym(0);
         let d_fast = if SINGLE_TREE { trees_d.fast_slice_if_no_sub(0) } else { None };
@@ -1942,7 +1954,8 @@ impl BrotliDecInner {
                 bail_if!(ins_len > meta_rem, BrReadErr::Codec(CE::InvalidData));
                 let dst = &mut output[op..op + ins_len];
                 if SINGLE_TREE {
-                    if let (_, Some(e)) = Self::decode_single_tree_lits(trees_l, br, dst) {
+                    let err = if let Some((lf, lm)) = l_fast { Self::decode_fast_literals::<false, true>(br, lf, lm, dst).1 } else { Self::decode_single_tree_lits(trees_l, br, dst).1 };
+                    if let Some(e) = err {
                         return Err(e);
                     }
                 } else {
@@ -2526,7 +2539,7 @@ fn prepare_complex_prefix_code(lens: &[u8], alphabet_size: usize, tokens: &mut [
     }
     (n_tokens, cl_lens, cl_codes, cl_nz)
 }
-#[inline(never)]
+#[inline]
 fn write_prefix_code<W: super::BitOut>(bw: &mut LsbBitWriter<'_, W>, lens: &[u8], alphabet_size: usize, info: PrefixInfo, tokens: &mut [(u8, u8, u8)]) {
     let al_bits = if alphabet_size <= 1 { 0u8 } else { (usize::BITS - (alphabet_size - 1).leading_zeros()) as u8 };
     if info.nz == 0 {
@@ -2654,6 +2667,7 @@ fn encode_br_distance(dist: usize) -> (u8, u32, u8) {
     (dcode as u8, extra, nb as u8)
 }
 const NO_DCODE: u8 = u8::MAX;
+#[inline(always)]
 fn encode_br_distance_with_ring(dist: usize, ins_code: usize, copy_code: usize, last_dist: &mut [usize; 4]) -> (u16, u8, u32, u8) {
     if dist == last_dist[0] {
         if ins_code < 8 && copy_code < 16 {
@@ -2664,38 +2678,19 @@ fn encode_br_distance_with_ring(dist: usize, ins_code: usize, copy_code: usize, 
         return (combine_iac(ins_code, copy_code), 0, 0, 0);
     }
     let iac = combine_iac(ins_code, copy_code);
-    let d0 = last_dist[0];
-    let d1 = last_dist[1];
+    let (d0, d1) = (last_dist[0], last_dist[1]);
     let short_code = if dist == d1 {
         Some(1u8)
     } else if dist == last_dist[2] {
         Some(2u8)
     } else if dist == last_dist[3] {
         Some(3u8)
-    } else if d0 > 1 && dist == d0 - 1 {
-        Some(4u8)
-    } else if dist == d0 + 1 {
-        Some(5u8)
-    } else if d0 > 2 && dist == d0 - 2 {
-        Some(6u8)
-    } else if dist == d0 + 2 {
-        Some(7u8)
-    } else if d0 > 3 && dist == d0 - 3 {
-        Some(8u8)
-    } else if dist == d0 + 3 {
-        Some(9u8)
-    } else if d1 > 1 && dist == d1 - 1 {
-        Some(10u8)
-    } else if dist == d1 + 1 {
-        Some(11u8)
-    } else if d1 > 2 && dist == d1 - 2 {
-        Some(12u8)
-    } else if dist == d1 + 2 {
-        Some(13u8)
-    } else if d1 > 3 && dist == d1 - 3 {
-        Some(14u8)
-    } else if dist == d1 + 3 {
-        Some(15u8)
+    } else if dist.abs_diff(d0) <= 3 {
+        let diff = dist.abs_diff(d0) as u8;
+        Some(2 + diff * 2 + u8::from(dist > d0))
+    } else if dist.abs_diff(d1) <= 3 {
+        let diff = dist.abs_diff(d1) as u8;
+        Some(8 + diff * 2 + u8::from(dist > d1))
     } else {
         None
     };

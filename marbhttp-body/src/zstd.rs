@@ -49,6 +49,7 @@ const fn xxh64_round(acc: u64, input: u64) -> u64 {
 const fn xxh64_merge_round(acc: u64, val: u64) -> u64 {
     (acc ^ xxh64_round(0, val)).wrapping_mul(PRIME64_1).wrapping_add(PRIME64_4)
 }
+#[inline(always)]
 fn parse_frame_header_bytes(fhd: u8, bytes: &[u8], max_window_bytes: usize) -> Result<(Option<u32>, Option<u64>, usize, usize), CE> {
     let (fcs_flag, single_segment, did_flag) = (fhd >> 6, (fhd & 0x20) != 0, fhd & 0x03);
     let mut pos = 0usize;
@@ -1801,6 +1802,7 @@ impl ZstdDecoder {
         }
         Ok(())
     }
+    #[inline]
     fn try_decode_oneshot(&mut self, input: &[u8], output: &mut [u8], is_eof: bool) -> Option<Result<CodecProgress, CE>> {
         if input.len() < 10 || le_u32(input, 0) != ZSTD_MAGIC {
             return None;
@@ -3484,6 +3486,7 @@ impl ZstdEncInner {
         };
         Self::finish_oneshot_frame(src, end_pos, checksum, dst)
     }
+    #[inline]
     fn emit_oneshot_compressed_direct(
         src: &[u8], fcs_val: u64, level: super::CompressionLevel, checksum: bool, (anchor, matched_bytes): (usize, usize), (literals, seqs, huff_tmp): (&mut Vec<u8>, &[ZstdSeq], &mut Vec<u8>), dst: &mut [u8],
     ) -> usize {
@@ -3648,6 +3651,7 @@ impl ZstdEncoder {
             9
         }
     }
+    #[inline]
     fn try_encode_oneshot(&mut self, input: &[u8], output: &mut [u8]) -> Option<Result<CodecProgress, CE>> {
         if let Some(expected) = self.content_size
             && input.len() as u64 != expected
