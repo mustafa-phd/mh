@@ -414,6 +414,16 @@ class TestRattleBenchmarkTools(unittest.TestCase):
             self.assertIsNotNone(timeout)
             self.assertGreaterEqual(timeout, 30)
 
+    def test_judge_refuses_self_diff_same_endpoint(self):
+        for a, b in (
+            ("http://127.0.0.1:18082", "http://127.0.0.1:18082"),
+            ("http://127.0.0.1:18082/", "http://localhost:18082"),
+        ):
+            with mock.patch.object(sys, "argv", ["judge.py", "--a", a, "--b", b, "--no-log"]):
+                with self.assertRaises(SystemExit) as ctx:
+                    judge.main()
+                self.assertIn("refusing self-diff", str(ctx.exception))
+
 
 if __name__ == "__main__":
     unittest.main()
