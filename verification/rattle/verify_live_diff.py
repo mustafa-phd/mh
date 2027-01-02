@@ -23,7 +23,17 @@ import subprocess
 import sys
 import tempfile
 from pathlib import Path
-from typing import List, Optional, Tuple
+from typing import List, Tuple
+
+SCRIPT_DIR = Path(__file__).resolve().parent
+if str(SCRIPT_DIR) not in sys.path:
+    sys.path.insert(0, str(SCRIPT_DIR))
+
+from antt_contracts_to_rust import (
+    ANTT_PRELUDE_RS,
+    compile_specs_antt,
+    translate_clause_to_rust,
+)
 
 
 CRATE_NAMES = [
@@ -134,154 +144,17 @@ def _parse_params_and_ret(sig: str) -> Tuple[dict[str, str], str]:
     return out, ret_str
 
 
-def _translate_term(term: str, param_types: dict[str, str], ret_type: str, res_var: str) -> Optional[str]:
-    t = _strip_outer_parens(term)
-    # Reject AnTT-only spec constructs or non-arithmetic keywords
-    if any(
-        tok in t
-        for tok in (
-            "get_elem?", "drop ", "take ", "∀", "∃", "ℕ", "λ", "specs.", "now.",
-            "leb ", "ltb ", "eqb ", "if ", "then ", "else ", "Some ", "None", "&&", "||",
-            "bit_and", "bit_or", "bit_xor", "max ", "min ", "not ",
-        )
-    ):
-        return None
-    if re.search(r"_spec\b|_go\b", t):
-        return None
-    # Replace length x.now / length x.old / length x.new / length x
-    t = re.sub(r"\blength\s+([A-Za-z_][A-Za-z0-9_]*)\.(?:now|old|new)\b", r"(\1.len() as i128)", t)
-    t = re.sub(r"\blength\s+([A-Za-z_][A-Za-z0-9_]*)\b", r"(\1.len() as i128)", t)
-    if re.search(r"\bresult\.(\d+)\b", t):
-        if not ret_type.startswith("("):
-            return None
-        t = re.sub(r"\bresult\.(\d+)\b", rf"({res_var}.\1 as i128)", t)
-    if re.search(r"\bresult\b", t):
-        if ret_type not in SCALAR_INT_TYPES:
-            return None
-        t = re.sub(r"\bresult\b", f"({res_var} as i128)", t)
-
-    # Check every remaining identifier is a known scalar int param or allowed keyword
-    ok = True
-
-    def repl_ident(m: re.Match[str]) -> str:
-        nonlocal ok
-        name = m.group(0)
-        if name in ("as", "i128", res_var):
-            return name
-        if name in param_types and param_types[name] in SCALAR_INT_TYPES:
-            return f"({name} as i128)"
-        ok = False
-        return name
-
-    t = re.sub(r"(?<!\.)\b[A-Za-z_][A-Za-z0-9_]*\b", repl_ident, t)
-    if not ok:
-        return None
-    if re.search(r"[^A-Za-z0-9_.\s+\-*/%()&|^<>]", t):
-        return None
-    return t
-
-
-def _translate_bool_prop(prop: str, param_types: dict[str, str], ret_type: str, res_var: str) -> Optional[str]:
-    p = _strip_outer_parens(prop)
-    if not p or "∀" in p or "∃" in p or "λ" in p:
-        return None
-
-    # Handle Option pattern: (a : ℕ) → (b : ℕ) → result ≡ Some (a, b) → BODY
-    quant_vars: List[str] = []
-    cur = p
-    while True:
-        m = re.match(r"^\(\s*([A-Za-z_][A-Za-z0-9_]*)\s*:\s*ℕ\s*\)\s*→\s*(.+)$", cur)
-        if not m:
-            break
-        quant_vars.append(m.group(1))
-        cur = _strip_outer_parens(m.group(2))
-
-    if quant_vars:
-        if not ret_type.startswith("Option<"):
-            return None
-        m_some = re.match(r"^result\s*≡\s*Some\s+(.+?)\s*→\s*(.+)$", cur)
-        if not m_some:
-            return None
-        pat_raw = m_some.group(1).strip()
-        body_raw = m_some.group(2).strip()
-        local_types = dict(param_types)
-        for qv in quant_vars:
-            local_types[qv] = "usize"
-        body_rs = _translate_bool_prop(body_raw, local_types, ret_type, res_var)
-        if body_rs is None:
-            return None
-        return f"match {res_var} {{ Some({pat_raw}) => ({body_rs}), None => true }}"
-
-    # Handle implication A → B
-    imp_parts = _split_top_level(p, "→")
-    if len(imp_parts) == 2:
-        lhs_rs = _translate_bool_prop(imp_parts[0], param_types, ret_type, res_var)
-        rhs_rs = _translate_bool_prop(imp_parts[1], param_types, ret_type, res_var)
-        if lhs_rs is not None and rhs_rs is not None:
-            return f"(!({lhs_rs}) || ({rhs_rs}))"
-        return None
-    if len(imp_parts) > 2:
-        return None
-
-    # Handle conjunction A × B
-    conj_parts = _split_top_level(p, "×")
-    if len(conj_parts) > 1:
-        sub = []
-        for cp in conj_parts:
-            cr = _translate_bool_prop(cp, param_types, ret_type, res_var)
-            if cr is None:
-                return None
-            sub.append(f"({cr})")
-        return "(" + " && ".join(sub) + ")"
-
-    # Handle Option & bool equalities
-    if ret_type.startswith("Option<"):
-        if re.match(r"^result\s*≡\s*None$", p):
-            return f"{res_var}.is_none()"
-        if re.match(r"^result\s*≢\s*None$", p):
-            return f"{res_var}.is_some()"
-        m_some_lit = re.match(r"^result\s*≡\s*Some\s*\(([^()]+)\)$", p)
-        if m_some_lit:
-            inner = m_some_lit.group(1).strip()
-            if re.fullmatch(r"[0-9_,\s]+", inner):
-                if "," in inner:
-                    return f"({res_var} == Some(({inner})))"
-                return f"({res_var} == Some({inner}))"
-        m_some_single = re.match(r"^result\s*≡\s*Some\s+([0-9_]+)$", p)
-        if m_some_single:
-            return f"({res_var} == Some({m_some_single.group(1)}))"
-    if ret_type == "bool":
-        m_bool = re.match(r"^result\s*≡\s*(true|false)$", p)
-        if m_bool:
-            return f"({res_var} == {m_bool.group(1)})"
-
-    # Handle bool parameter equality: param ≡ true / param ≡ false
-    m_pbool = re.match(r"^([A-Za-z_][A-Za-z0-9_]*)\s*([≡≢])\s*(true|false)$", p)
-    if m_pbool and param_types.get(m_pbool.group(1)) == "bool":
-        rs_op = "==" if m_pbool.group(2) == "≡" else "!="
-        return f"({m_pbool.group(1)} {rs_op} {m_pbool.group(3)})"
-
-    # Handle relational operators: ≡, ≢, ≤, ≥, <, >
-    for op, rs_op in (("≡", "=="), ("≢", "!="), ("≤", "<="), ("≥", ">="), ("<", "<"), (">", ">")):
-        parts = _split_top_level(p, op)
-        if len(parts) == 2:
-            l = _translate_term(parts[0], param_types, ret_type, res_var)
-            r = _translate_term(parts[1], param_types, ret_type, res_var)
-            if l is not None and r is not None:
-                return f"(({l}) {rs_op} ({r}))"
-            return None
-    return None
-
-
-def translate_rt_with_active_contracts(src: str) -> Tuple[str, int, int, int]:
-    """Translate a .rt file into Rust with active `assert!(...)` contract checks.
+def translate_rt_with_active_contracts(
+    src: str, specs_text: str, crate_name: str
+) -> Tuple[str, int, int, int]:
+    """Translate a .rt file + specs/Lib.antt into Rust with active `assert!(...)` checks.
 
     Returns (rust_source, total_clauses, active_requires, active_ensures).
     """
+    specs_mod_rs, spec_sigs = compile_specs_antt(specs_text)
+    spec_prefix = f"crate::{crate_name}::__rattle_specs::"
     lines = src.splitlines()
-    out: List[str] = [
-        "#![allow(dead_code, unused_variables, unused_parens, clippy::all)]",
-    ]
+    out: List[str] = [specs_mod_rs]
     total_clauses = 0
     active_requires = 0
     active_ensures = 0
@@ -311,7 +184,7 @@ def translate_rt_with_active_contracts(src: str) -> Tuple[str, int, int, int]:
             while i < n:
                 cur = lines[i]
                 st = cur.strip()
-                if st.startswith("requires ") or st.startswith("requires{") or st.startswith("ensures ") or st.startswith("ensures{"):
+                if st.startswith(("requires ", "requires{", "ensures ", "ensures{")):
                     kind = "requires" if st.startswith("requires") else "ensures"
                     clause_buf = [cur]
                     depth = cur.count("{") - cur.count("}")
@@ -344,7 +217,6 @@ def translate_rt_with_active_contracts(src: str) -> Tuple[str, int, int, int]:
                         code_part = bl.split("//", 1)[0]
                         depth += code_part.count("{") - code_part.count("}")
                         if depth == 0:
-                            # Closing brace of function
                             idx_close = bl.rfind("}")
                             if idx_close > 0 and bl[:idx_close].strip():
                                 body_lines.append(bl[:idx_close])
@@ -369,16 +241,18 @@ def translate_rt_with_active_contracts(src: str) -> Tuple[str, int, int, int]:
 
             req_asserts: List[str] = []
             for rc in req_clauses:
-                cond = _translate_bool_prop(rc, param_types, ret_type, res_var)
+                cond = translate_clause_to_rust(rc, param_types, ret_type, spec_sigs, res_var, spec_prefix)
                 if cond is not None:
-                    req_asserts.append(f'    assert!({cond}, "Rattle requires failed in {fn_name}: {rc}");')
+                    msg = rc.replace("\\", "\\\\").replace('"', '\\"')
+                    req_asserts.append(f'    assert!({cond}, "Rattle requires failed in {fn_name}: {msg}");')
                     active_requires += 1
 
             ens_asserts: List[str] = []
             for ec in ens_clauses:
-                cond = _translate_bool_prop(ec, param_types, ret_type, res_var)
+                cond = translate_clause_to_rust(ec, param_types, ret_type, spec_sigs, res_var, spec_prefix)
                 if cond is not None:
-                    ens_asserts.append(f'    assert!({cond}, "Rattle ensures failed in {fn_name}: {ec}");')
+                    msg = ec.replace("\\", "\\\\").replace('"', '\\"')
+                    ens_asserts.append(f'    assert!({cond}, "Rattle ensures failed in {fn_name}: {msg}");')
                     active_ensures += 1
 
             out.append(sig_text + " {")
@@ -2391,20 +2265,38 @@ def run_live_diff(repo_root: Path, rattle_root: Path) -> Tuple[int, int, int]:
         tests_dir = tmpdir / "tests"
         tests_dir.mkdir(parents=True)
 
-        lib_mods: List[str] = []
+        lib_mods: List[str] = [ANTT_PRELUDE_RS]
         for crate in CRATE_NAMES:
             rt_path = rattle_root / crate / "src" / "lib.rt"
-            rs_src, tc, ar, ae = translate_rt_with_active_contracts(rt_path.read_text(encoding="utf-8"))
+            specs_path = rattle_root / crate / "specs" / "Lib.antt"
+            rs_src, tc, ar, ae = translate_rt_with_active_contracts(
+                rt_path.read_text(encoding="utf-8"),
+                specs_path.read_text(encoding="utf-8"),
+                crate,
+            )
             total_clauses += tc
             total_req += ar
             total_ens += ae
             (src_dir / f"{crate}.rs").write_text(rs_src, encoding="utf-8")
             lib_mods.append(f"pub mod {crate};")
 
+        active_total = total_req + total_ens
+        cov_pct = (100.0 * active_total / total_clauses) if total_clauses else 0.0
+        if active_total < total_clauses:
+            print(
+                f"[LIVE DIFF] FAIL: AnTT contract preservation dropped to "
+                f"{active_total}/{total_clauses} ({cov_pct:.2f}% < 100.00%)",
+                file=sys.stderr,
+            )
+            sys.exit(1)
+
         (src_dir / "lib.rs").write_text("\n".join(lib_mods) + "\n", encoding="utf-8")
         (tests_dir / "live_diff.rs").write_text(
             "use mh_rattle_live_diff::*;\n" + LIVE_DIFF_TESTS, encoding="utf-8"
         )
+        expanded_path = rattle_root / "live_diff_expanded.rs"
+        if expanded_path.is_file():
+            shutil.copy2(expanded_path, tests_dir / "live_diff_expanded.rs")
 
         cargo_toml = f"""[package]
 name = "mh_rattle_live_diff"
@@ -2430,10 +2322,12 @@ marbhttp-h3 = {{ path = "{repo_root / 'marbhttp-h3'}" }}
             str(tmpdir / "Cargo.toml"),
             "--target-dir",
             str(repo_root / "target"),
-            "--test",
-            "live_diff",
+            "--tests",
         ]
-        res = subprocess.run(cmd, capture_output=True, text=True)
+        env = dict(os.environ)
+        prev_flags = env.get("RUSTFLAGS", "").strip()
+        env["RUSTFLAGS"] = (prev_flags + " -A warnings").strip()
+        res = subprocess.run(cmd, capture_output=True, text=True, env=env)
         if res.returncode != 0:
             print("[LIVE DIFF] FAIL", file=sys.stderr)
             print(res.stdout, file=sys.stderr)
@@ -2442,7 +2336,7 @@ marbhttp-h3 = {{ path = "{repo_root / 'marbhttp-h3'}" }}
         print(
             f"[LIVE DIFF] PASS: 7/7 protocol domains verified against live marbhttp-* crates "
             f"with {total_req} active requires + {total_ens} active ensures assertions "
-            f"(out of {total_clauses} total contract clauses)"
+            f"({active_total}/{total_clauses} = {cov_pct:.2f}% AnTT contract clauses preserved)"
         )
         return total_clauses, total_req, total_ens
     finally:
