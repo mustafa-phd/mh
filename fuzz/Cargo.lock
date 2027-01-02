@@ -209,6 +209,8 @@ version = "0.0.0"
 dependencies = [
  "bench",
  "libfuzzer-sys",
+ "marbhttp-h2",
+ "marbhttp-h3",
 ]
 
 [[package]]

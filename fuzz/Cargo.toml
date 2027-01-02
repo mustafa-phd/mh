@@ -8,11 +8,21 @@ rust-version = "1.89"
 [package.metadata]
 cargo-fuzz = true
 
+[lib]
+name = "marbhttp_workspace_fuzz"
+path = "src/lib.rs"
+
 [dependencies]
 libfuzzer-sys = "0.4"
 
 [dependencies.bench]
 path = "../bench"
+
+[dependencies.marbhttp-h2]
+path = "../marbhttp-h2"
+
+[dependencies.marbhttp-h3]
+path = "../marbhttp-h3"
 
 [workspace]
 members = ["."]
@@ -68,5 +78,17 @@ doc = false
 [[bin]]
 name = "fuzz_stateful_wt"
 path = "fuzz_targets/fuzz_stateful_wt.rs"
+test = false
+doc = false
+
+[[bin]]
+name = "fuzz_h2_wire_stateful"
+path = "fuzz_targets/fuzz_h2_wire_stateful.rs"
+test = false
+doc = false
+
+[[bin]]
+name = "fuzz_wt_h3_wire_stateful"
+path = "fuzz_targets/fuzz_wt_h3_wire_stateful.rs"
 test = false
 doc = false
