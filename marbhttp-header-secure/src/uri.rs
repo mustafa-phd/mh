@@ -49,7 +49,7 @@ fn parse_port_opt(p: &[u8]) -> Option<Option<u16>> {
 fn pchar_in_buf(buf: &[u8], off: usize, len: usize, br: bool) -> bool {
     let s = &buf[off..off + len];
     crate::ret_if!(len >= 16 && scan_all_16(s, bad_pchar), true);
-    pchar_scan::<false, false>(buf, off, len, br).is_some()
+    pchar_scan::<false>(buf, off, len, br).is_some()
 }
 #[inline(always)]
 pub(crate) fn scheme_valid(s: &[u8]) -> bool {
@@ -66,7 +66,7 @@ fn find_port_colon(h: &[u8]) -> Option<usize> {
 #[cold]
 #[inline(never)]
 fn parse_pq_slow(buf: &[u8], off: usize, len: usize, base_off: u32, br: bool) -> Result<PathAndQuery, SecureError> {
-    let q = pchar_scan::<true, false>(buf, off, len, br).ok_or(SecureError::MalformedRequestTarget)?;
+    let q = pchar_scan::<true>(buf, off, len, br).ok_or(SecureError::MalformedRequestTarget)?;
     Ok(_make_pq(base_off, len, q))
 }
 #[inline]
@@ -206,11 +206,6 @@ fn find_q_word(w: u64, off: usize) -> Option<usize> {
 }
 #[cold]
 #[inline(never)]
-fn scan_pchar_16_cold(s: &[u8]) -> bool {
-    scan_all_16(s, bad_pchar)
-}
-#[cold]
-#[inline(never)]
 pub(crate) fn origin_target_fallback(buf: &[u8], off: usize, len: usize, br: bool) -> bool {
     origin_target_valid(buf, off, len, br)
 }
@@ -256,7 +251,7 @@ fn has_ctl_or_frag(s: &[u8]) -> bool {
 }
 #[inline]
 fn path_no_query_valid(path: &[u8]) -> bool {
-    pchar_scan::<true, false>(path, 0, path.len(), false) == Some(None)
+    pchar_scan::<true>(path, 0, path.len(), false) == Some(None)
 }
 #[inline]
 fn validate_build_path(path: &[u8]) -> Result<(), UriBuildError> {
@@ -714,7 +709,7 @@ pub(crate) fn host_valid_impl(value: &[u8]) -> bool {
     parse_host_parts(value).is_some()
 }
 #[inline]
-fn pchar_scan<const FIND_Q: bool, const FAST_ONLY: bool>(buf: &[u8], off: usize, len: usize, br: bool) -> Option<Option<usize>> {
+fn pchar_scan<const FIND_Q: bool>(buf: &[u8], off: usize, len: usize, br: bool) -> Option<Option<usize>> {
     crate::ret_if!(len == 0, Some(None));
     let s = &buf[off..off + len];
     if len <= 16 {
@@ -731,9 +726,6 @@ fn pchar_scan<const FIND_Q: bool, const FAST_ONLY: bool>(buf: &[u8], off: usize,
             (swar_bad_path_fast8(read_le_u64(buf, off)) | swar_bad_path_fast8(read_le_u64(buf, off + len - 8))) == 0
         };
         crate::ret_if!(fast_ok, Some(None));
-        crate::ret_if!(FAST_ONLY, None);
-    } else if FAST_ONLY {
-        return None;
     }
     let (mut i, mut q) = (0usize, None);
     while len - i >= 16 {
@@ -839,10 +831,10 @@ fn scan_pq_fast(s: &[u8], base_off: u32) -> Option<PathAndQuery> {
 fn origin_target_long(s: &[u8]) -> bool {
     let (len, mut i) = (s.len(), 0usize);
     while i + 16 <= len {
-        crate::ret_if!((_swar_bad_pchar8(read_le_u64(s, i)) | _swar_bad_pchar8(read_le_u64(s, i + 8))) != 0, scan_pchar_16_cold(&s[i..]));
+        crate::ret_if!((_swar_bad_pchar8(read_le_u64(s, i)) | _swar_bad_pchar8(read_le_u64(s, i + 8))) != 0, false);
         i += 16;
     }
-    i == len || (_swar_bad_pchar8(read_le_u64(s, len - 16)) | _swar_bad_pchar8(read_le_u64(s, len - 8))) == 0 || scan_pchar_16_cold(&s[len - 16..])
+    i == len || (_swar_bad_pchar8(read_le_u64(s, len - 16)) | _swar_bad_pchar8(read_le_u64(s, len - 8))) == 0
 }
 #[doc(hidden)]
 #[inline(always)]
@@ -867,16 +859,18 @@ pub(crate) fn origin_target_fast(buf: &[u8], off: usize, len: usize) -> bool {
                 | _swar_bad_pchar8(read_le_u64(s, len - 24))
                 | _swar_bad_pchar8(read_le_u64(s, len - 16))
                 | _swar_bad_pchar8(read_le_u64(s, len - 8));
-            return bad == 0 || scan_pchar_16_cold(s);
+            return bad == 0;
         }
         return origin_target_long(s);
     }
     if len >= 16 {
         (_swar_bad_pchar8(read_le_u64(s, 0)) | _swar_bad_pchar8(read_le_u64(s, 8)) | _swar_bad_pchar8(read_le_u64(s, len - 16)) | _swar_bad_pchar8(read_le_u64(s, len - 8))) == 0
     } else if len >= 8 {
-        (_swar_bad_pchar8(read_le_u64(s, 0)) | _swar_bad_pchar8(read_le_u64(s, len - 8))) == 0 || pchar_scan::<false, true>(buf, off, len, false).is_some()
+        (_swar_bad_pchar8(read_le_u64(s, 0)) | _swar_bad_pchar8(read_le_u64(s, len - 8))) == 0
+    } else if len >= 4 {
+        (swar_bad_pchar4(read_le_u32(s, 0)) | swar_bad_pchar4(read_le_u32(s, len - 4))) == 0
     } else {
-        pchar_scan::<false, true>(buf, off, len, false).is_some()
+        s[1..].iter().all(|&b| bad_pchar_byte(b) == 0)
     }
 }
 #[inline(always)]
@@ -2399,7 +2393,7 @@ fn check_pair_depth(a: &[u8], b: &[u8]) -> Result<(), UriResolveError> {
     Ok(())
 }
 #[inline]
-fn remove_dot_segments_pair(a: &[u8], b: &[u8], b_has_dot_seg: bool, out: &mut dyn ByteSink) -> Result<(), UriResolveError> {
+pub(crate) fn remove_dot_segments_pair(a: &[u8], b: &[u8], b_has_dot_seg: bool, out: &mut dyn ByteSink) -> Result<(), UriResolveError> {
     let total = a.len().saturating_add(b.len());
     crate::ret_if!(total == 0, Ok(()));
     if !b_has_dot_seg && !slice_has_dot_segment(a) {

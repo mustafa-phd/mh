@@ -68,23 +68,8 @@ fn encode_client_cert_dyn(der: &[u8], out: &mut dyn ByteSink) -> Result<usize, C
 #[inline]
 fn write_der_byte_seq(der: &[u8], out: &mut dyn ByteSink) -> Result<(), ClientCertError> {
     ensure!(!der.is_empty(), ClientCertError::Empty);
-    let total = der_byte_seq_len(der.len());
-    if !out.claim_is_zero_fill()
-        && let Some(dst) = out.try_claim_slice(total)
-    {
-        dst[0] = b':';
-        let n = base64::encode_standard(der, &mut dst[1..total - 1]);
-        dst[1 + n] = b':';
-        return Ok(());
-    }
     out.try_push(b':')?;
-    let (mut chunk_buf, mut rest) = ([0u8; 512], der);
-    while !rest.is_empty() {
-        let (head, tail) = rest.split_at(rest.len().min(384));
-        let n = base64::encode_standard(head, &mut chunk_buf);
-        out.try_extend_from_slice(&chunk_buf[..n])?;
-        rest = tail;
-    }
+    let _ = base64::encode_standard_into_sink(der, out)?;
     Ok(out.try_push(b':')?)
 }
 /// Zero-copy parsed RFC 9440 §2 `Client-Cert` Structured Field Byte Sequence Item.

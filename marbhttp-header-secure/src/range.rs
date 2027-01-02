@@ -97,10 +97,22 @@ impl ContentRange {
     #[inline(never)]
     fn encode_dyn(&self, out: &mut dyn ByteSink) -> Result<usize, SinkOverflow> {
         crate::bail_if!(!self.is_valid(), SinkOverflow);
+        let needed = self.encoded_len();
+        if let Some(dst) = out.try_claim_slice(needed) {
+            let _ = self.write_into_slice(dst);
+            return Ok(needed);
+        }
         let mut buf = [0u8; 72];
         let n = self.write_into_slice(&mut buf).ok_or(SinkOverflow)?;
         out.try_extend_from_slice(&buf[..n])?;
         Ok(n)
+    }
+    #[inline(always)]
+    fn encoded_len(&self) -> usize {
+        match *self {
+            Self::Bytes { start, end, complete_len } => 8 + crate::_swar::u64_dec_len_rt(start) + crate::_swar::u64_dec_len_rt(end) + complete_len.map_or(1, crate::_swar::u64_dec_len_rt),
+            Self::Unsatisfied { complete_len } => 8 + crate::_swar::u64_dec_len_rt(complete_len),
+        }
     }
     #[inline]
     fn write_into_slice(&self, dst: &mut [u8]) -> Option<usize> {

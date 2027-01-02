@@ -1067,33 +1067,10 @@ fn encode_signature_dyn(label: &[u8], raw_sig: &[u8], out: &mut dyn ByteSink) ->
     ensure!(crate::sfv::is_valid_key(label), HttpSigError::InvalidLabel);
     let b64_len = raw_sig.len().div_ceil(3).checked_mul(4).ok_or(HttpSigError::Overflow)?;
     let total = label.len().checked_add(3).and_then(|n| n.checked_add(b64_len)).ok_or(HttpSigError::Overflow)?;
-    if !out.claim_is_zero_fill()
-        && let Some(dst) = out.try_claim_slice(total)
-    {
-        let kl = label.len();
-        dst[..kl].copy_from_slice(label);
-        dst[kl] = b'=';
-        dst[kl + 1] = b':';
-        if !raw_sig.is_empty() {
-            let _ = base64::encode_standard(raw_sig, &mut dst[kl + 2..kl + 2 + b64_len]);
-        }
-        dst[kl + 2 + b64_len] = b':';
-        return Ok(total);
-    }
     stage_atomic::<256, _>(out, total, |st| {
         st.try_extend_from_slice(label)?;
         st.try_extend_from_slice(b"=:")?;
-        let mut chunk = [0u8; 64];
-        let mut rem = raw_sig;
-        while rem.len() >= 48 {
-            let _ = base64::encode_slice(&rem[..48], &mut chunk);
-            st.try_extend_from_slice(&chunk)?;
-            rem = &rem[48..];
-        }
-        if !rem.is_empty() {
-            let n = base64::encode_standard(rem, &mut chunk);
-            st.try_extend_from_slice(&chunk[..n])?;
-        }
+        let _ = base64::encode_standard_into_sink(raw_sig, st)?;
         Ok(st.try_push(b':')?)
     })
 }

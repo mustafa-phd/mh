@@ -411,9 +411,6 @@ mod templates {
     fn has_invalid_uri_chars(s: &str) -> bool {
         s.as_bytes().iter().any(|&b| is_invalid_uri_byte(b))
     }
-    fn has_dot_segments(s: &str) -> bool {
-        s.split(['?', '#']).next().unwrap_or(s).as_bytes().split(|&b| b == b'/').any(is_dot_segment)
-    }
     fn is_dot_token(b: &[u8]) -> Option<usize> {
         if b.first() == Some(&b'.') {
             Some(1)
@@ -501,7 +498,7 @@ mod templates {
                     out.push_str(self.lit2);
                 }
             }
-            bail_if!(has_dot_segments(&out), MasqueTemplateError::InvalidTemplate);
+            bail_if!(has_invalid_uri_or_dot_segment(&out), MasqueTemplateError::InvalidTemplate);
             Ok(out)
         }
         fn extract<'b>(&self, request_target: &'b str) -> Result<(Option<&'b str>, Option<&'b str>), MasqueTemplateError> {

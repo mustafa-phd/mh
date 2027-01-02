@@ -524,7 +524,6 @@ impl FramingState {
     #[doc(hidden)]
     #[inline(never)]
     pub fn _scan_fused_masked<const IS_RESP: bool>(pre: &[u8], init: &[Header], mut sec_mask: u64, ver: u8, code: u16, g: &SecureConfig) -> Option<FusedScan> {
-        const SEC_FIRST_RESP: [u8; 18] = [0, 0, 0, 0, 0, 0, 0, b'u', 0, 0, b'c', 0, 0, 0, b'c', 0, 0, b't'];
         crate::ret_if!(init.len() > 64, None);
         let mut scan = FusedScan::empty();
         let cfg = (ver, code, g.max_content_length, g.allow_te_list);
@@ -533,10 +532,9 @@ impl FramingState {
             sec_mask &= sec_mask - 1;
             let &hdr = init.get(idx)?;
             let (no, nl) = (hdr.name.off as usize, hdr.name.len as usize);
-            if nl <= 17 {
+            if nl <= 17 && (!IS_RESP || nl >= 7) {
                 let b0 = *pre.get(no)? | 0x20;
-                let expected = if IS_RESP { SEC_FIRST_RESP[nl] } else { SEC_FIRST_BYTE_STATIC[nl] };
-                if (b0 == expected || (!IS_RESP && nl == 14 && b0 == b'h')) && !Self::scan_fused_sec_hdr::<IS_RESP>(pre, hdr, idx, (no, nl, b0), cfg, &mut scan) {
+                if (b0 == SEC_FIRST_BYTE_STATIC[nl] || (!IS_RESP && nl == 14 && b0 == b'h')) && !Self::scan_fused_sec_hdr::<IS_RESP>(pre, hdr, idx, (no, nl, b0), cfg, &mut scan) {
                     return None;
                 }
             }
@@ -835,20 +833,13 @@ crate::pub_getters! {
     #[inline(always)] fn validate_method(buf: &[u8], method: Span, config: &SecureConfig) -> Result<(), SecureError> =>
         validate_method_slice(span_bytes(buf, method)?, config), "Validates a request method against the 9-method whitelist (or tchar token syntax if `allow_any_method`).";
 }
-static SEC_FIRST_BITS_REQ: crate::Aligned64<[u32; 17]> = crate::Aligned64({
-    let mut t = [0u32; 17];
-    t[4] = 1 << (b'h' & 31);
-    t[6] = 1 << (b'e' & 31);
-    t[7] = 1 << (b'u' & 31);
-    t[10] = 1 << (b'c' & 31);
-    t[14] = (1 << (b'c' & 31)) | (1 << (b'h' & 31));
-    t
-});
-static SEC_FIRST_BITS_RESP: crate::Aligned64<[u32; 17]> = crate::Aligned64({
-    let mut t = [0u32; 17];
-    t[7] = 1 << (b'u' & 31);
-    t[10] = 1 << (b'c' & 31);
-    t[14] = 1 << (b'c' & 31);
+static SEC_FIRST_BITS: crate::Aligned64<[u32; 16]> = crate::Aligned64({
+    let mut t = [0u32; 16];
+    t[3] = 1 << (b'h' & 31);
+    t[5] = 1 << (b'e' & 31);
+    t[6] = 1 << (b'u' & 31);
+    t[9] = 1 << (b'c' & 31);
+    t[13] = (1 << (b'c' & 31)) | (1 << (b'h' & 31));
     t
 });
 #[cold]
@@ -895,7 +886,6 @@ fn scan_fast_headers_inner<const TRUSTED: bool, const RESP: bool>(buf: &[u8], hs
     let (mut flags, mut host_p, mut cl_value, mut prev_end) = (0u32, 0u64, 0u64, no0);
     let (mut line_bad_acc, mut name_bad_acc) = (0u32, [0u8; 16]);
     let mut bail_idx = usize::MAX;
-    let sec_first_bits = if RESP { &SEC_FIRST_BITS_RESP } else { &SEC_FIRST_BITS_REQ };
     for (idx, h) in hs.iter().enumerate() {
         let (no, nl) = (h.name.off as usize, h.name.len as usize);
         let ve_u64 = h.value.off as u64 + h.value.len as u64;
@@ -928,7 +918,7 @@ fn scan_fast_headers_inner<const TRUSTED: bool, const RESP: bool>(buf: &[u8], hs
             } else {
                 name_bad_acc = or16(name_bad_acc, bad_alnum_mask16(c, &LEN_MASK[nl]));
             }
-            if ((sec_first_bits[nl] >> (c[0] & 31)) & 1) != 0 {
+            if (!RESP || nl >= 7) && ((SEC_FIRST_BITS[nl - 1] >> (c[0] & 31)) & 1) != 0 {
                 let (vo, vl) = (h.value.off as usize, h.value.len as usize);
                 if !RESP && nl == 4 {
                     if is_host_name_4(c, 0) {

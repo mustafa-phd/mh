@@ -77,7 +77,7 @@ pub fn decode_url_nopad_into_sink<E: From<crate::SinkOverflow>, S: crate::ByteSi
     decode_url_nopad_into_sink_dyn(input, &mut crate::sink::DynSinkRef(out), invalid_err)
 }
 crate::pub_getters! {
-#[inline(always)] fn url_dec(b: u8) -> u8 => B64URL_DEC[b as usize], "Decodes a single Base64URL character (`A-Za-z0-9-_`) to `0..=63`, or `0xFF` if invalid.";
+#[inline(always)] fn url_dec(b: u8) -> u8 => if b < 128 { B64URL_DEC[b as usize] } else { 0xFF }, "Decodes a single Base64URL character (`A-Za-z0-9-_`) to `0..=63`, or `0xFF` if invalid.";
 #[inline(always)] fn url_enc(v: u8) -> u8 => B64URL_ENC[(v & 0x3F) as usize], "Encodes a 6-bit value (`0..=63`) as a Base64URL character.";
 }
 #[doc = "Encodes `input` as unpadded Base64URL into `out`, rolling back `out` on sink overflow."]
@@ -337,8 +337,8 @@ pub fn is_valid_csp_token(val: &[u8]) -> bool {
     }
 }
 static B64URL_ENC: crate::Aligned64<[u8; 64]> = crate::Aligned64(*b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_");
-static B64URL_DEC: crate::Aligned64<[u8; 256]> = crate::Aligned64({
-    let (mut t, mut i) = ([0xFFu8; 256], 0usize);
+static B64URL_DEC: crate::Aligned64<[u8; 128]> = crate::Aligned64({
+    let (mut t, mut i) = ([0xFFu8; 128], 0usize);
     while i < 26 {
         (t[b'A' as usize + i], t[b'a' as usize + i]) = (i as u8, (i + 26) as u8);
         if i < 10 {
@@ -349,6 +349,26 @@ static B64URL_DEC: crate::Aligned64<[u8; 256]> = crate::Aligned64({
     (t[b'-' as usize], t[b'_' as usize]) = (62, 63);
     t
 });
+#[inline]
+#[cfg(any(feature = "alloc", feature = "crypto"))]
+pub(crate) fn encode_standard_into_sink(src: &[u8], out: &mut dyn crate::ByteSink) -> Result<usize, crate::SinkOverflow> {
+    let b64_len = src.len().div_ceil(3).checked_mul(4).ok_or(crate::SinkOverflow)?;
+    crate::ret_if!(b64_len == 0, Ok(0));
+    if !out.claim_is_zero_fill()
+        && let Some(dst) = out.try_claim_slice(b64_len)
+    {
+        let _ = encode_standard(src, dst);
+        return Ok(b64_len);
+    }
+    let (mut chunk_buf, mut rest) = ([0u8; 512], src);
+    while !rest.is_empty() {
+        let (head, tail) = rest.split_at(rest.len().min(384));
+        let n = encode_standard(head, &mut chunk_buf);
+        out.try_extend_from_slice(&chunk_buf[..n])?;
+        rest = tail;
+    }
+    Ok(b64_len)
+}
 #[inline(never)]
 fn decode_url_nopad_into_sink_dyn<E: From<crate::SinkOverflow>>(input: &[u8], out: &mut dyn crate::ByteSink, invalid_err: E) -> Result<usize, E> {
     let Some(dl) = url_nopad_decoded_len(input.len()) else { return Err(invalid_err) };
