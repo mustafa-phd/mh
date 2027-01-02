@@ -245,3 +245,39 @@ cba_f7_bhttp_indet_chunks_spec chunks cap = leb chunks cap
 
 abbrev pub cba_f7_bhttp_indet_bytes_spec : ℕ → ℕ → Bool
 cba_f7_bhttp_indet_bytes_spec bytes max_bytes = leb bytes max_bytes
+
+abbrev pub cba_f8_cba_spill_bytes_spec : ℕ → ℕ → Bool
+cba_f8_cba_spill_bytes_spec used cap = leb used cap
+
+abbrev pub cba_f8_cba_spill_allocs_spec : ℕ → ℕ → Bool
+cba_f8_cba_spill_allocs_spec cnt cap = leb cnt cap
+
+abbrev pub cba_f8_cba_bhttp_bytes_spec : ℕ → ℕ → Bool
+cba_f8_cba_bhttp_bytes_spec used cap = leb used cap
+
+abbrev pub cba_f8_cba_bhttp_chunks_spec : ℕ → ℕ → Bool
+cba_f8_cba_bhttp_chunks_spec cnt cap = leb cnt cap
+
+abbrev pub cba_f8_cba_cook_bytes_spec : ℕ → ℕ → Bool
+cba_f8_cba_cook_bytes_spec used cap = leb used cap
+
+abbrev pub cba_f8_cba_cook_cnt_spec : ℕ → ℕ → Bool
+cba_f8_cba_cook_cnt_spec cnt cap = leb cnt cap
+
+abbrev pub cba_f8_cba_arena_bytes_spec : ℕ → ℕ → Bool
+cba_f8_cba_arena_bytes_spec used cap = leb used cap
+
+abbrev pub cba_f8_cba_arena_items_spec : ℕ → ℕ → Bool
+cba_f8_cba_arena_items_spec cnt cap = leb cnt cap
+
+abbrev pub cba_f8_cba_ohttp_bytes_spec : ℕ → ℕ → Bool
+cba_f8_cba_ohttp_bytes_spec used cap = leb used cap
+
+abbrev pub cba_f8_cba_ohttp_cfgs_spec : ℕ → ℕ → Bool
+cba_f8_cba_ohttp_cfgs_spec cnt cap = leb cnt cap
+
+abbrev pub cba_f8_cba_trl_bytes_spec : ℕ → ℕ → Bool
+cba_f8_cba_trl_bytes_spec used cap = leb used cap
+
+abbrev pub cba_f8_cba_trl_slots_spec : ℕ → ℕ → Bool
+cba_f8_cba_trl_slots_spec cnt cap = leb cnt cap

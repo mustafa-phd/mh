@@ -175,3 +175,39 @@ dts_f7_ct_eq_checked_spec checked total = leb checked total
 
 abbrev pub dts_f7_ct_eq_diff_zero_spec : ℕ → Bool
 dts_f7_ct_eq_diff_zero_spec diff = eqb diff 0
+
+abbrev pub dts_f8_sse_dec_bytes_spec : ℕ → ℕ → Bool
+dts_f8_sse_dec_bytes_spec used cap = leb used cap
+
+abbrev pub dts_f8_sse_dec_events_spec : ℕ → ℕ → Bool
+dts_f8_sse_dec_events_spec cnt cap = leb cnt cap
+
+abbrev pub dts_f8_sse_enc_bytes_spec : ℕ → ℕ → Bool
+dts_f8_sse_enc_bytes_spec used cap = leb used cap
+
+abbrev pub dts_f8_sse_enc_events_spec : ℕ → ℕ → Bool
+dts_f8_sse_enc_events_spec cnt cap = leb cnt cap
+
+abbrev pub dts_f8_ndjson_bytes_spec : ℕ → ℕ → Bool
+dts_f8_ndjson_bytes_spec used cap = leb used cap
+
+abbrev pub dts_f8_ndjson_lines_spec : ℕ → ℕ → Bool
+dts_f8_ndjson_lines_spec cnt cap = leb cnt cap
+
+abbrev pub dts_f8_timeout_elapsed_spec : ℕ → ℕ → Bool
+dts_f8_timeout_elapsed_spec used cap = leb used cap
+
+abbrev pub dts_f8_timeout_chunks_spec : ℕ → ℕ → Bool
+dts_f8_timeout_chunks_spec cnt cap = leb cnt cap
+
+abbrev pub dts_f8_digest_stream_bytes_spec : ℕ → ℕ → Bool
+dts_f8_digest_stream_bytes_spec used cap = leb used cap
+
+abbrev pub dts_f8_digest_stream_algs_spec : ℕ → ℕ → Bool
+dts_f8_digest_stream_algs_spec cnt cap = leb cnt cap
+
+abbrev pub dts_f8_body_frame_bytes_spec : ℕ → ℕ → Bool
+dts_f8_body_frame_bytes_spec used cap = leb used cap
+
+abbrev pub dts_f8_body_frame_cnt_spec : ℕ → ℕ → Bool
+dts_f8_body_frame_cnt_spec cnt cap = leb cnt cap

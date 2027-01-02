@@ -335,3 +335,39 @@ hc_f7_qpack_dyn_refs_spec v cap = leb v cap
 
 abbrev pub hc_f7_qpack_ric_bound_spec : ℕ → ℕ → Bool
 hc_f7_qpack_ric_bound_spec v cap = leb v cap
+
+abbrev pub hc_f8_qpack_gt64_bytes_spec : ℕ → ℕ → Bool
+hc_f8_qpack_gt64_bytes_spec used cap = leb used cap
+
+abbrev pub hc_f8_qpack_gt64_hdrs_spec : ℕ → ℕ → Bool
+hc_f8_qpack_gt64_hdrs_spec cnt cap = leb cnt cap
+
+abbrev pub hc_f8_qpack_ref_bytes_spec : ℕ → ℕ → Bool
+hc_f8_qpack_ref_bytes_spec used cap = leb used cap
+
+abbrev pub hc_f8_qpack_ref_cnt_spec : ℕ → ℕ → Bool
+hc_f8_qpack_ref_cnt_spec cnt cap = leb cnt cap
+
+abbrev pub hc_f8_qpack_dec_bytes_spec : ℕ → ℕ → Bool
+hc_f8_qpack_dec_bytes_spec used cap = leb used cap
+
+abbrev pub hc_f8_qpack_dec_hits_spec : ℕ → ℕ → Bool
+hc_f8_qpack_dec_hits_spec cnt cap = leb cnt cap
+
+abbrev pub hc_f8_hpack_tbl_bytes_spec : ℕ → ℕ → Bool
+hc_f8_hpack_tbl_bytes_spec used cap = leb used cap
+
+abbrev pub hc_f8_hpack_tbl_entries_spec : ℕ → ℕ → Bool
+hc_f8_hpack_tbl_entries_spec cnt cap = leb cnt cap
+
+abbrev pub hc_f8_hpack_enc_bytes_spec : ℕ → ℕ → Bool
+hc_f8_hpack_enc_bytes_spec used cap = leb used cap
+
+abbrev pub hc_f8_hpack_enc_hits_spec : ℕ → ℕ → Bool
+hc_f8_hpack_enc_hits_spec cnt cap = leb cnt cap
+
+abbrev pub hc_f8_huff_dec_bytes_spec : ℕ → ℕ → Bool
+hc_f8_huff_dec_bytes_spec used cap = leb used cap
+
+abbrev pub hc_f8_huff_dec_syms_spec : ℕ → ℕ → Bool
+hc_f8_huff_dec_syms_spec cnt cap = leb cnt cap

@@ -402,3 +402,39 @@ h2_f7_pool_conns_spec v cap = leb v cap
 
 abbrev pub h2_f7_pool_origins_spec : ℕ → ℕ → Bool
 h2_f7_pool_origins_spec v cap = leb v cap
+
+abbrev pub h2_f8_tokio_rbuf_bytes_spec : ℕ → ℕ → Bool
+h2_f8_tokio_rbuf_bytes_spec used cap = leb used cap
+
+abbrev pub h2_f8_tokio_rbuf_polls_spec : ℕ → ℕ → Bool
+h2_f8_tokio_rbuf_polls_spec cnt cap = leb cnt cap
+
+abbrev pub h2_f8_poll_budget_bytes_spec : ℕ → ℕ → Bool
+h2_f8_poll_budget_bytes_spec used cap = leb used cap
+
+abbrev pub h2_f8_poll_budget_frames_spec : ℕ → ℕ → Bool
+h2_f8_poll_budget_frames_spec cnt cap = leb cnt cap
+
+abbrev pub h2_f8_prio_sched_bytes_spec : ℕ → ℕ → Bool
+h2_f8_prio_sched_bytes_spec used cap = leb used cap
+
+abbrev pub h2_f8_prio_sched_streams_spec : ℕ → ℕ → Bool
+h2_f8_prio_sched_streams_spec cnt cap = leb cnt cap
+
+abbrev pub h2_f8_raw_hdr_bytes_spec : ℕ → ℕ → Bool
+h2_f8_raw_hdr_bytes_spec used cap = leb used cap
+
+abbrev pub h2_f8_raw_hdr_frames_spec : ℕ → ℕ → Bool
+h2_f8_raw_hdr_frames_spec cnt cap = leb cnt cap
+
+abbrev pub h2_f8_settings_ack_bytes_spec : ℕ → ℕ → Bool
+h2_f8_settings_ack_bytes_spec used cap = leb used cap
+
+abbrev pub h2_f8_settings_ack_cnt_spec : ℕ → ℕ → Bool
+h2_f8_settings_ack_cnt_spec cnt cap = leb cnt cap
+
+abbrev pub h2_f8_outbound_bytes_spec : ℕ → ℕ → Bool
+h2_f8_outbound_bytes_spec used cap = leb used cap
+
+abbrev pub h2_f8_outbound_streams_spec : ℕ → ℕ → Bool
+h2_f8_outbound_streams_spec cnt cap = leb cnt cap

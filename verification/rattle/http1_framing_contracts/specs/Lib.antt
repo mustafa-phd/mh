@@ -236,3 +236,39 @@ h1_f7_pipeline_inflight_spec inflight cap = leb inflight cap
 
 abbrev pub h1_f7_pipeline_drained_spec : ℕ → ℕ → Bool
 h1_f7_pipeline_drained_spec drained total = leb drained total
+
+abbrev pub h1_f8_h1_vec_bytes_spec : ℕ → ℕ → Bool
+h1_f8_h1_vec_bytes_spec used cap = leb used cap
+
+abbrev pub h1_f8_h1_vec_hdrs_spec : ℕ → ℕ → Bool
+h1_f8_h1_vec_hdrs_spec cnt cap = leb cnt cap
+
+abbrev pub h1_f8_h1_stage_bytes_spec : ℕ → ℕ → Bool
+h1_f8_h1_stage_bytes_spec used cap = leb used cap
+
+abbrev pub h1_f8_h1_stage_ops_spec : ℕ → ℕ → Bool
+h1_f8_h1_stage_ops_spec cnt cap = leb cnt cap
+
+abbrev pub h1_f8_h1_slice_bytes_spec : ℕ → ℕ → Bool
+h1_f8_h1_slice_bytes_spec used cap = leb used cap
+
+abbrev pub h1_f8_h1_slice_writes_spec : ℕ → ℕ → Bool
+h1_f8_h1_slice_writes_spec cnt cap = leb cnt cap
+
+abbrev pub h1_f8_h1_pipe_bytes_spec : ℕ → ℕ → Bool
+h1_f8_h1_pipe_bytes_spec used cap = leb used cap
+
+abbrev pub h1_f8_h1_pipe_msgs_spec : ℕ → ℕ → Bool
+h1_f8_h1_pipe_msgs_spec cnt cap = leb cnt cap
+
+abbrev pub h1_f8_h1_pct_bytes_spec : ℕ → ℕ → Bool
+h1_f8_h1_pct_bytes_spec used cap = leb used cap
+
+abbrev pub h1_f8_h1_pct_tokens_spec : ℕ → ℕ → Bool
+h1_f8_h1_pct_tokens_spec cnt cap = leb cnt cap
+
+abbrev pub h1_f8_h1_425_bytes_spec : ℕ → ℕ → Bool
+h1_f8_h1_425_bytes_spec used cap = leb used cap
+
+abbrev pub h1_f8_h1_425_resps_spec : ℕ → ℕ → Bool
+h1_f8_h1_425_resps_spec cnt cap = leb cnt cap

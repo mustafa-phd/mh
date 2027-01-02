@@ -343,3 +343,39 @@ h3t_f7_ip_fwd_pkts_spec v cap = leb v cap
 
 abbrev pub h3t_f7_ip_icmp_cnt_spec : ℕ → ℕ → Bool
 h3t_f7_ip_icmp_cnt_spec v cap = leb v cap
+
+abbrev pub h3t_f8_masque_dgram_bytes_spec : ℕ → ℕ → Bool
+h3t_f8_masque_dgram_bytes_spec used cap = leb used cap
+
+abbrev pub h3t_f8_masque_dgram_cnt_spec : ℕ → ℕ → Bool
+h3t_f8_masque_dgram_cnt_spec cnt cap = leb cnt cap
+
+abbrev pub h3t_f8_masque_ip_bytes_spec : ℕ → ℕ → Bool
+h3t_f8_masque_ip_bytes_spec used cap = leb used cap
+
+abbrev pub h3t_f8_masque_ip_routes_spec : ℕ → ℕ → Bool
+h3t_f8_masque_ip_routes_spec cnt cap = leb cnt cap
+
+abbrev pub h3t_f8_tx_flush_bytes_spec : ℕ → ℕ → Bool
+h3t_f8_tx_flush_bytes_spec used cap = leb used cap
+
+abbrev pub h3t_f8_tx_flush_entries_spec : ℕ → ℕ → Bool
+h3t_f8_tx_flush_entries_spec cnt cap = leb cnt cap
+
+abbrev pub h3t_f8_tx_accum_bytes_spec : ℕ → ℕ → Bool
+h3t_f8_tx_accum_bytes_spec used cap = leb used cap
+
+abbrev pub h3t_f8_tx_accum_pkts_spec : ℕ → ℕ → Bool
+h3t_f8_tx_accum_pkts_spec cnt cap = leb cnt cap
+
+abbrev pub h3t_f8_wt_neg_bytes_spec : ℕ → ℕ → Bool
+h3t_f8_wt_neg_bytes_spec used cap = leb used cap
+
+abbrev pub h3t_f8_wt_neg_protos_spec : ℕ → ℕ → Bool
+h3t_f8_wt_neg_protos_spec cnt cap = leb cnt cap
+
+abbrev pub h3t_f8_qlog_esc_bytes_spec : ℕ → ℕ → Bool
+h3t_f8_qlog_esc_bytes_spec used cap = leb used cap
+
+abbrev pub h3t_f8_qlog_esc_events_spec : ℕ → ℕ → Bool
+h3t_f8_qlog_esc_events_spec cnt cap = leb cnt cap

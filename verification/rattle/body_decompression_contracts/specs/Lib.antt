@@ -282,3 +282,39 @@ dec_f7_win_clamp_bytes_spec v cap = leb v cap
 
 abbrev pub dec_f7_win_clamp_frames_spec : ℕ → ℕ → Bool
 dec_f7_win_clamp_frames_spec v cap = leb v cap
+
+abbrev pub dec_f8_zstd_dec_out_spec : ℕ → ℕ → Bool
+dec_f8_zstd_dec_out_spec used cap = leb used cap
+
+abbrev pub dec_f8_zstd_dec_frames_spec : ℕ → ℕ → Bool
+dec_f8_zstd_dec_frames_spec cnt cap = leb cnt cap
+
+abbrev pub dec_f8_zstd_ddict_bytes_spec : ℕ → ℕ → Bool
+dec_f8_zstd_ddict_bytes_spec used cap = leb used cap
+
+abbrev pub dec_f8_zstd_ddict_syms_spec : ℕ → ℕ → Bool
+dec_f8_zstd_ddict_syms_spec cnt cap = leb cnt cap
+
+abbrev pub dec_f8_br_cl_space_spec : ℕ → ℕ → Bool
+dec_f8_br_cl_space_spec used cap = leb used cap
+
+abbrev pub dec_f8_br_cl_syms_spec : ℕ → ℕ → Bool
+dec_f8_br_cl_syms_spec cnt cap = leb cnt cap
+
+abbrev pub dec_f8_br_arena_pos_spec : ℕ → ℕ → Bool
+dec_f8_br_arena_pos_spec used cap = leb used cap
+
+abbrev pub dec_f8_br_arena_slots_spec : ℕ → ℕ → Bool
+dec_f8_br_arena_slots_spec cnt cap = leb cnt cap
+
+abbrev pub dec_f8_br_xform_bytes_spec : ℕ → ℕ → Bool
+dec_f8_br_xform_bytes_spec used cap = leb used cap
+
+abbrev pub dec_f8_br_xform_words_spec : ℕ → ℕ → Bool
+dec_f8_br_xform_words_spec cnt cap = leb cnt cap
+
+abbrev pub dec_f8_bomb_guard_out_spec : ℕ → ℕ → Bool
+dec_f8_bomb_guard_out_spec used cap = leb used cap
+
+abbrev pub dec_f8_bomb_guard_blks_spec : ℕ → ℕ → Bool
+dec_f8_bomb_guard_blks_spec cnt cap = leb cnt cap

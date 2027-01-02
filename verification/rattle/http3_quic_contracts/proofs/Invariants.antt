@@ -2,6 +2,12 @@ from RattleGenerated.Prelude use ThisTarget
 mod invariants ⦃this_target : ThisTarget⦄ where
 
 from Rattle.http3_quic_contracts.crate.given use
+    h3_f8_zero_rtt_early_data_replay_fsm_loop-given,
+    h3_f8_quic_long_short_hdr_enc_level_fsm_loop-given,
+    h3_f8_h3_goaway_push_stream_state_fsm_loop-given,
+    h3_f8_h3_ext_conn_state_wt_count_fsm_loop-given,
+    h3_f8_h3_ohttp_hpke_encap_len_fsm_loop-given,
+    h3_f8_h3_varint_clamp_conn_close_fsm_loop-given,
     h3_f7_qpack_push_str_gt64b_fsm_loop-given,
     h3_f7_zero_rtt_peer_settings_fsm_loop-given,
     h3_f7_quic_long_short_hdr_fsm_loop-given,
@@ -867,5 +873,41 @@ h3_f7_webtransport_stream_dgram_fsm_loop = record {
 abbrev pub h3_f7_quinn_async_cursor_driver_fsm_loop {𝓁} : h3_f7_quinn_async_cursor_driver_fsm_loop-given {𝓁, _}
 h3_f7_quinn_async_cursor_driver_fsm_loop = record {
   loop-i = λ now. (now.n ≡ length now.ops.now) × (now.i ≤ now.n) × (now.primary ≤ now.cap_a) × (now.secondary ≤ now.cap_b);
+  loop-i-measure = λ now. length now.ops - now.i;
+}
+
+abbrev pub h3_f8_zero_rtt_early_data_replay_fsm_loop {𝓁} : h3_f8_zero_rtt_early_data_replay_fsm_loop-given {𝓁, _}
+h3_f8_zero_rtt_early_data_replay_fsm_loop = record {
+  loop-i = λ now. (now.n ≡ length now.ops.now) × (now.i ≤ now.n) × (now.used ≤ now.max_bytes) × (now.items ≤ now.max_items);
+  loop-i-measure = λ now. length now.ops - now.i;
+}
+
+abbrev pub h3_f8_quic_long_short_hdr_enc_level_fsm_loop {𝓁} : h3_f8_quic_long_short_hdr_enc_level_fsm_loop-given {𝓁, _}
+h3_f8_quic_long_short_hdr_enc_level_fsm_loop = record {
+  loop-i = λ now. (now.n ≡ length now.ops.now) × (now.i ≤ now.n) × (now.win ≤ now.max_window) × (now.items ≤ now.max_items);
+  loop-i-measure = λ now. length now.ops - now.i;
+}
+
+abbrev pub h3_f8_h3_goaway_push_stream_state_fsm_loop {𝓁} : h3_f8_h3_goaway_push_stream_state_fsm_loop-given {𝓁, _}
+h3_f8_h3_goaway_push_stream_state_fsm_loop = record {
+  loop-i = λ now. (now.n ≡ length now.ops.now) × (now.i ≤ now.n) × (now.bytes ≤ now.max_bytes) × (now.entries ≤ now.max_entries);
+  loop-i-measure = λ now. length now.ops - now.i;
+}
+
+abbrev pub h3_f8_h3_ext_conn_state_wt_count_fsm_loop {𝓁} : h3_f8_h3_ext_conn_state_wt_count_fsm_loop-given {𝓁, _}
+h3_f8_h3_ext_conn_state_wt_count_fsm_loop = record {
+  loop-i = λ now. (now.n ≡ length now.ops.now) × (now.i ≤ now.n) × (now.used ≤ now.max_bytes) × (now.items ≤ now.max_items);
+  loop-i-measure = λ now. length now.ops - now.i;
+}
+
+abbrev pub h3_f8_h3_ohttp_hpke_encap_len_fsm_loop {𝓁} : h3_f8_h3_ohttp_hpke_encap_len_fsm_loop-given {𝓁, _}
+h3_f8_h3_ohttp_hpke_encap_len_fsm_loop = record {
+  loop-i = λ now. (now.n ≡ length now.ops.now) × (now.i ≤ now.n) × (now.win ≤ now.max_window) × (now.items ≤ now.max_items);
+  loop-i-measure = λ now. length now.ops - now.i;
+}
+
+abbrev pub h3_f8_h3_varint_clamp_conn_close_fsm_loop {𝓁} : h3_f8_h3_varint_clamp_conn_close_fsm_loop-given {𝓁, _}
+h3_f8_h3_varint_clamp_conn_close_fsm_loop = record {
+  loop-i = λ now. (now.n ≡ length now.ops.now) × (now.i ≤ now.n) × (now.bytes ≤ now.max_bytes) × (now.entries ≤ now.max_entries);
   loop-i-measure = λ now. length now.ops - now.i;
 }

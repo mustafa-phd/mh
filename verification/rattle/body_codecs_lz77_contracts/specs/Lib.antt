@@ -309,3 +309,39 @@ lz_f7_deflate_lz77_dist_spec dist = leb dist 32768
 
 abbrev pub lz_f7_deflate_lz77_out_spec : ℕ → ℕ → Bool
 lz_f7_deflate_lz77_out_spec out_bytes max_out = leb out_bytes max_out
+
+abbrev pub lz_f8_zstd_fse_prob_spec : ℕ → ℕ → Bool
+lz_f8_zstd_fse_prob_spec used cap = leb used cap
+
+abbrev pub lz_f8_zstd_fse_syms_spec : ℕ → ℕ → Bool
+lz_f8_zstd_fse_syms_spec cnt cap = leb cnt cap
+
+abbrev pub lz_f8_zstd_rep_bytes_spec : ℕ → ℕ → Bool
+lz_f8_zstd_rep_bytes_spec used cap = leb used cap
+
+abbrev pub lz_f8_zstd_rep_seqs_spec : ℕ → ℕ → Bool
+lz_f8_zstd_rep_seqs_spec cnt cap = leb cnt cap
+
+abbrev pub lz_f8_zstd_huff_bytes_spec : ℕ → ℕ → Bool
+lz_f8_zstd_huff_bytes_spec used cap = leb used cap
+
+abbrev pub lz_f8_zstd_huff_blocks_spec : ℕ → ℕ → Bool
+lz_f8_zstd_huff_blocks_spec cnt cap = leb cnt cap
+
+abbrev pub lz_f8_zstd_dict_bytes_spec : ℕ → ℕ → Bool
+lz_f8_zstd_dict_bytes_spec used cap = leb used cap
+
+abbrev pub lz_f8_zstd_dict_tabs_spec : ℕ → ℕ → Bool
+lz_f8_zstd_dict_tabs_spec cnt cap = leb cnt cap
+
+abbrev pub lz_f8_br_prefix_bits_spec : ℕ → ℕ → Bool
+lz_f8_br_prefix_bits_spec used cap = leb used cap
+
+abbrev pub lz_f8_br_prefix_syms_spec : ℕ → ℕ → Bool
+lz_f8_br_prefix_syms_spec cnt cap = leb cnt cap
+
+abbrev pub lz_f8_codec_enc_bytes_spec : ℕ → ℕ → Bool
+lz_f8_codec_enc_bytes_spec used cap = leb used cap
+
+abbrev pub lz_f8_codec_enc_frames_spec : ℕ → ℕ → Bool
+lz_f8_codec_enc_frames_spec cnt cap = leb cnt cap

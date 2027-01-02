@@ -2,6 +2,12 @@ from RattleGenerated.Prelude use ThisTarget
 mod invariants ⦃this_target : ThisTarget⦄ where
 
 from Rattle.http1_framing_contracts.crate.given use
+    h1_f8_single_pass_vectored_spill_enc_fsm_loop-given,
+    h1_f8_stage_sink_atomic_head_commit_fsm_loop-given,
+    h1_f8_slice_sink_overflow_rollback_fsm_loop-given,
+    h1_f8_h1_batch_slot_pipeline_resp_fsm_loop-given,
+    h1_f8_h1_percent_encode_ctl_reject_fsm_loop-given,
+    h1_f8_h1_too_early_425_wire_encode_fsm_loop-given,
     h1_f7_conn_keepalive_close_fsm_loop-given,
     h1_f7_interim_1xx_upgrade_101_fsm_loop-given,
     h1_f7_head_204_304_zero_body_fsm_loop-given,
@@ -709,5 +715,41 @@ h1_f7_websocket_handshake_ext_fsm_loop = record {
 abbrev pub h1_f7_pipeline_boundary_isolation_fsm_loop {𝓁} : h1_f7_pipeline_boundary_isolation_fsm_loop-given {𝓁, _}
 h1_f7_pipeline_boundary_isolation_fsm_loop = record {
   loop-i = λ now. (now.n ≡ length now.ops.now) × (now.i ≤ now.n) × (now.inflight ≤ now.max_inflight) × (now.drained ≤ now.n);
+  loop-i-measure = λ now. length now.ops - now.i;
+}
+
+abbrev pub h1_f8_single_pass_vectored_spill_enc_fsm_loop {𝓁} : h1_f8_single_pass_vectored_spill_enc_fsm_loop-given {𝓁, _}
+h1_f8_single_pass_vectored_spill_enc_fsm_loop = record {
+  loop-i = λ now. (now.n ≡ length now.ops.now) × (now.i ≤ now.n) × (now.used ≤ now.max_bytes) × (now.items ≤ now.max_items);
+  loop-i-measure = λ now. length now.ops - now.i;
+}
+
+abbrev pub h1_f8_stage_sink_atomic_head_commit_fsm_loop {𝓁} : h1_f8_stage_sink_atomic_head_commit_fsm_loop-given {𝓁, _}
+h1_f8_stage_sink_atomic_head_commit_fsm_loop = record {
+  loop-i = λ now. (now.n ≡ length now.ops.now) × (now.i ≤ now.n) × (now.win ≤ now.max_window) × (now.items ≤ now.max_items);
+  loop-i-measure = λ now. length now.ops - now.i;
+}
+
+abbrev pub h1_f8_slice_sink_overflow_rollback_fsm_loop {𝓁} : h1_f8_slice_sink_overflow_rollback_fsm_loop-given {𝓁, _}
+h1_f8_slice_sink_overflow_rollback_fsm_loop = record {
+  loop-i = λ now. (now.n ≡ length now.ops.now) × (now.i ≤ now.n) × (now.bytes ≤ now.max_bytes) × (now.entries ≤ now.max_entries);
+  loop-i-measure = λ now. length now.ops - now.i;
+}
+
+abbrev pub h1_f8_h1_batch_slot_pipeline_resp_fsm_loop {𝓁} : h1_f8_h1_batch_slot_pipeline_resp_fsm_loop-given {𝓁, _}
+h1_f8_h1_batch_slot_pipeline_resp_fsm_loop = record {
+  loop-i = λ now. (now.n ≡ length now.ops.now) × (now.i ≤ now.n) × (now.used ≤ now.max_bytes) × (now.items ≤ now.max_items);
+  loop-i-measure = λ now. length now.ops - now.i;
+}
+
+abbrev pub h1_f8_h1_percent_encode_ctl_reject_fsm_loop {𝓁} : h1_f8_h1_percent_encode_ctl_reject_fsm_loop-given {𝓁, _}
+h1_f8_h1_percent_encode_ctl_reject_fsm_loop = record {
+  loop-i = λ now. (now.n ≡ length now.ops.now) × (now.i ≤ now.n) × (now.win ≤ now.max_window) × (now.items ≤ now.max_items);
+  loop-i-measure = λ now. length now.ops - now.i;
+}
+
+abbrev pub h1_f8_h1_too_early_425_wire_encode_fsm_loop {𝓁} : h1_f8_h1_too_early_425_wire_encode_fsm_loop-given {𝓁, _}
+h1_f8_h1_too_early_425_wire_encode_fsm_loop = record {
+  loop-i = λ now. (now.n ≡ length now.ops.now) × (now.i ≤ now.n) × (now.bytes ≤ now.max_bytes) × (now.entries ≤ now.max_entries);
   loop-i-measure = λ now. length now.ops - now.i;
 }

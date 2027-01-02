@@ -2,6 +2,12 @@ from RattleGenerated.Prelude use ThisTarget
 mod invariants ⦃this_target : ThisTarget⦄ where
 
 from Rattle.web_security_cache_contracts.crate.given use
+    wsc_f8_transcode_integrity_digest_plan_fsm_loop-given,
+    wsc_f8_transcode_weaken_etag_qvalue_fsm_loop-given,
+    wsc_f8_csp_directive_source_wire_fsm_loop-given,
+    wsc_f8_hsts_parse_max_age_encode_fsm_loop-given,
+    wsc_f8_cors_comma_list_header_mask_fsm_loop-given,
+    wsc_f8_redirect_sanitize_scheme_origin_fsm_loop-given,
     wsc_f7_cache_status_expires_freshness_fsm_loop-given,
     wsc_f7_cors_method_header_mask_fsm_loop-given,
     wsc_f7_redirect_origin_downgrade_guard_fsm_loop-given,
@@ -400,5 +406,41 @@ wsc_f7_vary_etag_conditional_reval_fsm_loop = record {
 abbrev pub wsc_f7_hsts_csp_coop_policy_fsm_loop {𝓁} : wsc_f7_hsts_csp_coop_policy_fsm_loop-given {𝓁, _}
 wsc_f7_hsts_csp_coop_policy_fsm_loop = record {
   loop-i = λ now. (now.n ≡ length now.ops.now) × (now.i ≤ now.n) × (now.rules ≤ now.max_rules) × (now.hsts_age ≤ now.max_age);
+  loop-i-measure = λ now. length now.ops - now.i;
+}
+
+abbrev pub wsc_f8_transcode_integrity_digest_plan_fsm_loop {𝓁} : wsc_f8_transcode_integrity_digest_plan_fsm_loop-given {𝓁, _}
+wsc_f8_transcode_integrity_digest_plan_fsm_loop = record {
+  loop-i = λ now. (now.n ≡ length now.ops.now) × (now.i ≤ now.n) × (now.used ≤ now.max_bytes) × (now.items ≤ now.max_items);
+  loop-i-measure = λ now. length now.ops - now.i;
+}
+
+abbrev pub wsc_f8_transcode_weaken_etag_qvalue_fsm_loop {𝓁} : wsc_f8_transcode_weaken_etag_qvalue_fsm_loop-given {𝓁, _}
+wsc_f8_transcode_weaken_etag_qvalue_fsm_loop = record {
+  loop-i = λ now. (now.n ≡ length now.ops.now) × (now.i ≤ now.n) × (now.win ≤ now.max_window) × (now.items ≤ now.max_items);
+  loop-i-measure = λ now. length now.ops - now.i;
+}
+
+abbrev pub wsc_f8_csp_directive_source_wire_fsm_loop {𝓁} : wsc_f8_csp_directive_source_wire_fsm_loop-given {𝓁, _}
+wsc_f8_csp_directive_source_wire_fsm_loop = record {
+  loop-i = λ now. (now.n ≡ length now.ops.now) × (now.i ≤ now.n) × (now.bytes ≤ now.max_bytes) × (now.entries ≤ now.max_entries);
+  loop-i-measure = λ now. length now.ops - now.i;
+}
+
+abbrev pub wsc_f8_hsts_parse_max_age_encode_fsm_loop {𝓁} : wsc_f8_hsts_parse_max_age_encode_fsm_loop-given {𝓁, _}
+wsc_f8_hsts_parse_max_age_encode_fsm_loop = record {
+  loop-i = λ now. (now.n ≡ length now.ops.now) × (now.i ≤ now.n) × (now.used ≤ now.max_bytes) × (now.items ≤ now.max_items);
+  loop-i-measure = λ now. length now.ops - now.i;
+}
+
+abbrev pub wsc_f8_cors_comma_list_header_mask_fsm_loop {𝓁} : wsc_f8_cors_comma_list_header_mask_fsm_loop-given {𝓁, _}
+wsc_f8_cors_comma_list_header_mask_fsm_loop = record {
+  loop-i = λ now. (now.n ≡ length now.ops.now) × (now.i ≤ now.n) × (now.win ≤ now.max_window) × (now.items ≤ now.max_items);
+  loop-i-measure = λ now. length now.ops - now.i;
+}
+
+abbrev pub wsc_f8_redirect_sanitize_scheme_origin_fsm_loop {𝓁} : wsc_f8_redirect_sanitize_scheme_origin_fsm_loop-given {𝓁, _}
+wsc_f8_redirect_sanitize_scheme_origin_fsm_loop = record {
+  loop-i = λ now. (now.n ≡ length now.ops.now) × (now.i ≤ now.n) × (now.bytes ≤ now.max_bytes) × (now.entries ≤ now.max_entries);
   loop-i-measure = λ now. length now.ops - now.i;
 }

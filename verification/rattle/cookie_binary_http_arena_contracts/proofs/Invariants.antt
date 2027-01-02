@@ -2,6 +2,12 @@ from RattleGenerated.Prelude use ThisTarget
 mod invariants ⦃this_target : ThisTarget⦄ where
 
 from Rattle.cookie_binary_http_arena_contracts.crate.given use
+    cba_f8_stack_spill_buf_arena_claim_fsm_loop-given,
+    cba_f8_bhttp_known_indet_chunk_len_fsm_loop-given,
+    cba_f8_cookie_prefix_domain_attr_fsm_loop-given,
+    cba_f8_arena_scratch_reset_watermark_fsm_loop-given,
+    cba_f8_ohttp_key_config_list_iter_fsm_loop-given,
+    cba_f8_trailer_allowlist_probe_table_fsm_loop-given,
     cba_f7_cookie_jar_prefix_evict_fsm_loop-given,
     cba_f7_traceparent_swar_hex_fsm_loop-given,
     cba_f7_server_timing_metric_dur_fsm_loop-given,
@@ -449,5 +455,41 @@ cba_f7_bytesink_bounded_staging_fsm_loop = record {
 abbrev pub cba_f7_bhttp_indeterminate_chunk_fsm_loop {𝓁} : cba_f7_bhttp_indeterminate_chunk_fsm_loop-given {𝓁, _}
 cba_f7_bhttp_indeterminate_chunk_fsm_loop = record {
   loop-i = λ now. (now.n ≡ length now.ops.now) × (now.i ≤ now.n) × (now.chunks ≤ now.max_chunks) × (now.bytes ≤ now.max_bytes);
+  loop-i-measure = λ now. length now.ops - now.i;
+}
+
+abbrev pub cba_f8_stack_spill_buf_arena_claim_fsm_loop {𝓁} : cba_f8_stack_spill_buf_arena_claim_fsm_loop-given {𝓁, _}
+cba_f8_stack_spill_buf_arena_claim_fsm_loop = record {
+  loop-i = λ now. (now.n ≡ length now.ops.now) × (now.i ≤ now.n) × (now.used ≤ now.max_bytes) × (now.items ≤ now.max_items);
+  loop-i-measure = λ now. length now.ops - now.i;
+}
+
+abbrev pub cba_f8_bhttp_known_indet_chunk_len_fsm_loop {𝓁} : cba_f8_bhttp_known_indet_chunk_len_fsm_loop-given {𝓁, _}
+cba_f8_bhttp_known_indet_chunk_len_fsm_loop = record {
+  loop-i = λ now. (now.n ≡ length now.ops.now) × (now.i ≤ now.n) × (now.win ≤ now.max_window) × (now.items ≤ now.max_items);
+  loop-i-measure = λ now. length now.ops - now.i;
+}
+
+abbrev pub cba_f8_cookie_prefix_domain_attr_fsm_loop {𝓁} : cba_f8_cookie_prefix_domain_attr_fsm_loop-given {𝓁, _}
+cba_f8_cookie_prefix_domain_attr_fsm_loop = record {
+  loop-i = λ now. (now.n ≡ length now.ops.now) × (now.i ≤ now.n) × (now.bytes ≤ now.max_bytes) × (now.entries ≤ now.max_entries);
+  loop-i-measure = λ now. length now.ops - now.i;
+}
+
+abbrev pub cba_f8_arena_scratch_reset_watermark_fsm_loop {𝓁} : cba_f8_arena_scratch_reset_watermark_fsm_loop-given {𝓁, _}
+cba_f8_arena_scratch_reset_watermark_fsm_loop = record {
+  loop-i = λ now. (now.n ≡ length now.ops.now) × (now.i ≤ now.n) × (now.used ≤ now.max_bytes) × (now.items ≤ now.max_items);
+  loop-i-measure = λ now. length now.ops - now.i;
+}
+
+abbrev pub cba_f8_ohttp_key_config_list_iter_fsm_loop {𝓁} : cba_f8_ohttp_key_config_list_iter_fsm_loop-given {𝓁, _}
+cba_f8_ohttp_key_config_list_iter_fsm_loop = record {
+  loop-i = λ now. (now.n ≡ length now.ops.now) × (now.i ≤ now.n) × (now.win ≤ now.max_window) × (now.items ≤ now.max_items);
+  loop-i-measure = λ now. length now.ops - now.i;
+}
+
+abbrev pub cba_f8_trailer_allowlist_probe_table_fsm_loop {𝓁} : cba_f8_trailer_allowlist_probe_table_fsm_loop-given {𝓁, _}
+cba_f8_trailer_allowlist_probe_table_fsm_loop = record {
+  loop-i = λ now. (now.n ≡ length now.ops.now) × (now.i ≤ now.n) × (now.bytes ≤ now.max_bytes) × (now.entries ≤ now.max_entries);
   loop-i-measure = λ now. length now.ops - now.i;
 }

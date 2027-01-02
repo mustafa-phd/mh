@@ -2,6 +2,12 @@ from RattleGenerated.Prelude use ThisTarget
 mod invariants ⦃this_target : ThisTarget⦄ where
 
 from Rattle.http2_contracts.crate.given use
+    h2_f8_tokio_read_buf_bounded_drain_fsm_loop-given,
+    h2_f8_tokio_per_poll_frame_budget_fsm_loop-given,
+    h2_f8_prio_buckets16_rotate_fair_fsm_loop-given,
+    h2_f8_raw_frame_header_setting_ok_fsm_loop-given,
+    h2_f8_remote_settings_immutable_ack_fsm_loop-given,
+    h2_f8_outbound_precond_push_promise_fsm_loop-given,
     h2_f7_tokio_read_buf_hard_cap_fsm_loop-given,
     h2_f7_coop_per_poll_budget_fsm_loop-given,
     h2_f7_priority_sched_bucket_pack_fsm_loop-given,
@@ -818,5 +824,41 @@ h2_f7_field_value_list_size_fsm_loop = record {
 abbrev pub h2_f7_client_pool_sni_coalesce_fsm_loop {𝓁} : h2_f7_client_pool_sni_coalesce_fsm_loop-given {𝓁, _}
 h2_f7_client_pool_sni_coalesce_fsm_loop = record {
   loop-i = λ now. (now.n ≡ length now.ops.now) × (now.i ≤ now.n) × (now.primary ≤ now.cap_a) × (now.secondary ≤ now.cap_b);
+  loop-i-measure = λ now. length now.ops - now.i;
+}
+
+abbrev pub h2_f8_tokio_read_buf_bounded_drain_fsm_loop {𝓁} : h2_f8_tokio_read_buf_bounded_drain_fsm_loop-given {𝓁, _}
+h2_f8_tokio_read_buf_bounded_drain_fsm_loop = record {
+  loop-i = λ now. (now.n ≡ length now.ops.now) × (now.i ≤ now.n) × (now.used ≤ now.max_bytes) × (now.items ≤ now.max_items);
+  loop-i-measure = λ now. length now.ops - now.i;
+}
+
+abbrev pub h2_f8_tokio_per_poll_frame_budget_fsm_loop {𝓁} : h2_f8_tokio_per_poll_frame_budget_fsm_loop-given {𝓁, _}
+h2_f8_tokio_per_poll_frame_budget_fsm_loop = record {
+  loop-i = λ now. (now.n ≡ length now.ops.now) × (now.i ≤ now.n) × (now.win ≤ now.max_window) × (now.items ≤ now.max_items);
+  loop-i-measure = λ now. length now.ops - now.i;
+}
+
+abbrev pub h2_f8_prio_buckets16_rotate_fair_fsm_loop {𝓁} : h2_f8_prio_buckets16_rotate_fair_fsm_loop-given {𝓁, _}
+h2_f8_prio_buckets16_rotate_fair_fsm_loop = record {
+  loop-i = λ now. (now.n ≡ length now.ops.now) × (now.i ≤ now.n) × (now.bytes ≤ now.max_bytes) × (now.entries ≤ now.max_entries);
+  loop-i-measure = λ now. length now.ops - now.i;
+}
+
+abbrev pub h2_f8_raw_frame_header_setting_ok_fsm_loop {𝓁} : h2_f8_raw_frame_header_setting_ok_fsm_loop-given {𝓁, _}
+h2_f8_raw_frame_header_setting_ok_fsm_loop = record {
+  loop-i = λ now. (now.n ≡ length now.ops.now) × (now.i ≤ now.n) × (now.used ≤ now.max_bytes) × (now.items ≤ now.max_items);
+  loop-i-measure = λ now. length now.ops - now.i;
+}
+
+abbrev pub h2_f8_remote_settings_immutable_ack_fsm_loop {𝓁} : h2_f8_remote_settings_immutable_ack_fsm_loop-given {𝓁, _}
+h2_f8_remote_settings_immutable_ack_fsm_loop = record {
+  loop-i = λ now. (now.n ≡ length now.ops.now) × (now.i ≤ now.n) × (now.win ≤ now.max_window) × (now.items ≤ now.max_items);
+  loop-i-measure = λ now. length now.ops - now.i;
+}
+
+abbrev pub h2_f8_outbound_precond_push_promise_fsm_loop {𝓁} : h2_f8_outbound_precond_push_promise_fsm_loop-given {𝓁, _}
+h2_f8_outbound_precond_push_promise_fsm_loop = record {
+  loop-i = λ now. (now.n ≡ length now.ops.now) × (now.i ≤ now.n) × (now.bytes ≤ now.max_bytes) × (now.entries ≤ now.max_entries);
   loop-i-measure = λ now. length now.ops - now.i;
 }
