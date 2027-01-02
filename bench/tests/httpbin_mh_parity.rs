@@ -10,7 +10,7 @@ use std::time::{Duration, Instant};
 
 use bench::httpbin_mh::handlers::{self, DispatchAction};
 use bench::httpbin_mh::mt19937::Mt19937;
-use bench::httpbin_mh::parity::{contains_header_ctl, is_valid_cookie_name, is_valid_header_name, is_valid_uri_scheme, set_cookie_error};
+use bench::httpbin_mh::parity::{contains_cookie_attr_forbidden, contains_header_ctl, cookie_input_error, is_valid_cookie_name, is_valid_header_name, is_valid_uri_scheme, quote_cookie_value, set_cookie_error};
 use bench::httpbin_mh::{ConnState, ConnStatePool};
 use bench::loopback::{decompress_all, read_http_response, HttpResp, HttpbinTestServer as TestServer};
 use bench::{decode_base64_standard, encode_hex_lower, load_httpbin_corpus_jsonl, parse_json_value, HttpbinCorpusRow as CorpusRow, JVal};
@@ -74,6 +74,56 @@ fn httpbin_mh_crlf_and_header_injection_blocked() {
     // 10. Invalid X-Forwarded-Proto falls back to http
     let r = srv.request("GET", "/absolute-redirect/1", &[("X-Forwarded-Proto", "bad scheme")], b"");
     assert_eq!((r.status, r.hdr("location")), (302, Some("http://localhost/get")));
+}
+
+#[test]
+fn httpbin_mh_cookie_attribute_injection_blocked() {
+    // Unit checks for cookie attribute forbidden chars & quoting
+    for &(val, forbidden) in &[("/; Domain=example.com", true), ("/;HttpOnly", true), ("/\r\nX-Evil: 1", true), ("/\tbad", true), ("/\0bad", true), ("/app/v1", false), ("never", false)] {
+        assert_eq!(contains_cookie_attr_forbidden(val), forbidden, "val={val:?}");
+    }
+    for attr in ["attr[Path]", "attr[Domain]", "attr[SameSite]"] {
+        let pairs = vec![("a".to_owned(), "1".to_owned()), (attr.to_owned(), "/; Domain=example.com".to_owned())];
+        assert!(cookie_input_error(&pairs).is_some(), "expected cookie_input_error for {attr}");
+    }
+    let quoted = quote_cookie_value("x; Domain=example.com");
+    assert!(!quoted.contains(';'), "raw semicolon in quoted cookie value: {quoted:?}");
+
+    let srv = TestServer::start();
+
+    // Vector 1: Cookie path / attribute `;Domain=` & `;HttpOnly` injection on /cookies/set and /cookies/delete
+    for path in [
+        "/cookies/set?a=1&attr[Path]=/%3B%20Domain%3Dexample.com",
+        "/cookies/set?a=1&attr[Path]=/%3B%20HttpOnly",
+        "/cookies/set?a=1&attr[Path]=/%09bad",
+        "/cookies/set?a=1&attr[SameSite]=Lax%3B%20Domain%3Dexample.com",
+        "/cookies/delete?a=1&attr[Path]=/%3B%20Domain%3Dexample.com",
+    ] {
+        let r = srv.request("GET", path, &[("Host", "sub.example.com")], b"");
+        assert_eq!(r.status, 400, "cookie attr injection should return 400 for {path}");
+        assert!(r.hdr("set-cookie").is_none(), "unexpected Set-Cookie for {path}: {}", r.raw_head);
+    }
+
+    // Vector 2: Digest auth path (`stale_after`) `;Domain=` & `;HttpOnly` injection
+    for path in ["/digest-auth/auth/user/passwd/MD5/never;Domain=example.com", "/digest-auth/auth/user/passwd/SHA-256/1;HttpOnly", "/digest-auth/auth/user/passwd/MD5/never;Domain=example.com;HttpOnly"] {
+        let r = srv.request("GET", path, &[("Host", "sub.example.com")], b"");
+        assert_eq!(r.status, 400, "digest path injection should return 400 for {path}");
+        assert!(r.hdr("set-cookie").is_none(), "unexpected Set-Cookie for {path}: {}", r.raw_head);
+    }
+
+    // Vector 3: Digest auth `Authorization` header `nonce` `;HttpOnly` / `;Domain=` injection
+    for nonce in ["abc; Domain=example.com", "abc; HttpOnly", "abc; Domain=example.com; HttpOnly"] {
+        let auth = format!("Digest username=\"user\", realm=\"me@kennethreitz.com\", nonce=\"{nonce}\", uri=\"/digest-auth/auth/user/passwd\", qop=auth, nc=00000001, cnonce=\"1234\", response=\"deadbeef\"");
+        let r = srv.request("GET", "/digest-auth/auth/user/passwd", &[("Host", "sub.example.com"), ("Authorization", &auth)], b"");
+        assert_eq!(r.status, 400, "digest nonce injection should return 400 for nonce={nonce:?}");
+        assert!(r.hdr("set-cookie").is_none(), "unexpected Set-Cookie for nonce={nonce:?}: {}", r.raw_head);
+
+        // Also cover stale-nonce branch when Cookie carries last_nonce
+        let cookie_hdr = format!("last_nonce={nonce}; stale_after=0");
+        let r_stale = srv.request("GET", "/digest-auth/auth/user/passwd", &[("Host", "sub.example.com"), ("Authorization", &auth), ("Cookie", &cookie_hdr)], b"");
+        assert_eq!(r_stale.status, 400, "digest stale nonce injection should return 400 for nonce={nonce:?}");
+        assert!(r_stale.hdr("set-cookie").is_none(), "unexpected Set-Cookie on stale branch for nonce={nonce:?}: {}", r_stale.raw_head);
+    }
 }
 
 #[test]

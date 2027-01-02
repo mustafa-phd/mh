@@ -94,14 +94,20 @@ pub fn is_valid_uri_scheme(scheme: &str) -> bool {
     !bytes.is_empty() && bytes[0].is_ascii_alphabetic() && bytes[1..].iter().all(|&b| b.is_ascii_alphanumeric() || matches!(b, b'+' | b'-' | b'.'))
 }
 
-/// Validates cookie names and `attr[...]` values against CRLF/control-character injection.
+/// Returns `true` if `value` contains `;` or any ASCII control byte (CR, LF, HTAB, NUL, DEL)
+/// that could break out of a `Set-Cookie` attribute or inject headers.
+pub fn contains_cookie_attr_forbidden(value: &str) -> bool {
+    value.bytes().any(|b| b < 0x20 || b == 0x7f || b == b';')
+}
+
+/// Validates cookie names and `attr[...]` values against `;`, CRLF, and control-character injection.
 pub fn cookie_input_error(pairs: &[(String, String)]) -> Option<String> {
     for (k, v) in pairs {
         if let Some(attr) = cookie_attribute_name(k) {
-            if matches!(attr.as_str(), "domain" | "path" | "samesite") && contains_header_ctl(v) {
+            if matches!(attr.as_str(), "domain" | "path" | "samesite") && contains_cookie_attr_forbidden(v) {
                 return Some(format!("invalid cookie attribute \"{k}\""));
             }
-        } else if k.is_empty() || k.bytes().any(|b| b < 0x20 || b == 0x7f || b == b';' || b == b'=') {
+        } else if !is_valid_cookie_name(k) {
             return Some(format!("invalid cookie name \"{k}\""));
         }
     }
@@ -352,7 +358,7 @@ fn is_cookie_no_quote_char(c: char) -> bool {
     c.is_ascii_alphanumeric() || matches!(c, '_' | '!' | '#' | '$' | '%' | '&' | '\'' | '(' | ')' | '*' | '+' | '-' | '.' | '/' | ':' | '<' | '=' | '>' | '?' | '@' | '[' | ']' | '^' | '`' | '{' | '|' | '}' | '~')
 }
 
-fn quote_cookie_value(value: &str) -> String {
+pub fn quote_cookie_value(value: &str) -> String {
     if value.chars().all(is_cookie_no_quote_char) {
         return value.to_owned();
     }
