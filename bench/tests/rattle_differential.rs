@@ -5893,7 +5893,7 @@ fn diff_wave124_g6_web_sec_altsvc_pool_cors_and_redirect_chain() {
     // 2. ConnectionPool checkout/idle/evict FSM vs live ConnectionPool.
     assert!(rt_wsc::wsc_connection_pool_checkout_idle_evict_fsm_loop(&[0, 0], &[1, 1], 2, 2).is_some());
     assert_eq!(rt_wsc::wsc_connection_pool_checkout_idle_evict_fsm_loop(&[0, 0, 0], &[1, 1, 1], 2, 2), None, "active limit enforced");
-    let mut pool: ConnectionPool<u32> = ConnectionPool::new(PoolConfig { max_active_per_origin: 2, max_idle_per_origin: 2, ..PoolConfig::default() });
+    let mut pool: ConnectionPool<u32> = ConnectionPool::new(PoolConfig::new().with_max_active_per_origin(2).with_max_idle_per_origin(2));
     assert_eq!(pool.acquire(&orig, 10), Ok(AcquireOutcome::NeedNew));
     assert_eq!(pool.acquire(&orig, 10), Ok(AcquireOutcome::NeedNew));
     assert!(pool.acquire(&orig, 10).is_err());
