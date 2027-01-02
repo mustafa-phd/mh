@@ -526,3 +526,63 @@ fn parse_compat_in_place_unwind_restores_empty_headers() {
         assert_eq!(h.name, "Sentinel", "untouched slot {} must remain valid", restored + i);
     }
 }
+
+#[test]
+fn uri_pq_16_to_31_byte_late_query_and_fragment_delimiters_all_tiers() {
+    for_each_simd_tier(|mask| {
+        for len in 16usize..=31 {
+            // Test `?` at every valid position (especially late positions 16..len) with non-zero base_off
+            let prefix = b"GET ";
+            for qpos in 1..len {
+                let mut buf = prefix.to_vec();
+                buf.push(b'/');
+                for pos in 1..len {
+                    buf.push(if pos == qpos { b'?' } else { b'a' + (pos % 26) as u8 });
+                }
+                buf.extend_from_slice(b" HTTP/1.1\r\n");
+                let sp = marbhttp_header::span::Span { off: prefix.len() as u32, len: len as u32 };
+                let t = parse_target(&buf, sp).unwrap_or_else(|e| panic!("origin target len={len} qpos={qpos} tier={mask:#x} failed: {e:?}"));
+                let pq = t.path_and_query.expect("origin target must have path_and_query");
+                assert_eq!(pq.path.off as usize, prefix.len(), "path off len={len} qpos={qpos} tier={mask:#x}");
+                assert_eq!(pq.path.len as usize, qpos, "path len len={len} qpos={qpos} tier={mask:#x}");
+                let q = pq.query.expect("expected query span");
+                assert_eq!(q.off as usize, prefix.len() + qpos + 1, "query off len={len} qpos={qpos} tier={mask:#x}");
+                assert_eq!(q.len as usize, len - qpos - 1, "query len len={len} qpos={qpos} tier={mask:#x}");
+            }
+
+            // Test `#` (fragment delimiter, forbidden in RFC 9110/9112 request-target) at every position 1..len
+            for fpos in 1..len {
+                let mut uri = vec![b'/'];
+                for pos in 1..len {
+                    uri.push(if pos == fpos { b'#' } else { b'a' + (pos % 26) as u8 });
+                }
+                let sp = marbhttp_header::span::Span { off: 0, len: len as u32 };
+                assert!(parse_target(&uri, sp).is_err(), "fragment `#` at len={len} fpos={fpos} tier={mask:#x} must be rejected");
+            }
+
+            // Test late `?` combined with `#` after `?` (must be rejected)
+            if len >= 18 {
+                let mut uri = vec![b'/'];
+                uri.extend(core::iter::repeat_n(b'x', len - 3));
+                uri.extend_from_slice(b"?#");
+                assert_eq!(uri.len(), len);
+                let sp = marbhttp_header::span::Span { off: 0, len: len as u32 };
+                assert!(parse_target(&uri, sp).is_err(), "late ?# at len={len} tier={mask:#x} must be rejected");
+            }
+
+            // Test late `?` combined with valid percent-encoding `%20` in the upper 16B half
+            if len >= 20 {
+                let mut uri = vec![b'/'];
+                uri.extend(core::iter::repeat_n(b'p', len - 5));
+                uri.extend_from_slice(b"?%20");
+                assert_eq!(uri.len(), len);
+                let sp = marbhttp_header::span::Span { off: 0, len: len as u32 };
+                let t = parse_target(&uri, sp).unwrap_or_else(|e| panic!("late ?%20 len={len} tier={mask:#x} failed: {e:?}"));
+                let pq = t.path_and_query.expect("path_and_query");
+                assert_eq!(pq.path.len as usize, len - 4);
+                let q = pq.query.expect("query");
+                assert_eq!(q.as_slice(&uri), b"%20");
+            }
+        }
+    });
+}
