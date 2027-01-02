@@ -104,7 +104,8 @@ Options:
   --verify-antt            Require `antt` and fail non-zero if unavailable or if any proof fails.
   --verify-rattle          Require Bazel + pre-built Rattle (`MH_RATTLE_DIR`) and fail non-zero if
                            unavailable or if `bazel build //...` fails.
-  --require-formal         Implies both `--verify-antt` and `--verify-rattle`.
+  --require-formal         Implies `--verify-antt`, `--verify-rattle`, and `--verify-kani`
+                           (`REQUIRE_KANI=1`).
   --require-aarch64        Fail non-zero if `aarch64-unknown-linux-gnu` cross-compile or NEON
                            test execution (`qemu-aarch64` + `aarch64-linux-gnu-gcc`) is unavailable
                            (or set STRICT_AARCH64=1).
@@ -851,7 +852,7 @@ citations_checked = 0
 # `delegate_*!`, `declare_*!`, and `framing_wrappers!` are all recognized without
 # requiring manual allowlist updates for future macro-generated parser definitions.
 macro_decl_re = re.compile(
-    r'\b((?:def|define|doc|pub|priv|const|impl|delegate|declare)_[A-Za-z0-9_]*|framing_wrappers)!\s*([({\[] )'.replace(" ", "")
+    r'\b((?:def|define|doc|pub|priv|const|impl|delegate|declare)_[A-Za-z0-9_]*|framing_wrappers|conn_methods)!\s*([({\[] )'.replace(" ", "")
 )
 macro_close_delim = {"(": ")", "{": "}", "[": "]"}
 
@@ -925,6 +926,7 @@ migrated_symbol_aliases = {
     ("marbhttp-header-secure/src/known_header.rs", "KNOWN_PACKED_LEN"): "KNOWN_NAME_OFFSETS",
     ("marbhttp-header-secure/src/known_header.rs", "KNOWN_NAME_SPANS"): "KNOWN_NAME_OFFSETS",
     ("marbhttp-body/src/zstd.rs", "parse_fse_table_with_raw"): "parse_fse_table_into",
+    ("marbhttp-h3/src/conn_state.rs", "WT_FC_DATA"): "wt_fc_err",
 }
 
 if os.path.isdir("verification"):

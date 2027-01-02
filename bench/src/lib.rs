@@ -968,10 +968,12 @@ pub fn resolve_httpbin_python(manifest_dir: &Path) -> PathBuf {
 /// Parsed row from `rattle-benchmark/corpus*.jsonl`.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct HttpbinCorpusRow {
+    pub id: u64,
+    pub family: String,
     pub method: String,
     pub path: String,
     pub headers: Vec<(String, String)>,
-    pub body_b64: Option<String>,
+    pub body: String,
 }
 /// Loads all non-empty JSONL rows from an httpbin corpus file.
 pub fn load_httpbin_corpus_jsonl(path: &Path) -> Result<Vec<HttpbinCorpusRow>, String> {
@@ -982,6 +984,8 @@ pub fn load_httpbin_corpus_jsonl(path: &Path) -> Result<Vec<HttpbinCorpusRow>, S
             continue;
         }
         let val = parse_json_value(line).map_err(|e| format!("{}:{}: {e}", path.display(), idx + 1))?;
+        let id = val.get("id").and_then(JVal::as_i64).and_then(|n| u64::try_from(n).ok()).unwrap_or(0);
+        let family = val.get_str("family").unwrap_or_default().to_string();
         let method = val.get_str("method").ok_or_else(|| format!("{}:{}: missing method", path.display(), idx + 1))?.to_string();
         let req_path = val.get_str("path").ok_or_else(|| format!("{}:{}: missing path", path.display(), idx + 1))?.to_string();
         let mut headers = Vec::new();
@@ -995,8 +999,8 @@ pub fn load_httpbin_corpus_jsonl(path: &Path) -> Result<Vec<HttpbinCorpusRow>, S
                 }
             }
         }
-        let body_b64 = val.get_str("body_b64").map(ToString::to_string);
-        rows.push(HttpbinCorpusRow { method, path: req_path, headers, body_b64 });
+        let body = val.get_str("body").or_else(|| val.get_str("body_b64")).unwrap_or_default().to_string();
+        rows.push(HttpbinCorpusRow { id, family, method, path: req_path, headers, body });
     }
     Ok(rows)
 }
