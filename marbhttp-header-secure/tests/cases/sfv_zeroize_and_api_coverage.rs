@@ -185,10 +185,10 @@ fn compression_dict_urlpattern_long_urls_over_2048_bytes() {
     let uad_rel = UseAsDictionary::new(long_rel_pat.as_bytes());
     assert!(policy_long.matches_request(&uad_rel, dict_uri, long_full_req.as_bytes(), None));
 
-    // 5. Long SFV-escaped parsed pattern (> 2048B) unescapes via alloc fallback.
+    // 5. Long SFV-escaped parsed pattern (> 2048B) unescapes via alloc fallback (SFV `\\` -> URLPattern `\*` literal `*`).
     let long_sfv_wire = alloc::format!("match=\"/app/{seg}\\\\*.js\"");
     let uad_escaped = UseAsDictionary::parse(long_sfv_wire.as_bytes()).unwrap();
-    let long_esc_req = alloc::format!("https://example.com/app/{seg}\\bundle.js");
+    let long_esc_req = alloc::format!("https://example.com/app/{seg}*.js");
     assert!(policy_long.matches_request(&uad_escaped, dict_uri, long_esc_req.as_bytes(), None));
 }
 

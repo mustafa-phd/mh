@@ -167,14 +167,11 @@ fn parse_uri_origin_with_kind(raw: &[u8]) -> Result<(UriOrigin<'_>, SchemeKind),
     Ok((UriOrigin { scheme, host, port }, kind))
 }
 crate::pub_getters! {
-"Extracts the normalized [`UriOrigin`] (`scheme`, `host`, effective `port`) from an absolute URI byte slice." =>
-        fn parse_uri_origin(raw: &[u8]) -> Result<UriOrigin<'_>, RedirectError> = parse_uri_origin_with_kind(raw).map(|(origin, _)| origin);
-"Returns `true` if `from_uri` and `to_uri` share the exact same RFC 6454 origin (scheme, host, and effective port)." =>
-        fn same_origin(from_uri: &[u8], to_uri: &[u8]) -> Result<bool, RedirectError> = Ok(classify_redirect(from_uri, to_uri)? == RedirectRelation::SameOrigin);
+#[inline] fn parse_uri_origin(raw: &[u8]) -> Result<UriOrigin<'_>, RedirectError> => parse_uri_origin_with_kind(raw).map(|(origin, _)| origin), "Extracts the normalized [`UriOrigin`] (`scheme`, `host`, effective `port`) from an absolute URI byte slice.";
+#[inline] fn same_origin(from_uri: &[u8], to_uri: &[u8]) -> Result<bool, RedirectError> => Ok(classify_redirect(from_uri, to_uri)? == RedirectRelation::SameOrigin), "Returns `true` if `from_uri` and `to_uri` share the exact same RFC 6454 origin (scheme, host, and effective port).";
 }
 crate::pub_getters! {
-    "Formats the RFC 9110 §7.2 `Host` header value for `to_uri` into `out`, omitting default ports (`80` for `http`/`ws`, `443` for `https`/`wss`)." =>
-        fn format_host_for_uri[S: crate::ByteSink + ?Sized](to_uri: &[u8], out: &mut S) -> Result<usize, RedirectError>  = format_host_for_uri_dyn(to_uri, &mut crate::sink::DynSinkRef(out));
+    #[inline] fn format_host_for_uri[S: crate::ByteSink + ?Sized](to_uri: &[u8], out: &mut S) -> Result<usize, RedirectError> => format_host_for_uri_dyn(to_uri, &mut crate::sink::DynSinkRef(out)), "Formats the RFC 9110 §7.2 `Host` header value for `to_uri` into `out`, omitting default ports (`80` for `http`/`ws`, `443` for `https`/`wss`).";
 }
 crate::pub_getters! {
 #[inline] fn is_scheme_downgrade(from_uri: &[u8], to_uri: &[u8]) -> Result<bool, RedirectError> => Ok(classify_redirect(from_uri, to_uri)? == RedirectRelation::SchemeDowngrade),
@@ -210,37 +207,24 @@ pub fn is_redirect_body_header(name: &[u8]) -> bool {
     }
 }
 #[cfg(feature = "alloc")]
-const fn known_pair_mask(list: &[KnownHeader]) -> [u64; 2] {
-    let mut m = [0u64; 2];
-    let mut i = 0;
-    while i < list.len() {
-        let idx = list[i].index();
-        m[idx >> 6] |= 1u64 << (idx & 63);
-        i += 1;
-    }
-    m
-}
-#[cfg(feature = "alloc")]
 const REDIRECT_BODY_KNOWN: [KnownHeader; 6] =
     [KnownHeader::ContentLength, KnownHeader::ContentType, KnownHeader::ContentEncoding, KnownHeader::ContentLanguage, KnownHeader::ContentLocation, KnownHeader::TransferEncoding];
 #[cfg(feature = "alloc")]
-const REDIRECT_BODY_MASK: [u64; 2] = known_pair_mask(&REDIRECT_BODY_KNOWN);
+const REDIRECT_BODY_MASK: crate::known_header::KnownBitset = crate::known_header::KnownBitset::from_headers(&REDIRECT_BODY_KNOWN);
 #[cfg(feature = "alloc")]
 const REDIRECT_CRED_KNOWN: [KnownHeader; 3] = [KnownHeader::Authorization, KnownHeader::ProxyAuthorization, KnownHeader::Cookie];
 #[cfg(feature = "alloc")]
-const REDIRECT_CRED_MASK: [u64; 2] = known_pair_mask(&REDIRECT_CRED_KNOWN);
+const REDIRECT_CRED_MASK: crate::known_header::KnownBitset = crate::known_header::KnownBitset::from_headers(&REDIRECT_CRED_KNOWN);
 /// Strips request body and representation headers from `headers` in place when a redirect drops the request body.
 #[cfg(feature = "alloc")]
 #[inline]
 pub fn strip_redirect_body_headers(headers: &mut HeaderMap) {
-    let km = headers.known_mask();
-    let hit = [km[0] & REDIRECT_BODY_MASK[0], km[1] & REDIRECT_BODY_MASK[1]];
-    crate::ret_if!((hit[0] | hit[1]) == 0 && !headers.has_custom());
+    let hit = headers.known_mask().intersection(REDIRECT_BODY_MASK);
+    crate::ret_if!(hit.is_empty() && !headers.has_custom());
     let mut removed = false;
-    if (hit[0] | hit[1]) != 0 {
+    if !hit.is_empty() {
         for kh in REDIRECT_BODY_KNOWN {
-            let idx = kh.index();
-            if (hit[idx >> 6] & (1u64 << (idx & 63))) != 0 {
+            if hit.contains(kh) {
                 removed |= headers.remove_known_no_compact(kh);
             }
         }
@@ -308,11 +292,10 @@ pub fn sanitize_redirect_headers_with_config(headers: &mut HeaderMap, from_uri: 
     crate::ret_if!(!rel.strips_credentials(), Ok(rel));
     let (strip_referer, km, mut removed) = (config.strip_referer_on_downgrade && rel == RedirectRelation::SchemeDowngrade, headers.known_mask(), false);
     if config.strip_credentials {
-        let hit = [km[0] & REDIRECT_CRED_MASK[0], km[1] & REDIRECT_CRED_MASK[1]];
-        if (hit[0] | hit[1]) != 0 {
+        let hit = km.intersection(REDIRECT_CRED_MASK);
+        if !hit.is_empty() {
             for kh in REDIRECT_CRED_KNOWN {
-                let idx = kh.index();
-                if (hit[idx >> 6] & (1u64 << (idx & 63))) != 0 {
+                if hit.contains(kh) {
                     removed |= headers.remove_known_no_compact(kh);
                 }
             }
@@ -321,11 +304,8 @@ pub fn sanitize_redirect_headers_with_config(headers: &mut HeaderMap, from_uri: 
             removed |= headers.remove_custom_no_compact(b"cookie2");
         }
     }
-    if strip_referer {
-        let ridx = KnownHeader::Referer.index();
-        if (km[ridx >> 6] & (1u64 << (ridx & 63))) != 0 {
-            removed |= headers.remove_known_no_compact(KnownHeader::Referer);
-        }
+    if strip_referer && km.contains(KnownHeader::Referer) {
+        removed |= headers.remove_known_no_compact(KnownHeader::Referer);
     }
     let mut removed_sensitive = false;
     if config.strip_sensitive_entries {

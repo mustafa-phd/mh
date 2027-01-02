@@ -40,7 +40,7 @@ impl HeadMeta {
     "`DELETE` method tag." => METHOD_DELETE: u8 = 5; "`OPTIONS` method tag." => METHOD_OPTIONS: u8 = 6; "`PATCH` method tag." => METHOD_PATCH: u8 = 7;
     "`TRACE` method tag." => METHOD_TRACE: u8 = 8; "`CONNECT` method tag." => METHOD_CONNECT: u8 = 9; }
     crate::pub_getters! {
-        #[inline(always)] "Constructs a [`HeadMeta`] handoff value." => const fn new(known_method: u8, strict_crlf: bool, leading_empty_lines: u16) -> Self = Self { known_method, strict_crlf, leading_empty_lines };
+        #[inline(always)] const fn new(known_method: u8, strict_crlf: bool, leading_empty_lines: u16) -> Self => Self { known_method, strict_crlf, leading_empty_lines }, "Constructs a [`HeadMeta`] handoff value.";
         #[inline(always)] const is_connect(self) -> bool => self.known_method == Self::METHOD_CONNECT, "Returns `true` when `known_method` is `CONNECT`.";
         #[inline(always)] const fn is_known_method(self) -> bool =>
             self.known_method >= Self::METHOD_GET && self.known_method <= Self::METHOD_CONNECT, "Returns `true` when `known_method` is one of the 9 standard methods.";
@@ -95,8 +95,8 @@ doc_enum! { /// HTTP/1.x response body framing determined from validated headers
 pub struct ConnectionSignals(pub(crate) u8);
 impl Span {
     crate::pub_getters! {
-    "Returns the byte slice covered by this span in `buf`." => fn as_slice(self, buf: &[u8]) -> &[u8] = &buf[self.as_range()];
-    "Returns `true` when this span has zero length." => const is_empty(self) -> bool = self.len == 0;
+    #[inline] fn as_slice(self, buf: &[u8]) -> &[u8] => &buf[self.as_range()], "Returns the byte slice covered by this span in `buf`.";
+    #[inline] const is_empty(self) -> bool => self.len == 0, "Returns `true` when this span has zero length.";
     }
     /// Returns the byte slice covered by this span in `buf`, or `None` if out of bounds.
     #[inline(always)]
@@ -114,10 +114,10 @@ impl Span {
 }
 impl ConnectionSignals {
     crate::pub_getters! {
-        #[inline(always)] #[doc(hidden)] "Creates a [`ConnectionSignals`] from raw flag bits." => const fn _from_bits(bits: u8) -> Self = Self(bits & 0x7);
-        "Returns `true` if `Connection` included `keep-alive`." => const has_keep_alive(self) -> bool = (self.0 & 1) != 0;
-        "Returns `true` if `Connection` included `close`." => const has_close(self) -> bool = (self.0 & 2) != 0;
-        "Returns `true` if `Connection` included `upgrade`." => const has_upgrade(self) -> bool = (self.0 & 4) != 0;
+        #[inline(always)] #[doc(hidden)] const fn _from_bits(bits: u8) -> Self => Self(bits & 0x7), "Creates a [`ConnectionSignals`] from raw flag bits.";
+        #[inline] const has_keep_alive(self) -> bool => (self.0 & 1) != 0, "Returns `true` if `Connection` included `keep-alive`.";
+        #[inline] const has_close(self) -> bool => (self.0 & 2) != 0, "Returns `true` if `Connection` included `close`.";
+        #[inline] const has_upgrade(self) -> bool => (self.0 & 4) != 0, "Returns `true` if `Connection` included `upgrade`.";
     }
     #[inline]
     pub(crate) const fn persists(self, version: u8) -> bool {
@@ -155,10 +155,9 @@ const fn response_framing_impl(cl: Option<u64>, chunked: bool, status: Option<u1
 macro_rules! impl_req_meta_methods {
     () => {
         crate::pub_getters! {
-            "Returns `true` when `Expect: 100-continue` was observed." => const has_expect_100_continue(&self) -> bool = self.expect_100_continue;
-            "Returns `true` when both `Upgrade` and `Connection: upgrade` are present." => const is_protocol_upgrade(&self) -> bool = self.upgrade.is_some() && self.connection.has_upgrade();
-            "Parses the validated `Host` header span into an [`uri::Authority`], if present." =>
-                fn parse_host(&self, buf: &[u8]) -> Option<Result<uri::Authority, SecureError>> = self.host.map(|h| uri::parse_authority(buf, h));
+            #[inline] const has_expect_100_continue(&self) -> bool => self.expect_100_continue, "Returns `true` when `Expect: 100-continue` was observed.";
+            #[inline] const is_protocol_upgrade(&self) -> bool => self.upgrade.is_some() && self.connection.has_upgrade(), "Returns `true` when both `Upgrade` and `Connection: upgrade` are present.";
+            #[inline] fn parse_host(&self, buf: &[u8]) -> Option<Result<uri::Authority, SecureError>> => self.host.map(|h| uri::parse_authority(buf, h)), "Parses the validated `Host` header span into an [`uri::Authority`], if present.";
         }
     };
 }
@@ -170,12 +169,10 @@ impl SecureMetadata {
     }
     impl_req_meta_methods!();
     crate::pub_getters! {
-        "Returns `true` when the request connection should persist for HTTP minor `version`." => const should_keep_alive_request(&self, version: u8) -> bool = self.connection.persists(version);
+        #[inline] const should_keep_alive_request(&self, version: u8) -> bool => self.connection.persists(version), "Returns `true` when the request connection should persist for HTTP minor `version`.";
         const fn should_keep_alive_response(&self, version: u8, status: Option<u16>) -> bool => keep_alive_resp_impl(self.connection, self.content_length, self.is_chunked, version, status, RequestMethod::Other),
             "Returns `true` when the response connection should persist for HTTP minor `version` and `status` (`false` for `101`).";
-        "Returns `true` when the response connection should persist for HTTP minor `version`, `status`, and originating [`RequestMethod`]." =>
-            const fn should_keep_alive_response_for_method(&self, version: u8, status: Option<u16>, method: RequestMethod) -> bool
-            = keep_alive_resp_impl(self.connection, self.content_length, self.is_chunked, version, status, method);
+        #[inline] const fn should_keep_alive_response_for_method(&self, version: u8, status: Option<u16>, method: RequestMethod) -> bool => keep_alive_resp_impl(self.connection, self.content_length, self.is_chunked, version, status, method), "Returns `true` when the response connection should persist for HTTP minor `version`, `status`, and originating [`RequestMethod`].";
         #[inline] const fn response_framing(&self, status: Option<u16>, method: RequestMethod) -> ResponseFraming =>
             response_framing_impl(self.content_length, self.is_chunked, status, method), "Determines HTTP/1.x response body framing from status code and originating [`RequestMethod`].";
     }
@@ -201,10 +198,9 @@ impl SecureOutcome {
     }
     impl_req_meta_methods!();
     crate::pub_getters! {
-        "Returns `true` when the request connection should persist." => const should_keep_alive(&self) -> bool = self.connection.persists(self.version);
-        "Parses the request-target span (`self.path`) into a zero-copy [`uri::ParsedTarget`]." => parse_target(&self, buf: &[u8]) -> Result<uri::ParsedTarget, SecureError> = uri::parse_target(buf, self.path);
-        "Parses the request-target span (`self.path`) with configurable browser-target leniency." =>
-            fn parse_target_with_browser(&self, buf: &[u8], allow_browser_target: bool) -> Result<uri::ParsedTarget, SecureError> = uri::parse_target_with_browser(buf, self.path, allow_browser_target);
+        #[inline] const should_keep_alive(&self) -> bool => self.connection.persists(self.version), "Returns `true` when the request connection should persist.";
+        #[inline] parse_target(&self, buf: &[u8]) -> Result<uri::ParsedTarget, SecureError> => uri::parse_target(buf, self.path), "Parses the request-target span (`self.path`) into a zero-copy [`uri::ParsedTarget`].";
+        #[inline] fn parse_target_with_browser(&self, buf: &[u8], allow_browser_target: bool) -> Result<uri::ParsedTarget, SecureError> => uri::parse_target_with_browser(buf, self.path, allow_browser_target), "Parses the request-target span (`self.path`) with configurable browser-target leniency.";
     }
 }
 impl SecureResponseOutcome {
@@ -214,13 +210,10 @@ impl SecureResponseOutcome {
         Self { consumed, version, code, reason, header_count, content_length: m.content_length, is_chunked: m.is_chunked, upgrade: m.upgrade, h2c_upgrade: m.h2c_upgrade, connection: m.connection }
     }
     crate::pub_getters! {
-        "Returns `true` when `Connection` and HTTP version allow persistence for a bodyless response (e.g. `HEAD`)." =>
-            const fn should_keep_alive_without_body(&self) -> bool = self.connection.persists(self.version);
-        "Returns `true` when the response connection should persist given its framing and status code (`false` for `101`)." =>
-            const fn should_keep_alive(&self) -> bool = keep_alive_resp_impl(self.connection, self.content_length, self.is_chunked, self.version, Some(self.code), RequestMethod::Other);
-        "Returns `true` when the response connection should persist given the originating [`RequestMethod`] (`false` for `101` and `2xx` `CONNECT`)." =>
-            const fn should_keep_alive_for_method(&self, method: RequestMethod) -> bool = keep_alive_resp_impl(self.connection, self.content_length, self.is_chunked, self.version, Some(self.code), method);
-        "Returns `true` when the response is a `101 Switching Protocols` upgrade." => const is_protocol_upgrade(&self) -> bool = self.code == 101 && self.upgrade.is_some() && self.connection.has_upgrade();
+        #[inline] const fn should_keep_alive_without_body(&self) -> bool => self.connection.persists(self.version), "Returns `true` when `Connection` and HTTP version allow persistence for a bodyless response (e.g. `HEAD`).";
+        #[inline] const fn should_keep_alive(&self) -> bool => keep_alive_resp_impl(self.connection, self.content_length, self.is_chunked, self.version, Some(self.code), RequestMethod::Other), "Returns `true` when the response connection should persist given its framing and status code (`false` for `101`).";
+        #[inline] const fn should_keep_alive_for_method(&self, method: RequestMethod) -> bool => keep_alive_resp_impl(self.connection, self.content_length, self.is_chunked, self.version, Some(self.code), method), "Returns `true` when the response connection should persist given the originating [`RequestMethod`] (`false` for `101` and `2xx` `CONNECT`).";
+        #[inline] const is_protocol_upgrade(&self) -> bool => self.code == 101 && self.upgrade.is_some() && self.connection.has_upgrade(), "Returns `true` when the response is a `101 Switching Protocols` upgrade.";
         #[inline] const fn response_framing(&self, method: RequestMethod) -> ResponseFraming =>
             response_framing_impl(self.content_length, self.is_chunked, Some(self.code), method), "Determines HTTP/1.x response body framing from status code and originating [`RequestMethod`].";
     }

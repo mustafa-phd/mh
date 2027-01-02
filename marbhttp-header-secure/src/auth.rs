@@ -626,21 +626,12 @@ impl core::iter::FusedIterator for ChallengeIter<'_> {}
 crate::pub_getters! {
     #[inline] const fn parse_challenges(input: &[u8]) -> ChallengeIter<'_> => ChallengeIter { rest: input, started: false, done: false },
         "Parses an RFC 9110 §11.6.1 `WWW-Authenticate` or `Proxy-Authenticate` header into a zero-copy [`ChallengeIter`].";
-    "Transactionally encodes a `Basic` `Authorization` header value (`Basic <base64(user_id:password)>`) in constant time." =>
-        fn encode_basic[S: ByteSink + ?Sized](user_id: &[u8], password: &[u8], out: &mut S) -> Result<usize, AuthError> = encode_basic_dyn(user_id, password, &mut crate::sink::DynSinkRef(out));
-    #[inline(always)] "Transactionally encodes an RFC 9110 `WWW-Authenticate` / `Proxy-Authenticate` challenge with `auth-param` pairs." =>
-        fn encode_challenge[S: ByteSink + ?Sized](scheme: AuthScheme<'_>, params: &[(&[u8], &[u8])], out: &mut S) -> Result<usize, AuthError> = encode_challenge_dyn(scheme, params, &mut crate::sink::DynSinkRef(out));
-    #[inline(always)] "Transactionally encodes a `Bearer` `Authorization` header value (`Bearer <token>`)." =>
-        fn encode_bearer[S: ByteSink + ?Sized](token: &[u8], out: &mut S) -> Result<usize, AuthError> = encode_challenge_token68_dyn(AuthScheme::Bearer, token, &mut crate::sink::DynSinkRef(out));
-    #[inline(always)] "Transactionally encodes an RFC 9110 challenge carrying a `token68` payload." =>
-        fn encode_challenge_token68[S: ByteSink + ?Sized](scheme: AuthScheme<'_>, token68: &[u8], out: &mut S) -> Result<usize, AuthError> =
-            encode_challenge_token68_dyn(scheme, token68, &mut crate::sink::DynSinkRef(out));
-    #[inline(always)] "Unescapes a parsed RFC 9110 quoted-string inner slice (`quoted-pair`) into `out` without heap allocation." =>
-        fn unescape_quoted[S: ByteSink + ?Sized](raw: &[u8], out: &mut S) -> Result<usize, AuthError> =
-            unescape_quoted_to_sink(raw, is_ctl_byte, AuthError::InvalidControlByte, AuthError::InvalidParam, &mut crate::sink::DynSinkRef(out));
-    #[inline(always)] "Transactionally encodes an RFC 9110 challenge from parsed [`AuthParam`] entries without double-escaping quoted values." =>
-        fn encode_challenge_params[S: ByteSink + ?Sized](scheme: AuthScheme<'_>, params: &[AuthParam<'_>], out: &mut S) -> Result<usize, AuthError> =
-            encode_challenge_params_dyn(scheme, params, &mut crate::sink::DynSinkRef(out));
+    #[inline] fn encode_basic[S: ByteSink + ?Sized](user_id: &[u8], password: &[u8], out: &mut S) -> Result<usize, AuthError> => encode_basic_dyn(user_id, password, &mut crate::sink::DynSinkRef(out)), "Transactionally encodes a `Basic` `Authorization` header value (`Basic <base64(user_id:password)>`) in constant time.";
+    #[inline(always)] fn encode_challenge[S: ByteSink + ?Sized](scheme: AuthScheme<'_>, params: &[(&[u8], &[u8])], out: &mut S) -> Result<usize, AuthError> => encode_challenge_dyn(scheme, params, &mut crate::sink::DynSinkRef(out)), "Transactionally encodes an RFC 9110 `WWW-Authenticate` / `Proxy-Authenticate` challenge with `auth-param` pairs.";
+    #[inline(always)] fn encode_bearer[S: ByteSink + ?Sized](token: &[u8], out: &mut S) -> Result<usize, AuthError> => encode_challenge_token68_dyn(AuthScheme::Bearer, token, &mut crate::sink::DynSinkRef(out)), "Transactionally encodes a `Bearer` `Authorization` header value (`Bearer <token>`).";
+    #[inline(always)] fn encode_challenge_token68[S: ByteSink + ?Sized](scheme: AuthScheme<'_>, token68: &[u8], out: &mut S) -> Result<usize, AuthError> => encode_challenge_token68_dyn(scheme, token68, &mut crate::sink::DynSinkRef(out)), "Transactionally encodes an RFC 9110 challenge carrying a `token68` payload.";
+    #[inline(always)] fn unescape_quoted[S: ByteSink + ?Sized](raw: &[u8], out: &mut S) -> Result<usize, AuthError> => unescape_quoted_to_sink(raw, is_ctl_byte, AuthError::InvalidControlByte, AuthError::InvalidParam, &mut crate::sink::DynSinkRef(out)), "Unescapes a parsed RFC 9110 quoted-string inner slice (`quoted-pair`) into `out` without heap allocation.";
+    #[inline(always)] fn encode_challenge_params[S: ByteSink + ?Sized](scheme: AuthScheme<'_>, params: &[AuthParam<'_>], out: &mut S) -> Result<usize, AuthError> => encode_challenge_params_dyn(scheme, params, &mut crate::sink::DynSinkRef(out)), "Transactionally encodes an RFC 9110 challenge from parsed [`AuthParam`] entries without double-escaping quoted values.";
 }
 pub(crate) struct ZeroizeBuf<const N: usize>(pub(crate) [u8; N]);
 impl<const N: usize> Drop for ZeroizeBuf<N> {

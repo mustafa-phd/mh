@@ -93,7 +93,7 @@ crate::doc_struct! {
 impl<'a> ServerTimingMetric<'a> {
     crate::pub_getters! {
     #[inline(always)] const fn new(name: &'a [u8]) -> Self => Self { name, dur: None, desc: None, desc_quoted: false }, "Creates a new [`ServerTimingMetric`] with `name` and no parameters.";
-    "Returns `dur` parsed into integer microseconds, or `None` if absent or overflowing `u64`." => dur_micros(&self) -> Option<u64> = self.dur.and_then(parse_duration_micros);
+    #[inline] dur_micros(&self) -> Option<u64> => self.dur.and_then(parse_duration_micros), "Returns `dur` parsed into integer microseconds, or `None` if absent or overflowing `u64`.";
     }
     crate::const_setters! {
         #[doc = "Sets the `dur` parameter (decimal milliseconds slice, e.g. `b\"12.5\"`)."] with_dur(dur: &'a [u8]) => dur = Some(dur),
@@ -285,8 +285,7 @@ pub fn encode_server_timing<S: ByteSink + ?Sized>(metrics: &[ServerTimingMetric<
     encode_server_timing_dyn(metrics, &mut crate::sink::DynSinkRef(out))
 }
 crate::pub_getters! {
-    "Validates and transactionally encodes a list of `Timing-Allow-Origin` entries into `out`." =>
-        fn encode_timing_allow_origin[S: crate::ByteSink + ?Sized](origins: &[&[u8]], out: &mut S) -> Result<usize, ServerTimingError>  = encode_timing_allow_origin_dyn(origins, &mut crate::sink::DynSinkRef(out));
+    #[inline] fn encode_timing_allow_origin[S: crate::ByteSink + ?Sized](origins: &[&[u8]], out: &mut S) -> Result<usize, ServerTimingError> => encode_timing_allow_origin_dyn(origins, &mut crate::sink::DynSinkRef(out)), "Validates and transactionally encodes a list of `Timing-Allow-Origin` entries into `out`.";
 }
 #[inline(never)]
 fn encode_server_timing_dyn(metrics: &[ServerTimingMetric<'_>], out: &mut dyn ByteSink) -> Result<usize, ServerTimingError> {
@@ -325,7 +324,7 @@ impl<'a> ServerTiming<'a> {
     #[inline(always)] const iter(&self) -> ServerTimingIter<'a> => parse_server_timing(self.raw), "Returns a zero-copy iterator over all validated [`ServerTimingMetric`] entries.";
     }
     crate::pub_getters! {
-        "Transactionally encodes this validated `Server-Timing` header into `out`." => sink encode(&self, out) -> Result<usize, ServerTimingError>  = write_atomic_slice(out, self.raw);
+        #[inline] fn encode[S: crate::ByteSink + ?Sized](&self, out: &mut S) -> Result<usize, ServerTimingError> => write_atomic_slice(out, self.raw), "Transactionally encodes this validated `Server-Timing` header into `out`.";
     }
     /// Looks up the first metric matching `name` (exact case-sensitive match per W3C Server Timing).
     #[inline]

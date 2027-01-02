@@ -161,10 +161,10 @@ pub(crate) fn validate_expect_value(vb: &[u8]) -> Result<bool, SecureError> {
 }
 impl FramingState {
     crate::pub_getters! {
-    "Creates a request framing validator from `cfg`." => fn new(cfg: &SecureConfig) -> Self = Self::init(false, cfg);
-    "Creates a response framing validator from `cfg`." => fn new_response(cfg: &SecureConfig) -> Self = Self::init(true, cfg);
-    "Returns the first framing error recorded so far, if any." => error(&self) -> Option<SecureError> = self.error;
-    "Returns `true` if all observed line endings were strict CRLF." => crlf_ok(&self) -> bool = (self.flags & FS_BAD_CRLF) == 0;
+    #[inline] fn new(cfg: &SecureConfig) -> Self => Self::init(false, cfg), "Creates a request framing validator from `cfg`.";
+    #[inline] fn new_response(cfg: &SecureConfig) -> Self => Self::init(true, cfg), "Creates a response framing validator from `cfg`.";
+    #[inline] error(&self) -> Option<SecureError> => self.error, "Returns the first framing error recorded so far, if any.";
+    #[inline] crlf_ok(&self) -> bool => (self.flags & FS_BAD_CRLF) == 0, "Returns `true` if all observed line endings were strict CRLF.";
     }
     crate::pub_getters! {
         #[inline(always)] record_crlf(&mut self, crlf: bool) => self.flags |= u32::from(!crlf) * FS_BAD_CRLF, "Records whether a line ending was strict CRLF.";
@@ -401,7 +401,7 @@ impl FramingState {
         Ok((cl.then_some(self.cl_value), has(FS_CHUNK)))
     }
     crate::pub_getters! {
-        #[inline(always)] #[doc(hidden)] "Returns an empty fused scan result for messages with no security-relevant headers." => const fn _empty_fused() -> FusedScan = FusedScan::empty();
+        #[inline(always)] #[doc(hidden)] const fn _empty_fused() -> FusedScan => FusedScan::empty(), "Returns an empty fused scan result for messages with no security-relevant headers.";
     }
     #[doc = "Seeds already-scanned fused framing flags and Content-Length before feeding remaining security headers."]
     #[doc(hidden)]
@@ -916,7 +916,6 @@ enum FastScan {
 fn scan_fast_headers_inner<const TRUSTED: bool, const RESP: bool>(buf: &[u8], hs: &[Header], no0: usize, max_name: usize, max_cl: u64, ver: u8) -> FastScan {
     let (blen, lim16, lim2) = (buf.len(), buf.len() - 16, (buf.len() - 2) as u64);
     let (mut flags, mut host_p, mut cl_value, mut prev_end) = (0u32, 0u64, 0u64, no0);
-    let (mut line_bad_acc, mut name_bad_acc) = (0u32, [0u8; 16]);
     let mut bail_idx = usize::MAX;
     for (idx, h) in hs.iter().enumerate() {
         let (no, nl) = (h.name.off as usize, h.name.len as usize);
@@ -926,19 +925,20 @@ fn scan_fast_headers_inner<const TRUSTED: bool, const RESP: bool>(buf: &[u8], hs
             break;
         }
         let ve = ve_u64 as usize;
-        line_bad_acc |= (read_le_u16(buf, ve) ^ u16::from_le_bytes(*b"\r\n")) as u32;
+        let mut line_bad = (read_le_u16(buf, ve) ^ u16::from_le_bytes(*b"\r\n")) as u32;
+        let mut name_bad = [0u8; 16];
         if !TRUSTED {
             let (vo, vl) = (h.value.off as usize, h.value.len as usize);
-            line_bad_acc |= u32::from((no < prev_end) | ((vo as u64) < (no as u64 + nl as u64)));
+            line_bad |= u32::from((no < prev_end) | ((vo as u64) < (no as u64 + nl as u64)));
             prev_end = ve + 2;
             if vl > 0 {
                 if vl <= 16 && vo <= lim16 {
-                    name_bad_acc = or16(name_bad_acc, zip_bytes16(bad_val_fast(chunk16(buf, vo)), LEN_MASK[vl], |x, y| x & y));
+                    name_bad = zip_bytes16(bad_val_fast(chunk16(buf, vo)), LEN_MASK[vl], |x, y| x & y);
                 } else if !crate::is_all_vchar_sp(&buf[vo..ve]) {
                     bail_idx = idx;
                     break;
                 }
-                line_bad_acc |= u32::from((buf[vo] == b' ') | (buf[ve - 1] == b' '));
+                line_bad |= u32::from((buf[vo] == b' ') | (buf[ve - 1] == b' '));
             }
         }
         if nl.wrapping_sub(1) < 16 {
@@ -948,9 +948,13 @@ fn scan_fast_headers_inner<const TRUSTED: bool, const RESP: bool>(buf: &[u8], hs
             }
             let c = chunk16(buf, no);
             if TRUSTED {
-                line_bad_acc |= (byte_mask_16(c, b'_') as u32) & ((1u32 << nl) - 1);
+                line_bad |= (byte_mask_16(c, b'_') as u32) & ((1u32 << nl) - 1);
             } else {
-                name_bad_acc = or16(name_bad_acc, bad_alnum_mask16(c, &LEN_MASK[nl]));
+                name_bad = or16(name_bad, bad_alnum_mask16(c, &LEN_MASK[nl]));
+            }
+            if line_bad != 0 || (!TRUSTED && is_nonzero16(name_bad)) {
+                bail_idx = idx;
+                break;
             }
             if (!RESP || nl >= 7) && ((SEC_FIRST_BITS[nl - 1] >> (c[0] & 31)) & 1) != 0 {
                 let (vo, vl) = (h.value.off as usize, h.value.len as usize);
@@ -996,25 +1000,28 @@ fn scan_fast_headers_inner<const TRUSTED: bool, const RESP: bool>(buf: &[u8], hs
             if nl <= 32 {
                 if nl == 17 && (buf[no] | 0x20) == b't' && _swar::is_transfer_encoding_17(&buf[no..no + 17]) {
                     let vo = h.value.off as usize;
-                    if (flags & (FS_TE | FS_CL)) != 0 || ver != 1 || !eq_ascii_7(&buf[vo..ve], b"chun", b"nked") {
+                    if line_bad != 0 || (!TRUSTED && is_nonzero16(name_bad)) || (flags & (FS_TE | FS_CL)) != 0 || ver != 1 || !eq_ascii_7(&buf[vo..ve], b"chun", b"nked") {
                         bail_idx = idx;
                         break;
                     }
                     flags |= FS_TE | FS_CHUNK;
+                    continue;
+                }
+                let (c0, c1) = (chunk16(buf, no), chunk16(buf, no + nl - 16));
+                if TRUSTED {
+                    line_bad |= u32::from(is_nonzero16(or16(us16(c0), us16(c1))));
                 } else {
-                    let (c0, c1) = (chunk16(buf, no), chunk16(buf, no + nl - 16));
-                    if TRUSTED {
-                        line_bad_acc |= u32::from(is_nonzero16(or16(us16(c0), us16(c1))));
-                    } else {
-                        name_bad_acc = or16(name_bad_acc, or16(bad_alnum(c0), bad_alnum(c1)));
-                    }
+                    name_bad = or16(name_bad, or16(bad_alnum(c0), bad_alnum(c1)));
                 }
             } else {
-                line_bad_acc |= scan_long_name_bad::<TRUSTED>(&buf[no..no + nl]);
+                line_bad |= scan_long_name_bad::<TRUSTED>(&buf[no..no + nl]);
+            }
+            if line_bad != 0 || (!TRUSTED && is_nonzero16(name_bad)) {
+                bail_idx = idx;
+                break;
             }
         }
     }
-    crate::ret_if!(line_bad_acc != 0 || (!TRUSTED && is_nonzero16(name_bad_acc)), FastScan::Bail(FastResume { start_idx: 0, flags: 0, host_p: 0, cl_value: 0 }));
     crate::ret_if!(bail_idx != usize::MAX, FastScan::Bail(FastResume { start_idx: bail_idx, flags, host_p, cl_value }));
     FastScan::Done(flags, host_p, cl_value)
 }
@@ -1598,12 +1605,11 @@ pub mod h1_conn {
     crate::impl_default!(H1ConnConfig => Self::new());
     impl H1ConnConfig {
         crate::pub_getters! {
-            "Creates a conservative default configuration (pipelining disabled, max 8 interim `1xx`)." =>
-                const fn new() -> Self = Self {
+            #[inline] const fn new() -> Self => Self {
                     max_pipeline: 1, max_interim_responses: DEFAULT_MAX_INTERIM_RESPONSES, allow_pipelining: false,
                     max_exchanges: 0, header_timeout_ms: 0, idle_timeout_ms: 0, continue_timeout_ms: 0,
                     body_read_timeout_ms: 0, body_write_timeout_ms: 0, max_drain_bytes: 0,
-                };
+                }, "Creates a conservative default configuration (pipelining disabled, max 8 interim `1xx`).";
         }
         /// Sets the maximum pipeline depth (clamped to `1..=MAX_PIPELINE_DEPTH`) and enables pipelining when `depth > 1`.
         #[inline]
@@ -1756,11 +1762,10 @@ pub mod h1_conn {
     }
     impl H1RequestSpec {
         crate::pub_getters! {
-            "Creates an HTTP/1.1 keep-alive request spec with no body, no upgrade, and no `Expect`." =>
-                const fn new(method: RequestMethod) -> Self = Self {
+            #[inline] const fn new(method: RequestMethod) -> Self => Self {
                     method, version: 1, content_length: None, is_chunked: false,
                     connection: ConnectionSignals::_from_bits(0), upgrade: false, expect_100_continue: false,
-                };
+                }, "Creates an HTTP/1.1 keep-alive request spec with no body, no upgrade, and no `Expect`.";
         }
         crate::const_setters! {
             /// Sets the HTTP minor version (`0` or `1`).
@@ -1791,8 +1796,7 @@ pub mod h1_conn {
     }
     impl H1ResponseSpec {
         crate::pub_getters! {
-            "Creates an HTTP/1.1 response spec for `status` with no body and default keep-alive." =>
-                const fn new(status: u16) -> Self = Self { status, version: 1, content_length: None, is_chunked: false, connection: ConnectionSignals::_from_bits(0), has_upgrade_header: false };
+            #[inline] const fn new(status: u16) -> Self => Self { status, version: 1, content_length: None, is_chunked: false, connection: ConnectionSignals::_from_bits(0), has_upgrade_header: false }, "Creates an HTTP/1.1 response spec for `status` with no body and default keep-alive.";
         }
         crate::const_setters! {
             /// Sets the HTTP minor version (`0` or `1`).
@@ -1820,8 +1824,7 @@ pub mod h1_conn {
         const EMPTY: Self = Self { method: RequestMethod::Other, version: 1, keep_alive: false, upgrade_requested: false, expect_state: ExpectState::None, interim_count: 0 };
     }
     crate::pub_getters! {
-        "Validates an HTTP `Expect` header value using the crate's canonical `validate_expect_value` rule, returning `Ok(true)` for `100-continue` or `Err(SecureError::ExpectationFailed)`." =>
-            fn validate_expect_header(value: &[u8]) -> Result<bool, SecureError> = crate::validate::validate_expect_value(value);
+        #[inline] fn validate_expect_header(value: &[u8]) -> Result<bool, SecureError> => crate::validate::validate_expect_value(value), "Validates an HTTP `Expect` header value using the crate's canonical `validate_expect_value` rule, returning `Ok(true)` for `100-continue` or `Err(SecureError::ExpectationFailed)`.";
     }
     /// Sans-IO, zero-copy, `no_std` HTTP/1.1 connection lifecycle state machine with O(1) transitions.
     #[derive(Clone, Debug, PartialEq, Eq)]
@@ -1844,13 +1847,13 @@ pub mod h1_conn {
     }
     impl H1Conn {
         crate::pub_getters! {
-            "Creates a new sans-IO HTTP/1.1 server connection with default configuration." => const fn server() -> Self = Self::with_config(H1Role::Server, H1ConnConfig::new());
-            "Creates a new sans-IO HTTP/1.1 client connection with default configuration." => const fn client() -> Self = Self::with_config(H1Role::Client, H1ConnConfig::new());
-            "Creates a new sans-IO HTTP/1.1 connection for `role` and `config`." => const fn with_config(role: H1Role, config: H1ConnConfig) -> Self = Self {
+            #[inline] const fn server() -> Self => Self::with_config(H1Role::Server, H1ConnConfig::new()), "Creates a new sans-IO HTTP/1.1 server connection with default configuration.";
+            #[inline] const fn client() -> Self => Self::with_config(H1Role::Client, H1ConnConfig::new()), "Creates a new sans-IO HTTP/1.1 client connection with default configuration.";
+            #[inline] const fn with_config(role: H1Role, config: H1ConnConfig) -> Self => Self {
                 role, config, state: H1State::Idle, keep_alive: true, must_close: false, req_body: BodyTracker::Idle, resp_body: BodyTracker::Idle,
                 queue: [PendingExchange::EMPTY; MAX_PIPELINE_DEPTH], q_head: 0, q_len: 0, exchanges_completed: 0,
                 timer_kind: None, timer_deadline_ms: 0, draining_req_body: false, drained_bytes: 0,
-            };
+            }, "Creates a new sans-IO HTTP/1.1 connection for `role` and `config`.";
             #[inline(always)] const role(&self) -> H1Role => self.role, "Returns the endpoint role (`Server` or `Client`).";
             #[inline(always)] const state(&self) -> H1State => self.state, "Returns the current lifecycle [`H1State`].";
             #[inline(always)] const config(&self) -> &H1ConnConfig => &self.config, "Returns the active [`H1ConnConfig`].";

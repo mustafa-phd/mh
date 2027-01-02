@@ -27,9 +27,8 @@ crate::doc_struct! {
 }
 impl ResolvedByteRange {
     crate::pub_getters! {
-        "Returns `true` only if `end < start` (always `false` for valid resolved ranges)." => const is_empty(self) -> bool = self.end < self.start;
-        "Builds a `206 Partial Content` [`ContentRange`] header value for this resolved byte range." =>
-            const fn content_range(self, complete_len: Option<u64>) -> ContentRange = ContentRange::bytes(self, complete_len);
+        #[inline] const is_empty(self) -> bool => self.end < self.start, "Returns `true` only if `end < start` (always `false` for valid resolved ranges).";
+        #[inline] const fn content_range(self, complete_len: Option<u64>) -> ContentRange => ContentRange::bytes(self, complete_len), "Builds a `206 Partial Content` [`ContentRange`] header value for this resolved byte range.";
         #[inline] const fn len(self) -> u64 =>
             if self.end < self.start { 0 } else { (self.end - self.start).saturating_add(1) }, "Number of bytes covered by this inclusive range (saturating at `u64::MAX`, `0` if `end < start`).";
     }
@@ -69,14 +68,12 @@ fn is_bytes_unit(p: &[u8]) -> bool {
 }
 impl ContentRange {
     crate::pub_getters! {
-    "Creates a `206 Partial Content` `Content-Range` from `range` and optional `complete_len`." =>
-                const fn bytes(range: ResolvedByteRange, complete_len: Option<u64>) -> Self = Self::Bytes { start: range.start, end: range.end, complete_len };
-    "Creates a `416 Range Not Satisfiable` `Content-Range` (`bytes */<complete_len>`)." => const fn unsatisfied(complete_len: u64) -> Self = Self::Unsatisfied { complete_len };
-    "Parses an RFC 9110 §14.4 `Content-Range` header value." => fn parse(input: &[u8]) -> Result<Self, RangeError> = parse_content_range(input);
+    #[inline] const fn bytes(range: ResolvedByteRange, complete_len: Option<u64>) -> Self => Self::Bytes { start: range.start, end: range.end, complete_len }, "Creates a `206 Partial Content` `Content-Range` from `range` and optional `complete_len`.";
+    #[inline] const fn unsatisfied(complete_len: u64) -> Self => Self::Unsatisfied { complete_len }, "Creates a `416 Range Not Satisfiable` `Content-Range` (`bytes */<complete_len>`).";
+    #[inline] fn parse(input: &[u8]) -> Result<Self, RangeError> => parse_content_range(input), "Parses an RFC 9110 §14.4 `Content-Range` header value.";
     }
     crate::pub_getters! {
-        "Encodes this `Content-Range` value into `out` without allocation, returning `Err(SinkOverflow)` if `self` has invalid bounds or `out` overflows." =>
-            sink encode(&self, out) -> Result<usize, SinkOverflow>  = self.encode_dyn(&mut crate::sink::DynSinkRef(out));
+        #[inline] fn encode[S: crate::ByteSink + ?Sized](&self, out: &mut S) -> Result<usize, SinkOverflow> => self.encode_dyn(&mut crate::sink::DynSinkRef(out)), "Encodes this `Content-Range` value into `out` without allocation, returning `Err(SinkOverflow)` if `self` has invalid bounds or `out` overflows.";
     }
     #[doc = "Formats this `Content-Range` value into `buf` without allocation, returning `None` if `self` has invalid bounds or `buf` is too small."]
     #[inline]
@@ -157,10 +154,8 @@ impl fmt::Display for ContentRange {
     }
 }
 crate::pub_getters! {
-    "Formats a `206 Partial Content` `Content-Range` header value into `buf` without allocation." =>
-        fn format_content_range(range: ResolvedByteRange, complete_len: Option<u64>, buf: &mut [u8]) -> Option<&str>  = ContentRange::bytes(range, complete_len).format_into(buf);
-    "Formats a `416 Range Not Satisfiable` `Content-Range` header value (`bytes */<complete_len>`) into `buf`." =>
-        fn format_unsatisfied_content_range(complete_len: u64, buf: &mut [u8]) -> Option<&str>  = ContentRange::unsatisfied(complete_len).format_into(buf);
+    #[inline] fn format_content_range(range: ResolvedByteRange, complete_len: Option<u64>, buf: &mut [u8]) -> Option<&str> => ContentRange::bytes(range, complete_len).format_into(buf), "Formats a `206 Partial Content` `Content-Range` header value into `buf` without allocation.";
+    #[inline] fn format_unsatisfied_content_range(complete_len: u64, buf: &mut [u8]) -> Option<&str> => ContentRange::unsatisfied(complete_len).format_into(buf), "Formats a `416 Range Not Satisfiable` `Content-Range` header value (`bytes */<complete_len>`) into `buf`.";
 }
 #[cold]
 #[inline(never)]
@@ -252,7 +247,7 @@ pub enum IfRange<'a> {
 }
 impl<'a> IfRange<'a> {
     crate::pub_getters! {
-        "Parses an RFC 9110 §13.1.5 `If-Range` header value." => fn parse(input: &'a [u8]) -> Result<Self, RangeError> = parse_if_range(input);
+        #[inline] fn parse(input: &'a [u8]) -> Result<Self, RangeError> => parse_if_range(input), "Parses an RFC 9110 §13.1.5 `If-Range` header value.";
     }
     #[doc = "Encodes this `If-Range` value into `out` without allocation."]
     #[inline]
@@ -265,7 +260,9 @@ impl<'a> IfRange<'a> {
         Ok(b.len())
     }
 }
-crate::impl_typed_header!(IfRange<'a>, RangeError, IfRange);
+crate::impl_typed_headers! {
+    IfRange<'a> => (crate::TypedHeaderName::Known(crate::KnownHeader::IfRange), RangeError, crate::SinkOverflow, Self::parse, Self::encode);
+}
 pub(crate) use crate::_swar::write_u64_slice as write_u64_dec;
 impl ByteRangeSpec {
     #[doc = "Resolves this range spec against `entity_len`, returning `None` if unsatisfiable or inverted."]
@@ -447,8 +444,7 @@ impl Iterator for ByteRangeIter<'_> {
 }
 impl core::iter::FusedIterator for ByteRangeIter<'_> {}
 crate::pub_getters! {
-    #[inline(always)] #[doc(hidden)] "Returns `true` if `input` has at least 8 bytes and starts with an ASCII case-insensitive `\"bytes=\"` prefix." =>
-        fn _has_bytes_eq_fast(input: &[u8]) -> bool  = input.len() >= 8 && ((read_le_u64(input, 0) & 0x0000_FFFF_FFFF_FFFF) | 0x0000_0020_2020_2020) == u64::from_le_bytes(*b"bytes=\0\0");
+    #[inline(always)] #[doc(hidden)] fn _has_bytes_eq_fast(input: &[u8]) -> bool => input.len() >= 8 && ((read_le_u64(input, 0) & 0x0000_FFFF_FFFF_FFFF) | 0x0000_0020_2020_2020) == u64::from_le_bytes(*b"bytes=\0\0"), "Returns `true` if `input` has at least 8 bytes and starts with an ASCII case-insensitive `\"bytes=\"` prefix.";
 }
 #[doc = "Parses a `Range` header value (`bytes=...`) into a zero-allocation iterator of specs."]
 #[inline(always)]
@@ -482,18 +478,20 @@ pub fn _parse_byte_ranges_slow(input: &[u8], mut i: usize, mut count: usize, out
     }
 }
 #[inline]
-fn parse_byte_ranges_short(b: &[u8], out: &mut [ByteRangeSpec]) -> Option<usize> {
+fn parse_byte_ranges_short(b: &[u8], out: &mut [ByteRangeSpec]) -> Result<Result<usize, RangeError>, (usize, usize)> {
     let len = b.len();
     let mut i = if len > 6 && !matches!(b[6], b' ' | b'\t') { 6 } else { crate::_swar::skip_ows(b, 6) };
-    crate::ret_if!(i >= len || out.is_empty(), None);
+    crate::ret_if!(i >= len || out.is_empty(), Err((i, 0)));
     let mut count = 0usize;
     loop {
-        crate::ret_if!(count >= out.len(), None);
-        let (spec, next_i) = parse_one_spec_fast(b, i)?;
+        crate::ret_if!(count >= out.len(), Err((i, count)));
+        let Some((spec, next_i)) = parse_one_spec_fast(b, i) else {
+            return Err((i, count));
+        };
         out[count] = spec;
         count += 1;
         i = next_i;
-        crate::ret_if!(i == len, Some(count));
+        crate::ret_if!(i == len, Ok(Ok(count)));
         if b[i] == b',' {
             i += 1;
             if i < len && b[i] == b' ' {
@@ -502,11 +500,13 @@ fn parse_byte_ranges_short(b: &[u8], out: &mut [ByteRangeSpec]) -> Option<usize>
             if i < len && matches!(b[i], b' ' | b'\t') {
                 i = crate::_swar::skip_ows(b, i);
             }
+            crate::ret_if!(i >= len, Ok(Err(RangeError::InvalidSyntax)));
         } else {
             i = crate::_swar::skip_ows(b, i);
-            crate::ret_if!(i == len, Some(count));
-            crate::ret_if!(b[i] != b',', None);
+            crate::ret_if!(i == len, Ok(Ok(count)));
+            crate::ret_if!(b[i] != b',', Ok(Err(RangeError::InvalidSyntax)));
             i = crate::_swar::skip_ows(b, i + 1);
+            crate::ret_if!(i >= len, Ok(Err(RangeError::InvalidSyntax)));
         }
     }
 }
@@ -515,15 +515,16 @@ fn parse_byte_ranges_short(b: &[u8], out: &mut [ByteRangeSpec]) -> Option<usize>
 pub fn parse_byte_ranges_into(input: &[u8], out: &mut [ByteRangeSpec]) -> Result<usize, RangeError> {
     if _has_bytes_eq_fast(input) {
         return match parse_byte_ranges_short(input, out) {
-            Some(n) => Ok(n),
-            None => _parse_byte_ranges_slow(input, 0, 0, out),
+            Ok(res) => res,
+            Err((i, count)) => _parse_byte_ranges_slow(input, i, count, out),
         };
     } else if input.first().is_some_and(|&b| matches!(b, b' ' | b'\t')) {
-        let s = &input[crate::_swar::skip_ows(input, 0)..];
+        let lead = crate::_swar::skip_ows(input, 0);
+        let s = &input[lead..];
         if _has_bytes_eq_fast(s) {
             return match parse_byte_ranges_short(s, out) {
-                Some(n) => Ok(n),
-                None => _parse_byte_ranges_slow(input, 0, 0, out),
+                Ok(res) => res,
+                Err((i, count)) => _parse_byte_ranges_slow(input, lead + i, count, out),
             };
         }
     }

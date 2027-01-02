@@ -62,8 +62,7 @@ impl EarlyData {
     #[inline(always)] const as_bytes(&self) -> &'static [u8] => Self::VALUE, "Returns the canonical wire value bytes (`b\"1\"`).";
     }
     crate::pub_getters! {
-        "Transactionally encodes `1` into `out`, returning the number of bytes written (`1`)." =>
-            sink encode(&self, out) -> Result<usize, SinkOverflow>  = write_atomic(out, |s| s.try_extend_from_slice(Self::VALUE));
+        #[inline] fn encode[S: crate::ByteSink + ?Sized](&self, out: &mut S) -> Result<usize, SinkOverflow> => write_atomic(out, |s| s.try_extend_from_slice(Self::VALUE)), "Transactionally encodes `1` into `out`, returning the number of bytes written (`1`).";
     }
 }
 crate::typed::impl_typed_headers! {
@@ -93,8 +92,7 @@ crate::pub_getters! {
         "Returns `true` if a client receiving `425 Too Early` may automatically retry the request after the TLS handshake completes (RFC 8470 §5.2: only when the request was sent in early data).";
 }
 crate::pub_getters! {
-    "Transactionally writes a minimal HTTP/1.1 `425 Too Early` response (`content-length: 0`) into `out`." =>
-        fn encode_too_early_http1[S: crate::ByteSink + ?Sized](out: &mut S) -> Result<usize, SinkOverflow>  = write_atomic(out, |s| s.try_extend_from_slice(TOO_EARLY_HTTP1_RESPONSE));
+    #[inline] fn encode_too_early_http1[S: crate::ByteSink + ?Sized](out: &mut S) -> Result<usize, SinkOverflow> => write_atomic(out, |s| s.try_extend_from_slice(TOO_EARLY_HTTP1_RESPONSE)), "Transactionally writes a minimal HTTP/1.1 `425 Too Early` response (`content-length: 0`) into `out`.";
 }
 crate::doc_enum! {
     /// Reason a request carrying 0-RTT early data was rejected with `425 Too Early`.

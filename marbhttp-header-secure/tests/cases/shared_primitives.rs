@@ -10,7 +10,7 @@ use marbhttp_header_secure::{
     huffman::{huffman_decode_into, huffman_encode_shorter, HuffmanError},
     sfv::{self, SfvError},
     uri::{_swar_bad_pchar8, parse_target_bytes, percent_encode, EncodeSet},
-    ByteSink, DynSinkRef, Header, SecureConfig, SecureError, SinkOverflow, SliceSink, Span, HEX_LUT_STATIC, TE_TOKEN_CHARS, TE_TOKEN_CHARS_STATIC,
+    ByteSink, DynSinkRef, Header, SecureConfig, SecureError, SinkOverflow, SliceSink, Span, HEX_LUT_STATIC,
 };
 #[cfg(feature = "alloc")]
 use marbhttp_header_secure::{uri::percent_encode_cow, HeaderMap};
@@ -70,7 +70,7 @@ fn swar_scan_token_end_and_has_ascii_upper() {
 #[test]
 fn static_luts_match_const_definitions() {
     for b in 0..=255u8 {
-        assert_eq!((TE_TOKEN_CHARS_STATIC[b as usize], _swar::CHAR_FLAGS[b as usize]), (TE_TOKEN_CHARS[b as usize], _swar::CHAR_FLAGS_CONST[b as usize]));
+        assert_eq!(_swar::CHAR_FLAGS[b as usize], _swar::CHAR_FLAGS_CONST[b as usize]);
     }
     for (ch, exp) in [(b'0', 0), (b'a', 10), (b'F', 15), (b'g', 0xFF)] {
         assert_eq!(HEX_LUT_STATIC[ch as usize], exp);

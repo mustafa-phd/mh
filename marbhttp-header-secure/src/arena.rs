@@ -95,11 +95,11 @@ impl Clone for FieldBlock {
 #[cfg(feature = "proto-h2-h3")]
 impl FieldBlock {
     crate::pub_getters! {
-        "Creates an empty [`FieldBlock`] with zero heap allocations." => const fn new() -> Self = Self {
+        #[inline] const fn new() -> Self => Self {
             inline: None, inline_buf_len: 0, heap_buf: Vec::new(), inline_hdr_len: 0, heap_headers: Vec::new(),
             inline_prov_packed: 0, static_name_mask: 0, static_val_mask: 0, non_forbidden_mask: 0,
             pchar_val_mask: 0, never_indexed_mask: 0, never_indexed_extra: Vec::new(), last_clean_val: CLEAN_SPAN_NONE,
-        };
+        }, "Creates an empty [`FieldBlock`] with zero heap allocations.";
         #[inline(always)] buffer(&self) -> &[u8] =>
             if self.heap_buf.is_empty() { self.inline.as_deref().map_or(&[], |s| &s.buf[..self.inline_buf_len]) } else { &self.heap_buf },
             "Returns the contiguous backing byte buffer.";
@@ -111,18 +111,18 @@ impl FieldBlock {
         #[inline(always)] const static_masks(&self) -> (u64, u64) =>
             (self.static_name_mask | (self.inline_prov_packed & 0xFFFF), self.static_val_mask | ((self.inline_prov_packed >> 16) & 0xFFFF)),
             "Returns static-table provenance bitmasks `(static_name_mask, static_val_mask)`.";
-        "Returns `(name, value)` byte slices for header `index`." => fn get(&self, index: usize) -> Option<(&[u8], &[u8])> = {
+        #[inline] fn get(&self, index: usize) -> Option<(&[u8], &[u8])> => {
             let (h, buf) = (self.headers().get(index)?, self.buffer());
             Some((h.name.as_slice(buf), h.value.as_slice(buf)))
-        };
-        "Iterates over decoded `(name, value)` byte slices." => fn iter(&self) -> impl Iterator<Item = (&[u8], &[u8])> = {
+        }, "Returns `(name, value)` byte slices for header `index`.";
+        #[inline] fn iter(&self) -> impl Iterator<Item = (&[u8], &[u8])> => {
             let buf = self.buffer();
             self.headers().iter().map(move |h| (h.name.as_slice(buf), h.value.as_slice(buf)))
-        };
-        "Iterates over decoded `(name, value, never_indexed)` tuples." => fn iter_with_flags(&self) -> impl Iterator<Item = (&[u8], &[u8], bool)> = {
+        }, "Iterates over decoded `(name, value)` byte slices.";
+        #[inline] fn iter_with_flags(&self) -> impl Iterator<Item = (&[u8], &[u8], bool)> => {
             let buf = self.buffer();
             self.headers().iter().enumerate().map(move |(i, h)| (h.name.as_slice(buf), h.value.as_slice(buf), self.is_never_indexed(i)))
-        };
+        }, "Iterates over decoded `(name, value, never_indexed)` tuples.";
         #[inline(always)] const validation_provenance(&self) -> ValidationProvenance => {
             let lo = unpack_prov16(self.inline_prov_packed);
             ValidationProvenance {
@@ -498,8 +498,7 @@ pub struct DynamicArena<M: Copy + Default = u32> {
 #[cfg(feature = "proto-h2-h3")]
 impl<M: Copy + Default> DynamicArena<M> {
     crate::pub_getters! {
-        "Creates an empty [`DynamicArena`] with `capacity` bytes." =>
-            const fn new(capacity: usize) -> Self = Self { buf: Vec::new(), data_len: 0, entries: Vec::new(), head: 0, count: 0, size: 0, capacity, inserted: 0, dropped: 0 };
+        #[inline] const fn new(capacity: usize) -> Self => Self { buf: Vec::new(), data_len: 0, entries: Vec::new(), head: 0, count: 0, size: 0, capacity, inserted: 0, dropped: 0 }, "Creates an empty [`DynamicArena`] with `capacity` bytes.";
         #[inline(always)] const size(&self) -> usize => self.size, "Returns the current byte size of resident entries (including 32-byte RFC overhead each).";
         #[inline(always)] const capacity(&self) -> usize => self.capacity, "Returns the active capacity in bytes.";
         #[inline(always)] const len(&self) -> usize => self.count, "Returns the number of resident entries.";
@@ -510,9 +509,8 @@ impl<M: Copy + Default> DynamicArena<M> {
         #[inline(always)] padded_buffer(&self) -> &[u8] =>
             if self.data_len == 0 { &[0u8; FIELD_BLOCK_INLINE_PAD] } else { &self.buf[..self.data_len + FIELD_BLOCK_INLINE_PAD] },
             "Returns the full backing byte arena including 32 bytes of readable tail padding.";
-        "Looks up `(name, value)` by monotonic absolute index." => get_absolute(&self, abs_idx: u64) -> Option<(&[u8], &[u8])> = self.slice_entry(self.get_absolute_meta(abs_idx)?);
-        "Looks up `(name, value)` by newest-first index (`0` = most recently inserted, HPACK style)." =>
-            fn get_newest(&self, newest_idx: usize) -> Option<(&[u8], &[u8])> = self.slice_entry(self.get_newest_meta(newest_idx)?);
+        #[inline] get_absolute(&self, abs_idx: u64) -> Option<(&[u8], &[u8])> => self.slice_entry(self.get_absolute_meta(abs_idx)?), "Looks up `(name, value)` by monotonic absolute index.";
+        #[inline] fn get_newest(&self, newest_idx: usize) -> Option<(&[u8], &[u8])> => self.slice_entry(self.get_newest_meta(newest_idx)?), "Looks up `(name, value)` by newest-first index (`0` = most recently inserted, HPACK style).";
         #[inline(always)] fn ring_parts(&self) -> (&[ArenaEntry<M>], &[u8], usize, usize) =>
             (&self.entries, self.padded_buffer(), self.head, self.count), "Returns raw ring-buffer parts `(entries, padded_buffer, head, count)` for hoisted tight-loop lookups.";
         #[inline(always)] fn entry_ring_parts(&self) -> (&[ArenaEntry<M>], usize, usize) =>
@@ -526,10 +524,10 @@ impl<M: Copy + Default> DynamicArena<M> {
         #[inline(always)] fn get_absolute_meta(&self, abs_idx: u64) -> Option<ArenaEntry<M>> =>
             self.get_oldest_meta(usize::try_from(abs_idx.checked_sub(self.dropped)?).ok()?),
             "Looks up metadata by monotonic absolute index (`dropped_count <= abs_idx < insert_count`, QPACK style).";
-        "Iterates resident [`ArenaEntry`] items from oldest to newest." => fn iter_oldest_to_newest(&self) -> impl Iterator<Item = ArenaEntry<M>> + '_ = {
+        #[inline] fn iter_oldest_to_newest(&self) -> impl Iterator<Item = ArenaEntry<M>> + '_ => {
             let mask = self.entries.len().wrapping_sub(1);
             (0..self.count).map(move |i| self.entries[self.head.wrapping_add(i) & mask])
-        };
+        }, "Iterates resident [`ArenaEntry`] items from oldest to newest.";
     }
     #[doc = "Updates `capacity` and evicts oldest entries until `size <= new_capacity`."]
     #[inline]
@@ -1590,8 +1588,7 @@ pub fn alloc_boxed_cold<T>(f: impl FnOnce() -> T) -> Box<T> {
     Box::new(f())
 }
 crate::pub_getters! {
-    #[inline(always)] #[doc(hidden)] "Returns a mutable reference to `*slot`, allocating `init()` on the heap in a cold helper if `None`." =>
-        fn get_or_alloc_boxed[T](slot: &mut Option<Box<T>>, init: impl FnOnce() -> T) -> &mut T = match slot { Some(v) => v, None => slot.insert(alloc_boxed_cold(init)) };
+    #[inline(always)] #[doc(hidden)] fn get_or_alloc_boxed[T](slot: &mut Option<Box<T>>, init: impl FnOnce() -> T) -> &mut T => match slot { Some(v) => v, None => slot.insert(alloc_boxed_cold(init)) }, "Returns a mutable reference to `*slot`, allocating `init()` on the heap in a cold helper if `None`.";
 }
 /// Allocates a boxed slice of `len` clones of `elem` in a cold out-of-line helper.
 #[doc(hidden)]

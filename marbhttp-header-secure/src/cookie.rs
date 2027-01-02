@@ -178,7 +178,7 @@ fn parse_cookie_pair(seg: &[u8]) -> Result<(&[u8], &[u8]), CookieError> {
 }
 impl<'a> CookieIter<'a> {
     crate::pub_getters! {
-        "Creates a [`CookieIter`] over a raw `Cookie` header field value." => const fn new(header: &'a [u8]) -> Self = Self(StreamCursor::new(header));
+        #[inline] const fn new(header: &'a [u8]) -> Self => Self(StreamCursor::new(header)), "Creates a [`CookieIter`] over a raw `Cookie` header field value.";
     }
 }
 impl<'a> Iterator for CookieIter<'a> {
@@ -193,11 +193,9 @@ impl<'a> Iterator for CookieIter<'a> {
 }
 impl core::iter::FusedIterator for CookieIter<'_> {}
 crate::pub_getters! {
-    "Parses an RFC 6265 §4.2.1 `Cookie` request header value into a zero-copy [`CookieIter`]." => const fn parse_cookies(header: &[u8]) -> CookieIter<'_> = CookieIter::new(header);
-    "Parses a single RFC 6265 §4.1.1 `Set-Cookie` response header value (syntax only; use [`parse_set_cookie_strict`] to also enforce RFC 6265bis security invariants)." =>
-        fn parse_set_cookie(header: &[u8]) -> Result<SetCookie<'_>, CookieError> = SetCookie::parse(header);
-    "Parses a `Set-Cookie` response header value and enforces RFC 6265bis security invariants (`__Secure-`, `__Host-`, and `SameSite=None` requiring `Secure`)." =>
-        fn parse_set_cookie_strict(header: &[u8]) -> Result<SetCookie<'_>, CookieError> = SetCookie::parse_strict(header);
+    #[inline] const fn parse_cookies(header: &[u8]) -> CookieIter<'_> => CookieIter::new(header), "Parses an RFC 6265 §4.2.1 `Cookie` request header value into a zero-copy [`CookieIter`].";
+    #[inline] fn parse_set_cookie(header: &[u8]) -> Result<SetCookie<'_>, CookieError> => SetCookie::parse(header), "Parses a single RFC 6265 §4.1.1 `Set-Cookie` response header value (syntax only; use [`parse_set_cookie_strict`] to also enforce RFC 6265bis security invariants).";
+    #[inline] fn parse_set_cookie_strict(header: &[u8]) -> Result<SetCookie<'_>, CookieError> => SetCookie::parse_strict(header), "Parses a `Set-Cookie` response header value and enforces RFC 6265bis security invariants (`__Secure-`, `__Host-`, and `SameSite=None` requiring `Secure`).";
     #[inline] fn parse_cookies_multi['a, I: IntoIterator<Item = &'a [u8]>](headers: I) -> MultiCookieIter<'a, I::IntoIter> =>
         MultiCookieIter::new(headers.into_iter()), "Parses multiple RFC 6265 `Cookie` request header values (e.g. HTTP/2 or HTTP/3 split headers) into a zero-copy [`MultiCookieIter`].";
 }
@@ -317,15 +315,11 @@ fn parse_same_site(val: &[u8]) -> Result<SameSite, CookieError> {
 }
 impl<'a> SetCookie<'a> {
     crate::pub_getters! {
-        "Creates a [`SetCookie`] with `name` and `value` and all optional attributes unset." => const fn new(name: &'a [u8], value: &'a [u8]) -> Self =
-            Self { name, value, expires: None, max_age: None, domain: None, path: None, secure: false, http_only: false, same_site: None, partitioned: false };
-        "Creates a cookie-removal [`SetCookie`] with empty value, `Max-Age=0`, and epoch `Expires` (`Thu, 01 Jan 1970 00:00:00 GMT`)." =>
-            const fn removal(name: &'a [u8]) -> Self = Self::new(name, b"").with_max_age(0).with_expires(b"Thu, 01 Jan 1970 00:00:00 GMT");
-        "Parses a `Set-Cookie` header value with [`Self::parse`] and immediately enforces RFC 6265bis security invariants via [`Self::validate_security`]." =>
-            fn parse_strict(header: &'a [u8]) -> Result<Self, CookieError> = { let sc = Self::parse(header)?; sc.validate_security()?; Ok(sc) };
-        "Alias for [`Self::write_to`]." => fn encode[S: crate::ByteSink + ?Sized](&self, sink: &mut S) -> Result<usize, CookieError> = self.write_to(sink);
-        #[inline(always)] "Transactionally validates and serializes this [`SetCookie`] into `sink` without heap allocation." =>
-            fn write_to[S: ByteSink + ?Sized](&self, sink: &mut S) -> Result<usize, CookieError> = self.write_to_dyn(&mut crate::sink::DynSinkRef(sink));
+        #[inline] const fn new(name: &'a [u8], value: &'a [u8]) -> Self => Self { name, value, expires: None, max_age: None, domain: None, path: None, secure: false, http_only: false, same_site: None, partitioned: false }, "Creates a [`SetCookie`] with `name` and `value` and all optional attributes unset.";
+        #[inline] const fn removal(name: &'a [u8]) -> Self => Self::new(name, b"").with_max_age(0).with_expires(b"Thu, 01 Jan 1970 00:00:00 GMT"), "Creates a cookie-removal [`SetCookie`] with empty value, `Max-Age=0`, and epoch `Expires` (`Thu, 01 Jan 1970 00:00:00 GMT`).";
+        #[inline] fn parse_strict(header: &'a [u8]) -> Result<Self, CookieError> => { let sc = Self::parse(header)?; sc.validate_security()?; Ok(sc) }, "Parses a `Set-Cookie` header value with [`Self::parse`] and immediately enforces RFC 6265bis security invariants via [`Self::validate_security`].";
+        #[inline] fn encode[S: crate::ByteSink + ?Sized](&self, sink: &mut S) -> Result<usize, CookieError> => self.write_to(sink), "Alias for [`Self::write_to`].";
+        #[inline(always)] fn write_to[S: ByteSink + ?Sized](&self, sink: &mut S) -> Result<usize, CookieError> => self.write_to_dyn(&mut crate::sink::DynSinkRef(sink)), "Transactionally validates and serializes this [`SetCookie`] into `sink` without heap allocation.";
     }
     crate::const_setters! {
         /// Sets the `Expires` attribute.
@@ -470,7 +464,7 @@ impl<'a> SetCookie<'a> {
 }
 impl<'a, I: Iterator<Item = &'a [u8]>> MultiCookieIter<'a, I> {
     crate::pub_getters! {
-        "Creates a [`MultiCookieIter`] yielding `(name, value)` pairs across all `Cookie` header values in `headers`." => const fn new(headers: I) -> Self = Self { headers, current: None, failed: false };
+        #[inline] const fn new(headers: I) -> Self => Self { headers, current: None, failed: false }, "Creates a [`MultiCookieIter`] yielding `(name, value)` pairs across all `Cookie` header values in `headers`.";
     }
 }
 impl<'a, I: Iterator<Item = &'a [u8]>> Iterator for MultiCookieIter<'a, I> {
@@ -524,16 +518,13 @@ pub fn find_cookie_multi<'a>(headers: impl IntoIterator<Item = &'a [u8]>, name: 
 #[cfg(feature = "alloc")]
 impl<'a> Cookies<'a> {
     crate::pub_getters! {
-        "Parses and validates a single `Cookie` header value into a combinable [`Cookies`] collection." =>
-            fn parse(input: &'a [u8]) -> Result<Self, CookieError> = Ok(Self { parts: alloc::vec![Cookie::parse(input)?] });
-        "Returns an infallible zero-copy iterator over all `(name, value)` pairs across all combined `Cookie` headers." =>
-            fn iter(&self) -> CookiesIter<'_, 'a> = CookiesIter { parts: self.parts.iter(), current: None };
+        #[inline] fn parse(input: &'a [u8]) -> Result<Self, CookieError> => Ok(Self { parts: alloc::vec![Cookie::parse(input)?] }), "Parses and validates a single `Cookie` header value into a combinable [`Cookies`] collection.";
+        #[inline] fn iter(&self) -> CookiesIter<'_, 'a> => CookiesIter { parts: self.parts.iter(), current: None }, "Returns an infallible zero-copy iterator over all `(name, value)` pairs across all combined `Cookie` headers.";
         #[inline(always)] headers(&self) -> &[Cookie<'a>] => &self.parts, "Returns the underlying validated [`Cookie`] header slices.";
         #[inline(always)] header_count(&self) -> usize => self.parts.len(), "Returns the number of `Cookie` header lines combined in this collection.";
         #[inline(always)] is_empty(&self) -> bool => self.parts.is_empty(), "Returns `true` if this collection contains no `Cookie` headers.";
-        "Validates and appends another `Cookie` header value to this collection." => fn combine(&mut self, input: &'a [u8]) -> Result<(), CookieError> = { self.parts.push(Cookie::parse(input)?); Ok(()) };
-        "Returns the first cookie value matching `name` (case-sensitive per RFC 6265) across all combined `Cookie` headers." =>
-            fn get(&self, name: &[u8]) -> Option<&'a [u8]> = self.parts.iter().find_map(|p| p.get(name));
+        #[inline] fn combine(&mut self, input: &'a [u8]) -> Result<(), CookieError> => { self.parts.push(Cookie::parse(input)?); Ok(()) }, "Validates and appends another `Cookie` header value to this collection.";
+        #[inline] fn get(&self, name: &[u8]) -> Option<&'a [u8]> => self.parts.iter().find_map(|p| p.get(name)), "Returns the first cookie value matching `name` (case-sensitive per RFC 6265) across all combined `Cookie` headers.";
     }
     #[doc = "Parses and validates multiple `Cookie` header values (e.g. from `HeaderMap::get_all(KnownHeader::Cookie)`) into a [`Cookies`] collection."]
     pub fn from_headers<I: IntoIterator<Item = &'a [u8]>>(headers: I) -> Result<Self, CookieError> {
@@ -669,10 +660,8 @@ impl HttpDate {
         Self::parse_obs(b)
     }
     crate::pub_getters! {
-        "Parses an RFC 9110 §5.6.7 HTTP-date (`IMF-fixdate`, `rfc850-date`, `asctime-date`) or RFC 6265 hyphenated 4-digit-year `Expires` date." =>
-            fn parse(input: &[u8]) -> Result<Self, CookieError> = Self::parse_inner::<true>(input);
-        #[doc(hidden)] "Parses a strict RFC 9110 §5.6.7 HTTP-date (`IMF-fixdate`, `rfc850-date`, or `asctime-date`)." =>
-            fn _parse_rfc9110(input: &[u8]) -> Result<Self, CookieError> = Self::parse_inner::<false>(input);
+        #[inline] fn parse(input: &[u8]) -> Result<Self, CookieError> => Self::parse_inner::<true>(input), "Parses an RFC 9110 §5.6.7 HTTP-date (`IMF-fixdate`, `rfc850-date`, `asctime-date`) or RFC 6265 hyphenated 4-digit-year `Expires` date.";
+        #[inline] #[doc(hidden)] fn _parse_rfc9110(input: &[u8]) -> Result<Self, CookieError> => Self::parse_inner::<false>(input), "Parses a strict RFC 9110 §5.6.7 HTTP-date (`IMF-fixdate`, `rfc850-date`, or `asctime-date`).";
     }
     #[doc = "Encodes this date as a canonical 29-byte RFC 9110 `IMF-fixdate` into `out`."]
     #[inline]
@@ -710,8 +699,7 @@ impl HttpDate {
     }
     #[cfg(feature = "std")]
     crate::pub_getters! {
-        "Converts a `std::time::SystemTime` to an [`HttpDate`] (truncating sub-second precision), returning `None` if outside `0000-01-01T00:00:00Z..=9999-12-31T23:59:59Z`." =>
-            fn from_system_time(time: std::time::SystemTime) -> Option<Self> = Self::from_unix_secs(system_time_to_unix_secs(time)?);
+        #[inline] fn from_system_time(time: std::time::SystemTime) -> Option<Self> => Self::from_unix_secs(system_time_to_unix_secs(time)?), "Converts a `std::time::SystemTime` to an [`HttpDate`] (truncating sub-second precision), returning `None` if outside `0000-01-01T00:00:00Z..=9999-12-31T23:59:59Z`.";
     }
     #[cfg(feature = "std")]
     #[doc = "Converts this [`HttpDate`] to a `std::time::SystemTime`, returning `None` if invalid or out of platform `SystemTime` range."]
@@ -798,13 +786,10 @@ pub fn default_path(request_path: &[u8]) -> &[u8] {
 }
 impl SetCookie<'_> {
     crate::pub_getters! {
-        "Parses the raw `Expires` attribute (if present) into a typed [`HttpDate`]." => expires_date(&self) -> Option<Result<HttpDate, CookieError>> = self.expires.map(HttpDate::parse);
-        "Returns `Some(true)` if `Expires` is present, valid, and strictly earlier than or equal to `now`; `Some(false)` if in the future; `None` if `Expires` is absent or unparseable." =>
-            fn is_expired_at(&self, now: HttpDate) -> Option<bool> = self.expires_date()?.ok().map(|exp| exp <= now);
-        "Returns `true` if `request_path` path-matches this cookie's `Path` attribute (defaulting to `\"/\"` if absent) per RFC 6265 §5.1.4." =>
-            fn matches_path(&self, request_path: &[u8]) -> bool = path_matches(request_path, self.path.unwrap_or(b"/"));
-        "Returns `true` if this cookie has a `Domain` attribute that domain-matches `request_host` per RFC 6265 §5.1.3 (false for host-only; use [`Self::matches_request_host`])." =>
-            fn matches_domain(&self, request_host: &[u8]) -> bool = self.domain.is_some_and(|d| domain_matches(request_host, d));
+        #[inline] expires_date(&self) -> Option<Result<HttpDate, CookieError>> => self.expires.map(HttpDate::parse), "Parses the raw `Expires` attribute (if present) into a typed [`HttpDate`].";
+        #[inline] fn is_expired_at(&self, now: HttpDate) -> Option<bool> => self.expires_date()?.ok().map(|exp| exp <= now), "Returns `Some(true)` if `Expires` is present, valid, and strictly earlier than or equal to `now`; `Some(false)` if in the future; `None` if `Expires` is absent or unparseable.";
+        #[inline] fn matches_path(&self, request_path: &[u8]) -> bool => path_matches(request_path, self.path.unwrap_or(b"/")), "Returns `true` if `request_path` path-matches this cookie's `Path` attribute (defaulting to `\"/\"` if absent) per RFC 6265 §5.1.4.";
+        #[inline] fn matches_domain(&self, request_host: &[u8]) -> bool => self.domain.is_some_and(|d| domain_matches(request_host, d)), "Returns `true` if this cookie has a `Domain` attribute that domain-matches `request_host` per RFC 6265 §5.1.3 (false for host-only; use [`Self::matches_request_host`]).";
     }
     /// Returns `true` if this cookie should be sent to `request_host` given that it was set by `origin_host` per RFC 6265 §5.1.3 / §5.3.
     #[inline]
@@ -986,7 +971,7 @@ mod jar {
         /// Default RFC 6265 §6.1-inspired limits (`3000` total cookies, `50` per domain, `1 MiB` live bytes).
         pub const DEFAULT: Self = Self { max_cookies: 3000, max_per_domain: 50, max_bytes: 1024 * 1024 };
         crate::pub_getters! {
-            "Creates a [`CookieJarLimits`] initialized to [`Self::DEFAULT`]." => const fn new() -> Self = Self::DEFAULT;
+            #[inline] const fn new() -> Self => Self::DEFAULT, "Creates a [`CookieJarLimits`] initialized to [`Self::DEFAULT`].";
         }
         crate::const_setters! {
             /// Sets the maximum total number of stored cookies.
@@ -1393,76 +1378,38 @@ mod jar {
             }
         }
         crate::pub_getters! {
-            "Creates an empty [`CookieJar`] with [`CookieJarLimits::DEFAULT`] and a randomized per-instance hash seed." => const fn new() -> Self = Self::with_limits(CookieJarLimits::DEFAULT);
-            "Creates an empty [`CookieJar`] with explicit [`CookieJarLimits`] and a randomized per-instance hash seed." =>
-                const fn with_limits(limits: CookieJarLimits) -> Self = Self::from_table(KeyValTable::new(), limits);
-            "Creates an empty [`CookieJar`] with an explicit deterministic hash `seed` and [`CookieJarLimits::DEFAULT`]." =>
-                const fn with_seed(seed: u64) -> Self = Self::with_seed_and_limits(seed, CookieJarLimits::DEFAULT);
-            "Creates an empty [`CookieJar`] with an explicit deterministic hash `seed` and [`CookieJarLimits`]." =>
-                const fn with_seed_and_limits(seed: u64, limits: CookieJarLimits) -> Self = Self::from_table(KeyValTable::with_seed(seed), limits);
+            #[inline] const fn new() -> Self => Self::with_limits(CookieJarLimits::DEFAULT), "Creates an empty [`CookieJar`] with [`CookieJarLimits::DEFAULT`] and a randomized per-instance hash seed.";
+            #[inline] const fn with_limits(limits: CookieJarLimits) -> Self => Self::from_table(KeyValTable::new(), limits), "Creates an empty [`CookieJar`] with explicit [`CookieJarLimits`] and a randomized per-instance hash seed.";
+            #[inline] const fn with_seed(seed: u64) -> Self => Self::with_seed_and_limits(seed, CookieJarLimits::DEFAULT), "Creates an empty [`CookieJar`] with an explicit deterministic hash `seed` and [`CookieJarLimits::DEFAULT`].";
+            #[inline] const fn with_seed_and_limits(seed: u64, limits: CookieJarLimits) -> Self => Self::from_table(KeyValTable::with_seed(seed), limits), "Creates an empty [`CookieJar`] with an explicit deterministic hash `seed` and [`CookieJarLimits`].";
             #[inline(always)] const limits(&self) -> CookieJarLimits => self.limits, "Returns the configured [`CookieJarLimits`].";
             #[inline(always)] const len(&self) -> usize => self.len as usize, "Returns the number of currently stored cookies.";
             #[inline(always)] const is_empty(&self) -> bool => self.len == 0, "Returns `true` if no cookies are stored.";
             #[inline(always)] const live_bytes(&self) -> usize => self.live_bytes as usize, "Returns the total live byte size (`name + value + domain + path`) of stored cookies.";
             #[inline(always)] const domain_count(&self) -> usize => self.domains.len(), "Returns the number of distinct domain keys currently indexed.";
-            "Returns all cookies matching `(request_host, request_path, is_secure, is_http_api)` at `now_secs`, sorted per RFC 6265 §5.4." =>
-                matching_cookies(&self, request_host: &[u8], request_path: &[u8], is_secure: bool, is_http_api: bool, now_secs: i64) -> Vec<StoredCookieRef<'_>>
-                = self.collect_matching_refs(&MatchQuery { request_host, request_path, is_secure, is_http_api, now_secs, ctx: None });
-            "Returns all cookies matching the request under [`CookieRequestContext`], sorted per RFC 6265 §5.4." =>
-                matching_cookies_in_context(&self, request_host: &[u8], request_path: &[u8], is_secure: bool, now_secs: i64, ctx: CookieRequestContext<'_>) -> Vec<StoredCookieRef<'_>>
-                = self.collect_matching_refs(&MatchQuery { request_host, request_path, is_secure, is_http_api: ctx.is_http_api, now_secs, ctx: Some(ctx) });
-            "Returns all cookies matching the request at [`HttpDate`] `now`, sorted per RFC 6265 §5.4." =>
-                matching_cookies_at(&self, request_host: &[u8], request_path: &[u8], is_secure: bool, is_http_api: bool, now: HttpDate) -> Vec<StoredCookieRef<'_>>
-                = self.matching_cookies(request_host, request_path, is_secure, is_http_api, now.to_unix_secs());
-            #[cfg(feature = "std")] "Convenience `std` wrapper around [`Self::matching_cookies`] using `std::time::SystemTime::now()`." =>
-                matching_cookies_now(&self, request_host: &[u8], request_path: &[u8], is_secure: bool, is_http_api: bool) -> Vec<StoredCookieRef<'_>>
-                = self.matching_cookies(request_host, request_path, is_secure, is_http_api, Self::system_now_secs());
-            "Ingests a parsed [`SetCookie`] per RFC 6265 §5.3 with a `CookieRequestContext`." =>
-                fn store_set_cookie_in_context(&mut self, set_cookie: &SetCookie<'_>, request_host: &[u8], request_path: &[u8], is_secure: bool, now_secs: i64, ctx: CookieRequestContext<'_>) -> Result<bool, CookieError>
-                = self.store_set_cookie_inner::<false>(set_cookie, (request_host, request_path, is_secure), now_secs, Some(ctx), None);
-            "Ingests a parsed [`SetCookie`] per RFC 6265 §5.3 using explicit Unix seconds `now_secs`." =>
-                fn store_set_cookie(&mut self, set_cookie: &SetCookie<'_>, request_host: &[u8], request_path: &[u8], is_secure: bool, now_secs: i64) -> Result<bool, CookieError>
-                = self.store_set_cookie_inner::<false>(set_cookie, (request_host, request_path, is_secure), now_secs, None, None);
-            "Ingests a parsed [`SetCookie`] per RFC 6265 §5.3 using an [`HttpDate`] timestamp." =>
-                fn store_set_cookie_at(&mut self, set_cookie: &SetCookie<'_>, request_host: &[u8], request_path: &[u8], is_secure: bool, now: HttpDate) -> Result<bool, CookieError>
-                = self.store_set_cookie(set_cookie, request_host, request_path, is_secure, now.to_unix_secs());
-            "Parses and ingests a raw `Set-Cookie` header value per RFC 6265 §5.3 using an [`HttpDate`] timestamp." =>
-                fn store_raw_at(&mut self, set_cookie_header: &[u8], request_host: &[u8], request_path: &[u8], is_secure: bool, now: HttpDate) -> Result<bool, CookieError>
-                = self.store_raw(set_cookie_header, request_host, request_path, is_secure, now.to_unix_secs());
-            "Parses and ingests a raw `Set-Cookie` header value with [`CookieRequestContext`] semantics." =>
-                fn store_raw_in_context(&mut self, set_cookie_header: &[u8], request_host: &[u8], request_path: &[u8], is_secure: bool, now_secs: i64, ctx: CookieRequestContext<'_>) -> Result<bool, CookieError>
-                = self.store_set_cookie_inner::<true>(&SetCookie::parse(set_cookie_header)?, (request_host, request_path, is_secure), now_secs, Some(ctx), None);
-            "Parses and ingests a raw `Set-Cookie` header value per RFC 6265 §5.3 using explicit Unix seconds `now_secs`." =>
-                fn store_raw(&mut self, set_cookie_header: &[u8], request_host: &[u8], request_path: &[u8], is_secure: bool, now_secs: i64) -> Result<bool, CookieError>
-                = self.store_set_cookie_inner::<true>(&SetCookie::parse(set_cookie_header)?, (request_host, request_path, is_secure), now_secs, None, None);
-            "Removes all cookies expired at `now_secs`, returning the number of cookies removed." => fn purge_expired(&mut self, now_secs: i64) -> usize = self.purge_expired_except(now_secs, None);
-            "Removes all cookies expired at [`HttpDate`] `now`, returning the number of cookies removed." => fn purge_expired_at(&mut self, now: HttpDate) -> usize = self.purge_expired(now.to_unix_secs());
-            "Removes all non-persistent (session) cookies, returning the number of cookies removed." => fn clear_session_cookies(&mut self) -> usize = self.retain_all(|_, slot| slot.has_flag(CF_PERSISTENT));
-            #[cfg(feature = "std")] "Convenience `std` wrapper around [`Self::purge_expired`] using `std::time::SystemTime::now()`." =>
-                fn purge_expired_now(&mut self) -> usize = self.purge_expired(Self::system_now_secs());
-            #[cfg(feature = "std")] "Convenience `std` wrapper around [`Self::store_set_cookie`] using `std::time::SystemTime::now()`." =>
-                fn store_set_cookie_now(&mut self, set_cookie: &SetCookie<'_>, request_host: &[u8], request_path: &[u8], is_secure: bool) -> Result<bool, CookieError>
-                = self.store_set_cookie(set_cookie, request_host, request_path, is_secure, Self::system_now_secs());
-            #[cfg(feature = "std")] "Convenience `std` wrapper around [`Self::store_raw`] using `std::time::SystemTime::now()`." =>
-                fn store_raw_now(&mut self, set_cookie_header: &[u8], request_host: &[u8], request_path: &[u8], is_secure: bool) -> Result<bool, CookieError>
-                = self.store_raw(set_cookie_header, request_host, request_path, is_secure, Self::system_now_secs());
-            "Transactionally formats matching cookies into an RFC 6265 §5.4 `Cookie` header in `out` (sorted by descending `path.len()` then `creation_seq`; includes `HttpOnly`; returns `Ok(0)` if none match)." =>
-                fn write_cookie_header[S: ByteSink + ?Sized](&self, request_host: &[u8], request_path: &[u8], is_secure: bool, now_secs: i64, out: &mut S) -> Result<usize, SinkOverflow>
-                = self.write_cookie_header_inner(&MatchQuery { request_host, request_path, is_secure, is_http_api: true, now_secs, ctx: None }, out);
-            "Transactionally formats matching cookies into `out`, controlling `HttpOnly` visibility via `is_http_api` (`false` excludes `HttpOnly` cookies for non-HTTP APIs such as `document.cookie`)." =>
-                fn write_cookie_header_for_api[S: ByteSink + ?Sized](&self, request_host: &[u8], request_path: &[u8], is_secure: bool, is_http_api: bool, now_secs: i64, out: &mut S) -> Result<usize, SinkOverflow>
-                = self.write_cookie_header_inner(&MatchQuery { request_host, request_path, is_secure, is_http_api, now_secs, ctx: None }, out);
-            "Transactionally formats matching cookies under RFC 6265bis `SameSite` and CHIPS partition [`CookieRequestContext`] into a `Cookie` header value in `out` without heap allocation on the hot path." =>
-                fn write_cookie_header_in_context[S: ByteSink + ?Sized](
+            #[inline] matching_cookies(&self, request_host: &[u8], request_path: &[u8], is_secure: bool, is_http_api: bool, now_secs: i64) -> Vec<StoredCookieRef<'_>> => self.collect_matching_refs(&MatchQuery { request_host, request_path, is_secure, is_http_api, now_secs, ctx: None }), "Returns all cookies matching `(request_host, request_path, is_secure, is_http_api)` at `now_secs`, sorted per RFC 6265 §5.4.";
+            #[inline] matching_cookies_in_context(&self, request_host: &[u8], request_path: &[u8], is_secure: bool, now_secs: i64, ctx: CookieRequestContext<'_>) -> Vec<StoredCookieRef<'_>> => self.collect_matching_refs(&MatchQuery { request_host, request_path, is_secure, is_http_api: ctx.is_http_api, now_secs, ctx: Some(ctx) }), "Returns all cookies matching the request under [`CookieRequestContext`], sorted per RFC 6265 §5.4.";
+            #[inline] matching_cookies_at(&self, request_host: &[u8], request_path: &[u8], is_secure: bool, is_http_api: bool, now: HttpDate) -> Vec<StoredCookieRef<'_>> => self.matching_cookies(request_host, request_path, is_secure, is_http_api, now.to_unix_secs()), "Returns all cookies matching the request at [`HttpDate`] `now`, sorted per RFC 6265 §5.4.";
+            #[inline] #[cfg(feature = "std")] matching_cookies_now(&self, request_host: &[u8], request_path: &[u8], is_secure: bool, is_http_api: bool) -> Vec<StoredCookieRef<'_>> => self.matching_cookies(request_host, request_path, is_secure, is_http_api, Self::system_now_secs()), "Convenience `std` wrapper around [`Self::matching_cookies`] using `std::time::SystemTime::now()`.";
+            #[inline] fn store_set_cookie_in_context(&mut self, set_cookie: &SetCookie<'_>, request_host: &[u8], request_path: &[u8], is_secure: bool, now_secs: i64, ctx: CookieRequestContext<'_>) -> Result<bool, CookieError> => self.store_set_cookie_inner::<false>(set_cookie, (request_host, request_path, is_secure), now_secs, Some(ctx), None), "Ingests a parsed [`SetCookie`] per RFC 6265 §5.3 with a `CookieRequestContext`.";
+            #[inline] fn store_set_cookie(&mut self, set_cookie: &SetCookie<'_>, request_host: &[u8], request_path: &[u8], is_secure: bool, now_secs: i64) -> Result<bool, CookieError> => self.store_set_cookie_inner::<false>(set_cookie, (request_host, request_path, is_secure), now_secs, None, None), "Ingests a parsed [`SetCookie`] per RFC 6265 §5.3 using explicit Unix seconds `now_secs`.";
+            #[inline] fn store_set_cookie_at(&mut self, set_cookie: &SetCookie<'_>, request_host: &[u8], request_path: &[u8], is_secure: bool, now: HttpDate) -> Result<bool, CookieError> => self.store_set_cookie(set_cookie, request_host, request_path, is_secure, now.to_unix_secs()), "Ingests a parsed [`SetCookie`] per RFC 6265 §5.3 using an [`HttpDate`] timestamp.";
+            #[inline] fn store_raw_at(&mut self, set_cookie_header: &[u8], request_host: &[u8], request_path: &[u8], is_secure: bool, now: HttpDate) -> Result<bool, CookieError> => self.store_raw(set_cookie_header, request_host, request_path, is_secure, now.to_unix_secs()), "Parses and ingests a raw `Set-Cookie` header value per RFC 6265 §5.3 using an [`HttpDate`] timestamp.";
+            #[inline] fn store_raw_in_context(&mut self, set_cookie_header: &[u8], request_host: &[u8], request_path: &[u8], is_secure: bool, now_secs: i64, ctx: CookieRequestContext<'_>) -> Result<bool, CookieError> => self.store_set_cookie_inner::<true>(&SetCookie::parse(set_cookie_header)?, (request_host, request_path, is_secure), now_secs, Some(ctx), None), "Parses and ingests a raw `Set-Cookie` header value with [`CookieRequestContext`] semantics.";
+            #[inline] fn store_raw(&mut self, set_cookie_header: &[u8], request_host: &[u8], request_path: &[u8], is_secure: bool, now_secs: i64) -> Result<bool, CookieError> => self.store_set_cookie_inner::<true>(&SetCookie::parse(set_cookie_header)?, (request_host, request_path, is_secure), now_secs, None, None), "Parses and ingests a raw `Set-Cookie` header value per RFC 6265 §5.3 using explicit Unix seconds `now_secs`.";
+            #[inline] fn purge_expired(&mut self, now_secs: i64) -> usize => self.purge_expired_except(now_secs, None), "Removes all cookies expired at `now_secs`, returning the number of cookies removed.";
+            #[inline] fn purge_expired_at(&mut self, now: HttpDate) -> usize => self.purge_expired(now.to_unix_secs()), "Removes all cookies expired at [`HttpDate`] `now`, returning the number of cookies removed.";
+            #[inline] fn clear_session_cookies(&mut self) -> usize => self.retain_all(|_, slot| slot.has_flag(CF_PERSISTENT)), "Removes all non-persistent (session) cookies, returning the number of cookies removed.";
+            #[inline] #[cfg(feature = "std")] fn purge_expired_now(&mut self) -> usize => self.purge_expired(Self::system_now_secs()), "Convenience `std` wrapper around [`Self::purge_expired`] using `std::time::SystemTime::now()`.";
+            #[inline] #[cfg(feature = "std")] fn store_set_cookie_now(&mut self, set_cookie: &SetCookie<'_>, request_host: &[u8], request_path: &[u8], is_secure: bool) -> Result<bool, CookieError> => self.store_set_cookie(set_cookie, request_host, request_path, is_secure, Self::system_now_secs()), "Convenience `std` wrapper around [`Self::store_set_cookie`] using `std::time::SystemTime::now()`.";
+            #[inline] #[cfg(feature = "std")] fn store_raw_now(&mut self, set_cookie_header: &[u8], request_host: &[u8], request_path: &[u8], is_secure: bool) -> Result<bool, CookieError> => self.store_raw(set_cookie_header, request_host, request_path, is_secure, Self::system_now_secs()), "Convenience `std` wrapper around [`Self::store_raw`] using `std::time::SystemTime::now()`.";
+            #[inline] fn write_cookie_header[S: ByteSink + ?Sized](&self, request_host: &[u8], request_path: &[u8], is_secure: bool, now_secs: i64, out: &mut S) -> Result<usize, SinkOverflow> => self.write_cookie_header_inner(&MatchQuery { request_host, request_path, is_secure, is_http_api: true, now_secs, ctx: None }, out), "Transactionally formats matching cookies into an RFC 6265 §5.4 `Cookie` header in `out` (sorted by descending `path.len()` then `creation_seq`; includes `HttpOnly`; returns `Ok(0)` if none match).";
+            #[inline] fn write_cookie_header_for_api[S: ByteSink + ?Sized](&self, request_host: &[u8], request_path: &[u8], is_secure: bool, is_http_api: bool, now_secs: i64, out: &mut S) -> Result<usize, SinkOverflow> => self.write_cookie_header_inner(&MatchQuery { request_host, request_path, is_secure, is_http_api, now_secs, ctx: None }, out), "Transactionally formats matching cookies into `out`, controlling `HttpOnly` visibility via `is_http_api` (`false` excludes `HttpOnly` cookies for non-HTTP APIs such as `document.cookie`).";
+            #[inline] fn write_cookie_header_in_context[S: ByteSink + ?Sized](
                     &self, request_host: &[u8], request_path: &[u8], is_secure: bool, now_secs: i64, ctx: CookieRequestContext<'_>, out: &mut S
-                ) -> Result<usize, SinkOverflow>
-                = self.write_cookie_header_inner(&MatchQuery { request_host, request_path, is_secure, is_http_api: ctx.is_http_api, now_secs, ctx: Some(ctx) }, out);
-            #[inline(always)] "Transactionally formats matching cookies at [`HttpDate`] `now` into an RFC 6265 §5.4 `Cookie` header value in `out`." =>
-                fn write_cookie_header_at[S: ByteSink + ?Sized](&self, request_host: &[u8], request_path: &[u8], is_secure: bool, now: HttpDate, out: &mut S) -> Result<usize, SinkOverflow>
-                = self.write_cookie_header(request_host, request_path, is_secure, now.to_unix_secs(), out);
-            #[inline(always)] #[cfg(feature = "std")] "Convenience `std` wrapper around [`Self::write_cookie_header`] using `std::time::SystemTime::now()`." =>
-                fn write_cookie_header_now[S: ByteSink + ?Sized](&self, request_host: &[u8], request_path: &[u8], is_secure: bool, out: &mut S) -> Result<usize, SinkOverflow>
-                = self.write_cookie_header(request_host, request_path, is_secure, Self::system_now_secs(), out);
+                ) -> Result<usize, SinkOverflow> => self.write_cookie_header_inner(&MatchQuery { request_host, request_path, is_secure, is_http_api: ctx.is_http_api, now_secs, ctx: Some(ctx) }, out), "Transactionally formats matching cookies under RFC 6265bis `SameSite` and CHIPS partition [`CookieRequestContext`] into a `Cookie` header value in `out` without heap allocation on the hot path.";
+            #[inline(always)] fn write_cookie_header_at[S: ByteSink + ?Sized](&self, request_host: &[u8], request_path: &[u8], is_secure: bool, now: HttpDate, out: &mut S) -> Result<usize, SinkOverflow> => self.write_cookie_header(request_host, request_path, is_secure, now.to_unix_secs(), out), "Transactionally formats matching cookies at [`HttpDate`] `now` into an RFC 6265 §5.4 `Cookie` header value in `out`.";
+            #[inline(always)] #[cfg(feature = "std")] fn write_cookie_header_now[S: ByteSink + ?Sized](&self, request_host: &[u8], request_path: &[u8], is_secure: bool, out: &mut S) -> Result<usize, SinkOverflow> => self.write_cookie_header(request_host, request_path, is_secure, Self::system_now_secs(), out), "Convenience `std` wrapper around [`Self::write_cookie_header`] using `std::time::SystemTime::now()`.";
         }
         #[doc = "Ingests a parsed [`SetCookie`] with a caller-supplied `is_public_suffix` predicate to block eTLD supercookies."]
         #[inline]

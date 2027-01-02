@@ -202,9 +202,8 @@ impl<'a> Upgrade<'a> {
         #[inline(always)] const fn websocket() -> Upgrade<'static> => Upgrade { raw: b"websocket", canonical: true }, "Returns a canonical `Upgrade: websocket` header value.";
         #[inline(always)] const as_bytes(&self) -> &'a [u8] => self.raw, "Returns the validated raw wire slice.";
         #[inline(always)] const iter(&self) -> UpgradeIter<'a> => UpgradeIter { rest: self.raw }, "Returns a zero-copy iterator over listed [`UpgradeProtocol`] entries.";
-        "Returns `true` if `name` matches any listed protocol name (ASCII case-insensitive)." => contains(&self, name: &[u8]) -> bool = self.iter().any(|p| eq_ascii_ci_fast(p.name, name));
-        "Returns `true` if the RFC 6455 `websocket` upgrade token (with no version suffix) is present." =>
-            fn contains_websocket(&self) -> bool = self.iter().any(|p| p.version.is_none() && eq_ascii_ci_fast(p.name, b"websocket"));
+        #[inline] contains(&self, name: &[u8]) -> bool => self.iter().any(|p| eq_ascii_ci_fast(p.name, name)), "Returns `true` if `name` matches any listed protocol name (ASCII case-insensitive).";
+        #[inline] fn contains_websocket(&self) -> bool => self.iter().any(|p| p.version.is_none() && eq_ascii_ci_fast(p.name, b"websocket")), "Returns `true` if the RFC 6455 `websocket` upgrade token (with no version suffix) is present.";
     }
     #[doc = "Parses and validates an RFC 9110 §7.8 `Upgrade` protocol list."]
     pub fn parse(input: &'a [u8]) -> Result<Self, WebSocketError> {
@@ -523,7 +522,7 @@ impl<'a> SecWebSocketProtocol<'a> {
     crate::pub_getters! {
         #[inline(always)] const as_bytes(&self) -> &'a [u8] => self.raw, "Returns the validated raw wire slice.";
         #[inline(always)] const iter(&self) -> SecWebSocketProtocolIter<'a> => SecWebSocketProtocolIter { rest: self.raw }, "Returns a zero-copy iterator over offered subprotocol tokens.";
-        "Returns `true` if `protocol` is listed (case-sensitive per RFC 6455 §11.3.4)." => contains(&self, protocol: &[u8]) -> bool = self.iter().any(|p| p == protocol);
+        #[inline] contains(&self, protocol: &[u8]) -> bool => self.iter().any(|p| p == protocol), "Returns `true` if `protocol` is listed (case-sensitive per RFC 6455 §11.3.4).";
     }
     #[inline]
     fn negotiate_stack<const N: usize, T: crate::codec::SlotInt>(&self, supported: &[&[u8]], seed: u64) -> Option<&'a [u8]> {
@@ -719,7 +718,7 @@ impl<'a> SecWebSocketExtensions<'a> {
     crate::pub_getters! {
         #[inline(always)] const as_bytes(&self) -> &'a [u8] => self.raw, "Returns the validated raw wire slice.";
         #[inline(always)] const iter(&self) -> SecWebSocketExtensionsIter<'a> => SecWebSocketExtensionsIter { rest: self.raw }, "Returns a zero-copy iterator over validated [`WebSocketExtension`] offers.";
-        "Returns `true` if an extension with exact token `name` is offered." => contains(&self, name: &[u8]) -> bool = self.iter().any(|e| e.name == name);
+        #[inline] contains(&self, name: &[u8]) -> bool => self.iter().any(|e| e.name == name), "Returns `true` if an extension with exact token `name` is offered.";
     }
     #[inline]
     fn write_to(&self, w: &mut dyn ByteSink) -> Result<(), SinkOverflow> {
@@ -851,11 +850,10 @@ crate::doc_struct! {
 }
 impl WsFrameConfig {
     crate::pub_getters! {
-        "Creates a strict configuration for `role` with RFC 7692 RSV1 disabled and default limits." =>
-            const fn new(role: WsRole) -> Self = Self {
+        #[inline] const fn new(role: WsRole) -> Self => Self {
                 role, allow_rsv1: false, permessage_deflate: None, enforce_close_handshake: false, max_frame_payload: DEFAULT_MAX_FRAME_PAYLOAD,
                 max_message_payload: DEFAULT_MAX_MESSAGE_PAYLOAD, max_empty_continuations: DEFAULT_MAX_EMPTY_CONTINUATIONS,
-            };
+            }, "Creates a strict configuration for `role` with RFC 7692 RSV1 disabled and default limits.";
         #[inline(always)] const permessage_deflate(&self) -> Option<PerMessageDeflateConfig> => self.permessage_deflate,
             "Returns the negotiated [`PerMessageDeflateConfig`], if configured via [`Self::with_permessage_deflate`].";
         #[inline(always)] const effective_server_window_bits(&self) -> u8 => match self.permessage_deflate {
@@ -910,8 +908,7 @@ crate::doc_enum! {
 }
 impl FrameHeader {
     crate::pub_getters! {
-        "Constructs a new unmasked, uncompressed final frame header with `RSV1..3 = false`." =>
-            const fn new(fin: bool, opcode: Opcode, payload_len: u64) -> Self = Self { fin, rsv1: false, rsv2: false, rsv3: false, opcode, mask: None, payload_len };
+        #[inline] const fn new(fin: bool, opcode: Opcode, payload_len: u64) -> Self => Self { fin, rsv1: false, rsv2: false, rsv3: false, opcode, mask: None, payload_len }, "Constructs a new unmasked, uncompressed final frame header with `RSV1..3 = false`.";
         #[inline] const encoded_len(&self) -> usize =>
             2 + if self.payload_len <= 125 { 0 } else if self.payload_len <= u16::MAX as u64 { 2 } else { 8 } + if self.mask.is_some() { 4 } else { 0 },
             "Returns the exact encoded wire length of this header (`2..=14` bytes).";
@@ -1018,8 +1015,7 @@ pub fn apply_mask_offset(mask: [u8; 4], offset: usize, payload: &mut [u8]) {
     apply_mask([mask[rot], mask[(rot + 1) & 3], mask[(rot + 2) & 3], mask[(rot + 3) & 3]], payload);
 }
 crate::pub_getters! {
-    "Returns `true` if `code` is a valid RFC 6455 §7.4.1 / IANA WebSocket close status code on the wire." =>
-        const fn is_valid_close_code(code: u16) -> bool = matches!(code, 1000..=1003 | 1007..=1014 | 3000..=4999);
+    #[inline] const fn is_valid_close_code(code: u16) -> bool => matches!(code, 1000..=1003 | 1007..=1014 | 3000..=4999), "Returns `true` if `code` is a valid RFC 6455 §7.4.1 / IANA WebSocket close status code on the wire.";
 }
 /// Parses and validates an RFC 6455 §5.5.1 `Close` frame payload (`0` bytes or `2..=125` bytes), returning `Ok(None)` or `Ok(Some((code, reason)))`.
 #[inline]
@@ -1051,7 +1047,7 @@ pub struct Utf8Validator {
 }
 impl Utf8Validator {
     crate::pub_getters! {
-        #[inline(always)] "Creates a fresh incremental UTF-8 validator." => const fn new() -> Self = Self { pending: [0; 4], pending_len: 0 };
+        #[inline(always)] const fn new() -> Self => Self { pending: [0; 4], pending_len: 0 }, "Creates a fresh incremental UTF-8 validator.";
         #[inline(always)] const is_complete(&self) -> bool => self.pending_len == 0, "Returns `true` if no incomplete multi-byte UTF-8 sequence is buffered.";
         #[inline(always)] const finish(&self) -> Result<(), WsFrameError> => if self.pending_len == 0 { Ok(()) } else { Err(WsFrameError::InvalidUtf8) },
             "Finalizes UTF-8 validation at the end of a message, rejecting trailing truncated code points.";
@@ -1169,7 +1165,7 @@ pub struct WsCloseHandshake {
 }
 impl WsCloseHandshake {
     crate::pub_getters! {
-        #[inline(always)] "Creates a new [`WsCloseHandshake`] in [`WsCloseState::Open`]." => const fn new() -> Self = Self { state: WsCloseState::Open, local_code: None, peer_code: None };
+        #[inline(always)] const fn new() -> Self => Self { state: WsCloseState::Open, local_code: None, peer_code: None }, "Creates a new [`WsCloseHandshake`] in [`WsCloseState::Open`].";
         #[inline(always)] const state(&self) -> WsCloseState => self.state, "Returns the current [`WsCloseState`].";
         #[inline(always)] const local_close_code(&self) -> Option<u16> => self.local_code, "Returns the Close status code sent by the local endpoint, if any.";
         #[inline(always)] const peer_close_code(&self) -> Option<u16> => self.peer_code, "Returns the Close status code received from the peer, if any.";
@@ -1318,13 +1314,12 @@ pub struct WsFrameDecoder {
 }
 impl WsFrameDecoder {
     crate::pub_getters! {
-        "Creates a new [`WsFrameDecoder`] from `config`." =>
-            const fn new(config: WsFrameConfig) -> Self = Self {
+        #[inline] const fn new(config: WsFrameConfig) -> Self => Self {
                 config, active: ActiveMessage::None, message_bytes: 0, empty_continuations: 0, text_utf8: Utf8Validator::new(),
                 close_state: CloseState { code_bytes: [0; 2], seen: 0, utf8: Utf8Validator::new() },
                 close_handshake: WsCloseHandshake::new(),
                 close_frame_pending: false,
-            };
+            }, "Creates a new [`WsFrameDecoder`] from `config`.";
         #[inline(always)] const config(&self) -> &WsFrameConfig => &self.config, "Returns the active [`WsFrameConfig`].";
         #[inline(always)] const close_state(&self) -> WsCloseState => self.close_handshake.state(), "Returns the current RFC 6455 connection [`WsCloseState`].";
         #[inline(always)] const close_handshake(&self) -> &WsCloseHandshake => &self.close_handshake, "Returns a shared reference to the connection [`WsCloseHandshake`] state machine.";
@@ -1544,8 +1539,7 @@ crate::doc_struct! {
 }
 impl PerMessageDeflateOffer {
     crate::pub_getters! {
-        "Creates a default `permessage-deflate` client offer with no parameters." =>
-            const fn new() -> Self = Self { server_no_context_takeover: false, client_no_context_takeover: false, server_max_window_bits: None, client_max_window_bits: ClientMaxWindowBits::Unspecified };
+        #[inline] const fn new() -> Self => Self { server_no_context_takeover: false, client_no_context_takeover: false, server_max_window_bits: None, client_max_window_bits: ClientMaxWindowBits::Unspecified }, "Creates a default `permessage-deflate` client offer with no parameters.";
     }
     crate::const_setters! {
         /// Sets the `server_no_context_takeover` offer parameter.
@@ -1661,14 +1655,13 @@ impl Default for PerMessageDeflatePolicy {
 }
 impl PerMessageDeflatePolicy {
     crate::pub_getters! {
-        "Creates a default server policy permitting context takeover and `8..=15` window bits." =>
-            const fn new() -> Self = Self {
+        #[inline] const fn new() -> Self => Self {
                 server_no_context_takeover: false,
                 client_no_context_takeover: false,
                 max_server_window_bits: MAX_WINDOW_BITS,
                 max_client_window_bits: MAX_WINDOW_BITS,
                 min_window_bits: MIN_WINDOW_BITS,
-            };
+            }, "Creates a default server policy permitting context takeover and `8..=15` window bits.";
     }
     crate::const_setters! {
         /// Configures whether the server forces `server_no_context_takeover`.
@@ -1695,32 +1688,27 @@ crate::doc_struct! {
 }
 impl PerMessageDeflateConfig {
     crate::pub_getters! {
-        "Creates a default negotiated `permessage-deflate` config (context takeover allowed, 15-bit windows)." =>
-            const fn new() -> Self = Self { server_no_context_takeover: false, client_no_context_takeover: false, server_max_window_bits: None, client_max_window_bits: None };
+        #[inline] const fn new() -> Self => Self { server_no_context_takeover: false, client_no_context_takeover: false, server_max_window_bits: None, client_max_window_bits: None }, "Creates a default negotiated `permessage-deflate` config (context takeover allowed, 15-bit windows).";
         #[inline(always)] const effective_server_window_bits(&self) -> u8 => match self.server_max_window_bits { Some(b) => b, None => MAX_WINDOW_BITS },
             "Returns the effective server LZ77 window bits (`8..=15`, defaulting to `15`).";
         #[inline(always)] const effective_client_window_bits(&self) -> u8 => match self.client_max_window_bits { Some(b) => b, None => MAX_WINDOW_BITS },
             "Returns the effective client LZ77 window bits (`8..=15`, defaulting to `15`).";
-        "Returns the effective LZ77 window bits (`8..=15`) for outbound compression by `role`." =>
-            const fn effective_sender_window_bits(&self, role: WsRole) -> u8 = match role {
+        #[inline] const fn effective_sender_window_bits(&self, role: WsRole) -> u8 => match role {
                 WsRole::Server => self.effective_server_window_bits(),
                 WsRole::Client => self.effective_client_window_bits(),
-            };
-        "Returns the effective LZ77 window bits (`8..=15`) for inbound decompression by `role`." =>
-            const fn effective_receiver_window_bits(&self, role: WsRole) -> u8 = match role {
+            }, "Returns the effective LZ77 window bits (`8..=15`) for outbound compression by `role`.";
+        #[inline] const fn effective_receiver_window_bits(&self, role: WsRole) -> u8 => match role {
                 WsRole::Server => self.effective_client_window_bits(),
                 WsRole::Client => self.effective_server_window_bits(),
-            };
-        "Returns `true` if the local endpoint with `role` must reset its compressor context after each message." =>
-            const fn no_context_takeover_for_sender(&self, role: WsRole) -> bool = match role {
+            }, "Returns the effective LZ77 window bits (`8..=15`) for inbound decompression by `role`.";
+        #[inline] const fn no_context_takeover_for_sender(&self, role: WsRole) -> bool => match role {
                 WsRole::Server => self.server_no_context_takeover,
                 WsRole::Client => self.client_no_context_takeover,
-            };
-        "Returns `true` if the local endpoint with `role` must reset its decompressor context after each message." =>
-            const fn no_context_takeover_for_receiver(&self, role: WsRole) -> bool = match role {
+            }, "Returns `true` if the local endpoint with `role` must reset its compressor context after each message.";
+        #[inline] const fn no_context_takeover_for_receiver(&self, role: WsRole) -> bool => match role {
                 WsRole::Server => self.client_no_context_takeover,
                 WsRole::Client => self.server_no_context_takeover,
-            };
+            }, "Returns `true` if the local endpoint with `role` must reset its decompressor context after each message.";
     }
     crate::const_setters! {
         /// Sets `server_no_context_takeover`.
@@ -2312,12 +2300,11 @@ crate::doc_struct! {
 crate::impl_default!(WsBackpressureConfig => Self::new());
 impl WsBackpressureConfig {
     crate::pub_getters! {
-        "Creates a balanced default outbound backpressure configuration (`64 KiB` high-water, `32 KiB` low-water, `256 KiB` hard cap)." =>
-            const fn new() -> Self = Self {
+        #[inline] const fn new() -> Self => Self {
                 high_water_mark: DEFAULT_OUTBOUND_HIGH_WATER_MARK,
                 low_water_mark: DEFAULT_OUTBOUND_HIGH_WATER_MARK / 2,
                 max_queued_bytes: DEFAULT_OUTBOUND_HIGH_WATER_MARK * 4,
-            };
+            }, "Creates a balanced default outbound backpressure configuration (`64 KiB` high-water, `32 KiB` low-water, `256 KiB` hard cap).";
     }
     /// Sets the high-water mark in bytes (clamping `low_water_mark` if it exceeds the new high-water mark).
     #[inline]
@@ -2348,8 +2335,7 @@ pub struct WsOutboundBackpressure {
 }
 impl WsOutboundBackpressure {
     crate::pub_getters! {
-        "Creates a new outbound backpressure tracker from `config`." =>
-            const fn new(config: WsBackpressureConfig) -> Self = Self { config, queued_bytes: 0, backpressured: false };
+        #[inline] const fn new(config: WsBackpressureConfig) -> Self => Self { config, queued_bytes: 0, backpressured: false }, "Creates a new outbound backpressure tracker from `config`.";
         #[inline(always)] const config(&self) -> &WsBackpressureConfig => &self.config, "Returns the active [`WsBackpressureConfig`].";
         #[inline(always)] const queued_bytes(&self) -> usize => self.queued_bytes, "Returns the number of outbound bytes currently queued.";
         #[inline(always)] const is_backpressured(&self) -> bool => self.backpressured, "Returns `true` if the outbound queue is currently backpressured.";
@@ -2424,8 +2410,7 @@ crate::doc_struct! {
 crate::impl_default!(WsKeepaliveConfig => Self::new());
 impl WsKeepaliveConfig {
     crate::pub_getters! {
-        "Creates a disabled default keepalive configuration (`idle_ping_interval_ms = 0`, `pong_timeout_ms = 0`)." =>
-            const fn new() -> Self = Self { idle_ping_interval_ms: 0, pong_timeout_ms: 0 };
+        #[inline] const fn new() -> Self => Self { idle_ping_interval_ms: 0, pong_timeout_ms: 0 }, "Creates a disabled default keepalive configuration (`idle_ping_interval_ms = 0`, `pong_timeout_ms = 0`).";
     }
     crate::const_setters! {
         /// Sets the idle Ping interval in monotonic milliseconds (`0` = disabled).
@@ -2445,8 +2430,7 @@ pub struct WsKeepalive {
 }
 impl WsKeepalive {
     crate::pub_getters! {
-        "Creates a new keepalive state machine initialized at monotonic timestamp `now_ms`." =>
-            const fn new(config: WsKeepaliveConfig, now_ms: u64) -> Self = Self { config, last_activity_ms: now_ms, ping_sent_at_ms: None, ping_seq: 0, timed_out: false };
+        #[inline] const fn new(config: WsKeepaliveConfig, now_ms: u64) -> Self => Self { config, last_activity_ms: now_ms, ping_sent_at_ms: None, ping_seq: 0, timed_out: false }, "Creates a new keepalive state machine initialized at monotonic timestamp `now_ms`.";
         #[inline(always)] const config(&self) -> &WsKeepaliveConfig => &self.config, "Returns the active [`WsKeepaliveConfig`].";
         #[inline(always)] const has_pending_ping(&self) -> bool => self.ping_sent_at_ms.is_some(), "Returns `true` if a keepalive Ping is awaiting a Pong reply.";
         #[inline(always)] const is_timed_out(&self) -> bool => self.timed_out, "Returns `true` if a keepalive Pong timeout has fired.";

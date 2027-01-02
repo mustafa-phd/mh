@@ -38,7 +38,7 @@ crate::doc_enum! {
 }
 impl RetryAfter {
     crate::pub_getters! {
-    "Parses an RFC 9110 §10.2.3 `Retry-After` header value (`delay-seconds` or `HTTP-date`)." => fn parse(input: &[u8]) -> Result<Self, CondError> = parse_retry_after(input);
+    #[inline] fn parse(input: &[u8]) -> Result<Self, CondError> => parse_retry_after(input), "Parses an RFC 9110 §10.2.3 `Retry-After` header value (`delay-seconds` or `HTTP-date`).";
     }
     #[doc = "Encodes this `Retry-After` value into `out` without allocation."]
     #[inline]
@@ -56,7 +56,9 @@ impl RetryAfter {
         core::str::from_utf8(sink.into_written()).ok()
     }
 }
-crate::impl_typed_header!(RetryAfter, CondError, RetryAfter, copy);
+crate::impl_typed_headers! {
+    RetryAfter => (crate::TypedHeaderName::Known(crate::KnownHeader::RetryAfter), CondError, crate::SinkOverflow, Self::parse, |s: &Self, o| Self::encode(*s, o));
+}
 impl fmt::Display for RetryAfter {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match *self {
@@ -74,25 +76,17 @@ pub fn parse_retry_after(input: &[u8]) -> Result<RetryAfter, CondError> {
     parse_http_date(b).map(RetryAfter::Date).map_err(|_| CondError::InvalidRetryAfter)
 }
 crate::pub_getters! {
-"Parses an RFC 9110 §5.6.7 HTTP-date (`IMF-fixdate`, `rfc850-date`, or `asctime-date`)." =>
-        fn parse_http_date(input: &[u8]) -> Result<HttpDate, CondError> = HttpDate::_parse_rfc9110(input).map_err(|_| CondError::InvalidDate);
-"Parses a comma-separated list of entity-tags (excluding `*`) into a zero-allocation iterator." => fn parse_etag_list(input: &[u8]) -> EntityTagListIter<'_> = EntityTagListIter { rest: input, done: false };
-"Evaluates RFC 9110 §13.1.1 `If-Match` precondition against `current` (`Ok(true)` = proceed, `Ok(false)` = `412`)." =>
-        fn if_match(header: &[u8], current: Option<&EntityTag<'_>>) -> Result<bool, CondError> = eval_etag_precond(header, current, true);
-"Evaluates RFC 9110 §13.1.2 `If-None-Match` precondition against `current` (`Ok(true)` = proceed, `Ok(false)` = `304`/`412`)." =>
-        fn if_none_match(header: &[u8], current: Option<&EntityTag<'_>>) -> Result<bool, CondError> = eval_etag_precond(header, current, false);
-"Evaluates RFC 9110 §13.1.3 `If-Modified-Since` against `last_modified` (`Ok(true)` = modified / proceed, `Ok(false)` = `304`)." =>
-        fn if_modified_since(header: &[u8], last_modified: HttpDate) -> Result<bool, CondError> = Ok(last_modified > parse_http_date(header)?);
-"Evaluates RFC 9110 §13.1.4 `If-Unmodified-Since` against `last_modified` (`Ok(true)` = unmodified / proceed, `Ok(false)` = `412`)." =>
-        fn if_unmodified_since(header: &[u8], last_modified: HttpDate) -> Result<bool, CondError> = Ok(last_modified <= parse_http_date(header)?);
-"Parses an RFC 9111 §5.1 `Age` delta-seconds header value, clamping overflow to `u32::MAX`." =>
-        fn parse_age(input: &[u8]) -> Result<u32, CondError> = parse_delta_seconds(trim_ows(input)).ok_or(CondError::InvalidAge);
-"Formats an RFC 9111 §5.1 `Age` delta-seconds value into `dst` without allocation." =>
-        fn format_age_into(age: u32, dst: &mut [u8]) -> Option<usize> = crate::range::write_u64_dec(age as u64, dst);
+#[inline] fn parse_http_date(input: &[u8]) -> Result<HttpDate, CondError> => HttpDate::_parse_rfc9110(input).map_err(|_| CondError::InvalidDate), "Parses an RFC 9110 §5.6.7 HTTP-date (`IMF-fixdate`, `rfc850-date`, or `asctime-date`).";
+#[inline] fn parse_etag_list(input: &[u8]) -> EntityTagListIter<'_> => EntityTagListIter { rest: input, done: false }, "Parses a comma-separated list of entity-tags (excluding `*`) into a zero-allocation iterator.";
+#[inline] fn if_match(header: &[u8], current: Option<&EntityTag<'_>>) -> Result<bool, CondError> => eval_etag_precond(header, current, true), "Evaluates RFC 9110 §13.1.1 `If-Match` precondition against `current` (`Ok(true)` = proceed, `Ok(false)` = `412`).";
+#[inline] fn if_none_match(header: &[u8], current: Option<&EntityTag<'_>>) -> Result<bool, CondError> => eval_etag_precond(header, current, false), "Evaluates RFC 9110 §13.1.2 `If-None-Match` precondition against `current` (`Ok(true)` = proceed, `Ok(false)` = `304`/`412`).";
+#[inline] fn if_modified_since(header: &[u8], last_modified: HttpDate) -> Result<bool, CondError> => Ok(last_modified > parse_http_date(header)?), "Evaluates RFC 9110 §13.1.3 `If-Modified-Since` against `last_modified` (`Ok(true)` = modified / proceed, `Ok(false)` = `304`).";
+#[inline] fn if_unmodified_since(header: &[u8], last_modified: HttpDate) -> Result<bool, CondError> => Ok(last_modified <= parse_http_date(header)?), "Evaluates RFC 9110 §13.1.4 `If-Unmodified-Since` against `last_modified` (`Ok(true)` = unmodified / proceed, `Ok(false)` = `412`).";
+#[inline] fn parse_age(input: &[u8]) -> Result<u32, CondError> => parse_delta_seconds(trim_ows(input)).ok_or(CondError::InvalidAge), "Parses an RFC 9111 §5.1 `Age` delta-seconds header value, clamping overflow to `u32::MAX`.";
+#[inline] fn format_age_into(age: u32, dst: &mut [u8]) -> Option<usize> => crate::range::write_u64_dec(age as u64, dst), "Formats an RFC 9111 §5.1 `Age` delta-seconds value into `dst` without allocation.";
 }
 crate::pub_getters! {
-    "Encodes an RFC 9111 §5.1 `Age` delta-seconds value into `out` without allocation." =>
-        fn encode_age[S: crate::ByteSink + ?Sized](age: u32, out: &mut S) -> Result<usize, crate::SinkOverflow>  = crate::range::write_u64_dec_sink(age as u64, out);
+    #[inline] fn encode_age[S: crate::ByteSink + ?Sized](age: u32, out: &mut S) -> Result<usize, crate::SinkOverflow> => crate::range::write_u64_dec_sink(age as u64, out), "Encodes an RFC 9111 §5.1 `Age` delta-seconds value into `out` without allocation.";
 }
 #[doc = "Parses a single RFC 9110 §8.8.3 `ETag` header value."]
 #[inline]
@@ -112,11 +106,10 @@ crate::doc_struct! {
 }
 impl<'a> EntityTag<'a> {
     crate::pub_getters! {
-        "Parses a single `ETag` value (trimmed of OWS)." => fn parse(input: &'a [u8]) -> Result<Self, CondError> = parse_etag(input);
+        #[inline] fn parse(input: &'a [u8]) -> Result<Self, CondError> => parse_etag(input), "Parses a single `ETag` value (trimmed of OWS).";
         #[inline(always)] strong_eq(&self, other: &Self) -> bool => !self.weak && !other.weak && self.tag == other.tag, "RFC 9110 §8.8.3.2 strong comparison: both tags must be strong and byte-equal.";
         #[inline(always)] weak_eq(&self, other: &Self) -> bool => self.tag == other.tag, "RFC 9110 §8.8.3.2 weak comparison: opaque-tags are byte-equal regardless of weakness.";
-        "Encodes this `ETag` (`\"tag\"` or `W/\"tag\"`) into `dst` without allocation, returning `None` if `dst` is too small or `self.tag` contains invalid `etagc` bytes." =>
-            format_into(&self, dst: &mut [u8]) -> Option<usize> = self.encode(&mut crate::SliceSink::new(dst)).ok();
+        #[inline] format_into(&self, dst: &mut [u8]) -> Option<usize> => self.encode(&mut crate::SliceSink::new(dst)).ok(), "Encodes this `ETag` (`\"tag\"` or `W/\"tag\"`) into `dst` without allocation, returning `None` if `dst` is too small or `self.tag` contains invalid `etagc` bytes.";
     }
     crate::impl_encode_dyn! {
         "Encodes this `ETag` into `out` without allocation." => (&self, out) -> Result<usize, crate::SinkOverflow> {
@@ -127,7 +120,9 @@ impl<'a> EntityTag<'a> {
         }
     }
 }
-crate::impl_typed_header!(EntityTag<'a>, CondError, ETag);
+crate::impl_typed_headers! {
+    EntityTag<'a> => (crate::TypedHeaderName::Known(crate::KnownHeader::ETag), CondError, crate::SinkOverflow, Self::parse, Self::encode);
+}
 impl fmt::Display for EntityTag<'_> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         crate::bail_if!(find_etag_stop(self.tag, 0).is_some(), fmt::Error);
@@ -270,12 +265,10 @@ crate::doc_enum! {
 crate::def_token_list_iter!("Zero-allocation iterator over header field-names in a [`Vary`] header value.", VaryIter);
 impl<'a> Vary<'a> {
     crate::pub_getters! {
-        "Parses an RFC 9110 §12.5.5 `Vary` header value." => fn parse(input: &'a [u8]) -> Result<Self, CondError> = parse_vary(input);
+        #[inline] fn parse(input: &'a [u8]) -> Result<Self, CondError> => parse_vary(input), "Parses an RFC 9110 §12.5.5 `Vary` header value.";
         #[inline(always)] const is_any(&self) -> bool => matches!(*self, Self::Any), "Returns `true` if `Vary` contains `*`.";
-        "Returns `true` if `self` is [`Vary::Any`] or lists `header_name` (ASCII case-insensitive)." =>
-            fn contains(&self, header_name: &[u8]) -> bool = self.is_any() || self.iter().any(|f| eq_ascii_ci(f, header_name));
-        "Formats this `Vary` header value into `dst` without allocation, returning `None` if `dst` is too small." =>
-            format_into(&self, dst: &mut [u8]) -> Option<usize> = self.encode(&mut crate::SliceSink::new(dst)).ok();
+        #[inline] fn contains(&self, header_name: &[u8]) -> bool => self.is_any() || self.iter().any(|f| eq_ascii_ci(f, header_name)), "Returns `true` if `self` is [`Vary::Any`] or lists `header_name` (ASCII case-insensitive).";
+        #[inline] format_into(&self, dst: &mut [u8]) -> Option<usize> => self.encode(&mut crate::SliceSink::new(dst)).ok(), "Formats this `Vary` header value into `dst` without allocation, returning `None` if `dst` is too small.";
         #[inline(always)] const fn iter(&self) -> VaryIter<'a> =>
             VaryIter(crate::TokenListIter::new(match *self { Self::Any => b"", Self::Fields(b) => b })), "Returns a zero-allocation iterator over listed field-names (empty for [`Vary::Any`]).";
     }
@@ -291,7 +284,9 @@ impl<'a> Vary<'a> {
         }
     }
 }
-crate::impl_typed_header!(Vary<'a>, CondError, Vary);
+crate::impl_typed_headers! {
+    Vary<'a> => (crate::TypedHeaderName::Known(crate::KnownHeader::Vary), CondError, crate::SinkOverflow, Self::parse, Self::encode);
+}
 impl fmt::Display for Vary<'_> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match *self {
@@ -348,26 +343,17 @@ fn parse_cc_quoted(input: &[u8], i: usize) -> Result<(&[u8], usize), CondError> 
     let end = scan_quoted_end(input, i).ok_or(CondError::InvalidCacheControl)?;
     Ok((&input[i..end], end + 1))
 }
-macro_rules! cc_flag_fns {
-    ($($doc:literal, $fn:ident / $with:ident => $bit:ident = $val:expr),* $(,)?) => {
-        $(const $bit: u16 = $val;)*
-        impl CacheControl {
-            $(
-                #[doc = $doc]
-                #[inline(always)]
-                pub const fn $fn(self) -> bool {
-                    (self.flags & $bit) != 0
-                }
-                #[doc = "Consuming builder setter for the corresponding `Cache-Control` flag directive."]
-                #[inline(always)]
-                pub const fn $with(mut self, value: bool) -> Self {
-                    if value { self.flags |= $bit; } else { self.flags &= !$bit; }
-                    self
-                }
-            )*
-        }
-    };
-}
+const CC_PUBLIC: u16 = 1 << 0;
+const CC_PRIVATE: u16 = 1 << 1;
+const CC_NO_CACHE: u16 = 1 << 2;
+const CC_NO_STORE: u16 = 1 << 3;
+const CC_NO_TRANSFORM: u16 = 1 << 4;
+const CC_ONLY_IF_CACHED: u16 = 1 << 5;
+const CC_MUST_REVALIDATE: u16 = 1 << 6;
+const CC_PROXY_REVALIDATE: u16 = 1 << 7;
+const CC_IMMUTABLE: u16 = 1 << 8;
+const CC_MUST_UNDERSTAND: u16 = 1 << 9;
+const CC_MAX_STALE: u16 = 1 << 10;
 impl CacheControl {
     #[inline(always)]
     pub(crate) const fn raw_flags(self) -> u16 {
@@ -378,9 +364,8 @@ impl CacheControl {
         Self { flags, max_age, s_maxage, max_stale, min_fresh, stale_while_revalidate, stale_if_error }
     }
     crate::pub_getters! {
-        "Parses an RFC 9111 §5.2 `Cache-Control` header value." => fn parse(input: &[u8]) -> Result<Self, CondError> = parse_cache_control(input);
-        "Formats these `Cache-Control` directives into `dst` without allocation, returning `None` if `dst` is too small." =>
-            format_into(&self, dst: &mut [u8]) -> Option<usize> = self.encode(&mut crate::SliceSink::new(dst)).ok();
+        #[inline] fn parse(input: &[u8]) -> Result<Self, CondError> => parse_cache_control(input), "Parses an RFC 9111 §5.2 `Cache-Control` header value.";
+        #[inline] format_into(&self, dst: &mut [u8]) -> Option<usize> => self.encode(&mut crate::SliceSink::new(dst)).ok(), "Formats these `Cache-Control` directives into `dst` without allocation, returning `None` if `dst` is too small.";
         #[inline] fn remaining_ttl(&self, is_shared: bool, date: Option<HttpDate>, expires: Option<HttpDate>, current_age: u32) -> Option<u64> =>
             self.freshness_lifetime(is_shared, date, expires).map(|lt| lt.saturating_sub(current_age as u64)), "Calculates remaining fresh TTL in seconds (`freshness_lifetime.saturating_sub(current_age)`).";
     }
@@ -449,31 +434,44 @@ impl CacheControl {
         }
     }
 }
-cc_flag_fns!(
-    "Returns `true` if `public` was present.",
-    public / with_public => CC_PUBLIC = 1 << 0,
-    "Returns `true` if `private` was present.",
-    private / with_private => CC_PRIVATE = 1 << 1,
-    "Returns `true` if `no-cache` was present.",
-    no_cache / with_no_cache => CC_NO_CACHE = 1 << 2,
-    "Returns `true` if `no-store` was present.",
-    no_store / with_no_store => CC_NO_STORE = 1 << 3,
-    "Returns `true` if `no-transform` was present.",
-    no_transform / with_no_transform => CC_NO_TRANSFORM = 1 << 4,
-    "Returns `true` if `only-if-cached` was present.",
-    only_if_cached / with_only_if_cached => CC_ONLY_IF_CACHED = 1 << 5,
-    "Returns `true` if `must-revalidate` was present.",
-    must_revalidate / with_must_revalidate => CC_MUST_REVALIDATE = 1 << 6,
-    "Returns `true` if `proxy-revalidate` was present.",
-    proxy_revalidate / with_proxy_revalidate => CC_PROXY_REVALIDATE = 1 << 7,
-    "Returns `true` if `immutable` was present.",
-    immutable / with_immutable => CC_IMMUTABLE = 1 << 8,
-    "Returns `true` if `must-understand` was present.",
-    must_understand / with_must_understand => CC_MUST_UNDERSTAND = 1 << 9,
-    "Returns `true` if `max-stale` (with or without a delta-seconds value) was present.",
-    has_max_stale / with_has_max_stale => CC_MAX_STALE = 1 << 10,
-);
-crate::impl_typed_header!(CacheControl, CondError, CacheControl);
+impl CacheControl {
+    #[inline(always)]
+    const fn with_flag(mut self, bit: u16, value: bool) -> Self {
+        if value {
+            self.flags |= bit;
+        } else {
+            self.flags &= !bit;
+        }
+        self
+    }
+    crate::pub_getters! {
+        #[inline(always)] const public(self) -> bool => (self.flags & CC_PUBLIC) != 0, "Returns `true` if `public` was present.";
+        #[inline(always)] const with_public(self, value: bool) -> Self => self.with_flag(CC_PUBLIC, value), "Consuming builder setter for the corresponding `Cache-Control` flag directive.";
+        #[inline(always)] const private(self) -> bool => (self.flags & CC_PRIVATE) != 0, "Returns `true` if `private` was present.";
+        #[inline(always)] const with_private(self, value: bool) -> Self => self.with_flag(CC_PRIVATE, value), "Consuming builder setter for the corresponding `Cache-Control` flag directive.";
+        #[inline(always)] const no_cache(self) -> bool => (self.flags & CC_NO_CACHE) != 0, "Returns `true` if `no-cache` was present.";
+        #[inline(always)] const with_no_cache(self, value: bool) -> Self => self.with_flag(CC_NO_CACHE, value), "Consuming builder setter for the corresponding `Cache-Control` flag directive.";
+        #[inline(always)] const no_store(self) -> bool => (self.flags & CC_NO_STORE) != 0, "Returns `true` if `no-store` was present.";
+        #[inline(always)] const with_no_store(self, value: bool) -> Self => self.with_flag(CC_NO_STORE, value), "Consuming builder setter for the corresponding `Cache-Control` flag directive.";
+        #[inline(always)] const no_transform(self) -> bool => (self.flags & CC_NO_TRANSFORM) != 0, "Returns `true` if `no-transform` was present.";
+        #[inline(always)] const with_no_transform(self, value: bool) -> Self => self.with_flag(CC_NO_TRANSFORM, value), "Consuming builder setter for the corresponding `Cache-Control` flag directive.";
+        #[inline(always)] const only_if_cached(self) -> bool => (self.flags & CC_ONLY_IF_CACHED) != 0, "Returns `true` if `only-if-cached` was present.";
+        #[inline(always)] const with_only_if_cached(self, value: bool) -> Self => self.with_flag(CC_ONLY_IF_CACHED, value), "Consuming builder setter for the corresponding `Cache-Control` flag directive.";
+        #[inline(always)] const must_revalidate(self) -> bool => (self.flags & CC_MUST_REVALIDATE) != 0, "Returns `true` if `must-revalidate` was present.";
+        #[inline(always)] const with_must_revalidate(self, value: bool) -> Self => self.with_flag(CC_MUST_REVALIDATE, value), "Consuming builder setter for the corresponding `Cache-Control` flag directive.";
+        #[inline(always)] const proxy_revalidate(self) -> bool => (self.flags & CC_PROXY_REVALIDATE) != 0, "Returns `true` if `proxy-revalidate` was present.";
+        #[inline(always)] const with_proxy_revalidate(self, value: bool) -> Self => self.with_flag(CC_PROXY_REVALIDATE, value), "Consuming builder setter for the corresponding `Cache-Control` flag directive.";
+        #[inline(always)] const immutable(self) -> bool => (self.flags & CC_IMMUTABLE) != 0, "Returns `true` if `immutable` was present.";
+        #[inline(always)] const with_immutable(self, value: bool) -> Self => self.with_flag(CC_IMMUTABLE, value), "Consuming builder setter for the corresponding `Cache-Control` flag directive.";
+        #[inline(always)] const must_understand(self) -> bool => (self.flags & CC_MUST_UNDERSTAND) != 0, "Returns `true` if `must-understand` was present.";
+        #[inline(always)] const with_must_understand(self, value: bool) -> Self => self.with_flag(CC_MUST_UNDERSTAND, value), "Consuming builder setter for the corresponding `Cache-Control` flag directive.";
+        #[inline(always)] const has_max_stale(self) -> bool => (self.flags & CC_MAX_STALE) != 0, "Returns `true` if `max-stale` (with or without a delta-seconds value) was present.";
+        #[inline(always)] const with_has_max_stale(self, value: bool) -> Self => self.with_flag(CC_MAX_STALE, value), "Consuming builder setter for the corresponding `Cache-Control` flag directive.";
+    }
+}
+crate::impl_typed_headers! {
+    CacheControl => (crate::TypedHeaderName::Known(crate::KnownHeader::CacheControl), CondError, crate::SinkOverflow, Self::parse, Self::encode);
+}
 impl<'a> crate::CombinableTypedHeader<'a> for CacheControl {
     #[inline]
     fn combine_value(&mut self, value: &'a [u8]) -> Result<(), Self::DecodeError> {

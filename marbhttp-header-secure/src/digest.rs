@@ -146,9 +146,11 @@ impl<'a> Iterator for WantDigestIter<'a> {
 impl core::iter::FusedIterator for WantDigestIter<'_> {}
 #[cold]
 #[inline(never)]
-fn validate_dict_with<const STRICT: bool>(input: &[u8], check: fn(BareItem<'_>) -> bool, strict_ok: fn(&[u8], BareItem<'_>) -> bool, err: DigestError) -> Result<(), DigestError> {
-    let (mut count, mut deprecated) = (0usize, false);
-    for member in sfv::parse_dict(input) {
+fn validate_dict_with<const STRICT: bool>(
+    input: &[u8], start_off: usize, init_count: usize, init_deprecated: bool, check: fn(BareItem<'_>) -> bool, strict_ok: fn(&[u8], BareItem<'_>) -> bool, err: DigestError,
+) -> Result<(), DigestError> {
+    let (mut count, mut deprecated) = (init_count, init_deprecated);
+    for member in sfv::parse_dict(&input[start_off..]) {
         let (key, val) = member?;
         match val {
             ListMember::Item(item) if check(item.bare) => {
@@ -178,46 +180,56 @@ fn encode_digest_list_dyn<T>(items: &[T], est: impl Fn(&T) -> usize, emit: impl 
     write_atomic(out, |s| write_separated(s, items, b", ", emit))
 }
 #[inline]
-fn validate_dict_fast<const STRICT: bool>(input: &[u8], parse_val: impl Fn(&[u8], usize, usize) -> Option<(usize, bool)>) -> Option<Result<(), DigestError>> {
+fn validate_dict_fast<const STRICT: bool>(input: &[u8], parse_val: impl Fn(&[u8], usize, usize) -> Option<(usize, bool)>) -> Result<Result<(), DigestError>, (usize, usize, bool)> {
     let (len, mut i) = (input.len(), 0usize);
     while i < len && input[i] == b' ' {
         i += 1;
     }
-    crate::ret_if!(i >= len, None);
-    let mut deprecated = false;
+    crate::ret_if!(i >= len, Err((0, 0, false)));
+    let (mut count, mut deprecated) = (0usize, false);
     loop {
-        let eq = scan_sfv_key_eq(input, i)?;
-        let (next_i, check_dep) = parse_val(input, i, eq)?;
-        if STRICT && !deprecated && check_dep && is_deprecated_algorithm(&input[i..eq]) {
-            deprecated = true;
-        }
+        let member_start = i;
+        let Some(eq) = scan_sfv_key_eq(input, i) else {
+            return Err((member_start, count, deprecated));
+        };
+        let Some((next_i, check_dep)) = parse_val(input, i, eq) else {
+            return Err((member_start, count, deprecated));
+        };
+        let member_dep = STRICT && !deprecated && check_dep && is_deprecated_algorithm(&input[i..eq]);
         i = next_i;
-        crate::ret_if!(i == len, Some(if deprecated { Err(DigestError::DeprecatedAlgorithm) } else { Ok(()) }));
+        if i == len {
+            return Ok(if deprecated || member_dep { Err(DigestError::DeprecatedAlgorithm) } else { Ok(()) });
+        }
         if input[i] != b',' {
             while i < len && input[i] == b' ' {
                 i += 1;
             }
-            return (i == len).then_some(if deprecated { Err(DigestError::DeprecatedAlgorithm) } else { Ok(()) });
+            if i == len {
+                return Ok(if deprecated || member_dep { Err(DigestError::DeprecatedAlgorithm) } else { Ok(()) });
+            }
+            return Err((member_start, count, deprecated));
         }
+        count += 1;
+        deprecated |= member_dep;
         i = skip_ows(input, i + 1);
-        crate::ret_if!(i >= len, None);
+        crate::ret_if!(i >= len, Err((member_start, count - 1, deprecated)));
     }
 }
 #[inline]
 fn validate_digest_dict<const STRICT: bool>(input: &[u8]) -> Result<(), DigestError> {
-    if let Some(res) = validate_dict_fast::<STRICT>(input, |s, _, eq| {
+    match validate_dict_fast::<STRICT>(input, |s, _, eq| {
         (s.get(eq + 1) == Some(&b':')).then_some(())?;
         let vstart = eq + 2;
         let vend = _swar::find_byte_from_swar(s, vstart, b':')?;
         base64::is_valid_standard(&s[vstart..vend], true).then_some((vend + 1, true))
     }) {
-        return res;
+        Ok(res) => res,
+        Err((start, count, dep)) => validate_dict_with::<STRICT>(input, start, count, dep, |b| matches!(b, BareItem::ByteSequence(_)), |k, _| !is_deprecated_algorithm(k), DigestError::InvalidDigestValue),
     }
-    validate_dict_with::<STRICT>(input, |b| matches!(b, BareItem::ByteSequence(_)), |k, _| !is_deprecated_algorithm(k), DigestError::InvalidDigestValue)
 }
 #[inline]
 fn validate_want_digest_dict<const STRICT: bool>(input: &[u8]) -> Result<(), DigestError> {
-    if let Some(res) = validate_dict_fast::<STRICT>(input, |s, _, eq| {
+    match validate_dict_fast::<STRICT>(input, |s, _, eq| {
         let p = eq + 1;
         let &d0 = s.get(p)?;
         d0.is_ascii_digit().then_some(())?;
@@ -229,9 +241,17 @@ fn validate_want_digest_dict<const STRICT: bool>(input: &[u8]) -> Result<(), Dig
         }
         Some((next, !is_zero))
     }) {
-        return res;
+        Ok(res) => res,
+        Err((start, count, dep)) => validate_dict_with::<STRICT>(
+            input,
+            start,
+            count,
+            dep,
+            |b| matches!(b, BareItem::Integer(w) if (0..=10).contains(&w)),
+            |k, b| matches!(b, BareItem::Integer(0)) || !is_deprecated_algorithm(k),
+            DigestError::InvalidPreference,
+        ),
     }
-    validate_dict_with::<STRICT>(input, |b| matches!(b, BareItem::Integer(w) if (0..=10).contains(&w)), |k, b| matches!(b, BareItem::Integer(0)) || !is_deprecated_algorithm(k), DigestError::InvalidPreference)
 }
 macro_rules! def_digest_dict_header {
     ($(#[$m:meta])* pub struct $ty:ident ($hdr_name:literal, $validate:ident, $iter:ident, $val_ty:ty, $field:ident);) => {
@@ -342,10 +362,8 @@ fn encode_digests_dyn(entries: &[DigestEntry<'_>], out: &mut dyn ByteSink) -> Re
     )
 }
 crate::pub_getters! {
-    "Transactionally encodes a non-empty slice of [`DigestEntry`] items as an RFC 9530 SFV dictionary into `out`." =>
-        fn encode_digests[S: crate::ByteSink + ?Sized](entries: &[DigestEntry<'_>], out: &mut S) -> Result<usize, DigestError>  = encode_digests_dyn(entries, &mut crate::sink::DynSinkRef(out));
-    "Transactionally encodes a non-empty slice of [`DigestPreference`] items (`0..=10`) as an RFC 9530 SFV dictionary into `out`." =>
-        fn encode_want_digests[S: crate::ByteSink + ?Sized](prefs: &[DigestPreference<'_>], out: &mut S) -> Result<usize, DigestError>  = encode_want_digests_dyn(prefs, &mut crate::sink::DynSinkRef(out));
+    #[inline] fn encode_digests[S: crate::ByteSink + ?Sized](entries: &[DigestEntry<'_>], out: &mut S) -> Result<usize, DigestError> => encode_digests_dyn(entries, &mut crate::sink::DynSinkRef(out)), "Transactionally encodes a non-empty slice of [`DigestEntry`] items as an RFC 9530 SFV dictionary into `out`.";
+    #[inline] fn encode_want_digests[S: crate::ByteSink + ?Sized](prefs: &[DigestPreference<'_>], out: &mut S) -> Result<usize, DigestError> => encode_want_digests_dyn(prefs, &mut crate::sink::DynSinkRef(out)), "Transactionally encodes a non-empty slice of [`DigestPreference`] items (`0..=10`) as an RFC 9530 SFV dictionary into `out`.";
 }
 #[inline(never)]
 fn encode_want_digests_dyn(prefs: &[DigestPreference<'_>], out: &mut dyn ByteSink) -> Result<usize, DigestError> {

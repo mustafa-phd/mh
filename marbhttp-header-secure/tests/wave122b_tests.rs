@@ -963,7 +963,7 @@ mod wave122b_extensions_nostd {
         // DictionaryMatchPolicy: regex group rejection, escaped '(' ok, dot-segments, relative, query-only, full URI default port, type & dest filters
         let pol = DictionaryMatchPolicy::new();
         assert!(!pol.matches_url_pattern(b"/app/([0-9]+).js", b"/app/123.js"));
-        assert!(pol.matches_url_pattern(b"/app/\\(v1\\)/*.js", b"/app/\\(v1\\)/main.js"));
+        assert!(pol.matches_url_pattern(b"/app/\\(v1\\)/*.js", b"/app/(v1)/main.js"));
 
         let rel = UseAsDictionary::parse(b"match=\"../js/*.js\"").unwrap();
         assert!(pol.matches_request(&rel, b"https://example.com/assets/dict/d.bin", b"https://example.com/assets/js/app.js", None));
@@ -1339,10 +1339,11 @@ mod wave122b_alloc_proto {
         assert_eq!(p4, ConnectUdpTarget { host: "192.0.2.1".into(), port: 443 });
         assert!(p4.ip().is_some());
 
-        let exp6 = expand_connect_udp_template(tpl, "[2001:db8::1]", 53).unwrap();
+        let exp6 = expand_connect_udp_template(tpl, "2001:db8::1", 53).unwrap();
         let p6 = parse_connect_udp_template(tpl, &exp6).unwrap();
         assert_eq!(p6, ConnectUdpTarget { host: "2001:db8::1".into(), port: 53 });
         assert!(p6.ip().is_some());
+        assert_eq!(expand_connect_udp_template(tpl, "[2001:db8::1]", 53), Err(MasqueTemplateError::InvalidTemplate));
 
         let rev_tpl = "/udp/{target_port}/{target_host}";
         let exp_dns = expand_connect_udp_template(rev_tpl, "dns.example.com", 853).unwrap();

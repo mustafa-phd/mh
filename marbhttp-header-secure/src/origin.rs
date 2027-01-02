@@ -110,6 +110,5 @@ fn encode_payload_dyn(origins: &[&[u8]], out: &mut dyn ByteSink) -> Result<usize
     )
 }
 crate::pub_getters! {
-    "Transactionally appends the length-prefixed `ORIGIN` payload into `out`, returning bytes written." =>
-        fn encode_payload_into[S: crate::ByteSink + ?Sized](origins: &[&[u8]], out: &mut S) -> Result<usize, OriginEncodeError>  = encode_payload_dyn(origins, &mut crate::sink::DynSinkRef(out));
+    #[inline] fn encode_payload_into[S: crate::ByteSink + ?Sized](origins: &[&[u8]], out: &mut S) -> Result<usize, OriginEncodeError> => encode_payload_dyn(origins, &mut crate::sink::DynSinkRef(out)), "Transactionally appends the length-prefixed `ORIGIN` payload into `out`, returning bytes written.";
 }

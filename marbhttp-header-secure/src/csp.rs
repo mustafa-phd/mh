@@ -368,7 +368,7 @@ crate::doc_struct! {
 }
 impl<'a> CspDirectiveEntry<'a> {
     crate::pub_getters! {
-        "Returns a zero-copy fused iterator over ASCII-whitespace-delimited source tokens in `self.value`." => const sources(&self) -> CspSourceIter<'a> = CspSourceIter { rest: self.value };
+        #[inline] const sources(&self) -> CspSourceIter<'a> => CspSourceIter { rest: self.value }, "Returns a zero-copy fused iterator over ASCII-whitespace-delimited source tokens in `self.value`.";
     }
 }
 /// Zero-copy fused iterator over whitespace-delimited source expressions in a CSP directive value.
@@ -508,9 +508,9 @@ macro_rules! def_csp_header {
             crate::pub_getters! {
                 #[inline(always)] const as_bytes(&self) -> &'a [u8] => self.raw, "Returns the validated raw wire bytes of this CSP header value.";
                 #[inline(always)] const policies(&self) -> CspPolicyIter<'a> => CspPolicyIter { rest: self.raw }, "Returns a zero-copy fused iterator over comma-separated serialized policies.";
-                "Returns a zero-copy fused iterator over directives in the first serialized policy." => directives(&self) -> CspDirectiveIter<'a> = self.first_policy().directives();
-                "Looks up a standard directive in the first policy (W3C CSP Level 3 first-directive-wins)." => get(&self, directive: CspDirective) -> Option<CspDirectiveEntry<'a>> = self.first_policy().get(directive);
-                "Looks up a directive by ASCII case-insensitive name in the first policy (first-directive-wins)." => get_name(&self, name: &[u8]) -> Option<CspDirectiveEntry<'a>> = self.first_policy().get_name(name);
+                #[inline] directives(&self) -> CspDirectiveIter<'a> => self.first_policy().directives(), "Returns a zero-copy fused iterator over directives in the first serialized policy.";
+                #[inline] get(&self, directive: CspDirective) -> Option<CspDirectiveEntry<'a>> => self.first_policy().get(directive), "Looks up a standard directive in the first policy (W3C CSP Level 3 first-directive-wins).";
+                #[inline] get_name(&self, name: &[u8]) -> Option<CspDirectiveEntry<'a>> => self.first_policy().get_name(name), "Looks up a directive by ASCII case-insensitive name in the first policy (first-directive-wins).";
             }
             /// Returns the first serialized policy in this header value.
             #[inline]
@@ -621,17 +621,11 @@ impl<'s, S: ByteSink + ?Sized> CspBuilder<'s, S> {
         self.write_directive(name, sources, None)
     }
     crate::pub_getters! {
-        "Returns the number of bytes written by this builder so far." => bytes_written(&self) -> usize = self.out.len().saturating_sub(self.start_len);
-        "Appends a standard directive with `sources` followed by a validated `'nonce-<nonce>'` source." =>
-            directive_nonce(&mut self, directive: CspDirective, sources: &[CspSource<'_>], nonce: &[u8]) -> Result<&mut Self, CspError> =
-                self.write_directive(directive.as_bytes(), sources, Some(CspSource::Nonce(nonce)));
-        "Appends a standard directive with one or more validated [`CspSource`] expressions." =>
-            directive(&mut self, directive: CspDirective, sources: &[CspSource<'_>]) -> Result<&mut Self, CspError> = self.write_directive(directive.as_bytes(), sources, None);
-        "Appends a valueless standard directive (e.g. [`CspDirective::UpgradeInsecureRequests`])." =>
-            flag(&mut self, directive: CspDirective) -> Result<&mut Self, CspError> = self.write_directive(directive.as_bytes(), &[], None);
-        "Appends a standard directive with `sources` followed by a validated hash source (`'sha256-...'`, `'sha384-...'`, or `'sha512-...'`)." =>
-            directive_hash(&mut self, directive: CspDirective, sources: &[CspSource<'_>], alg: CspHashAlgorithm, digest_b64: &[u8]) -> Result<&mut Self, CspError> =
-                self.write_directive(directive.as_bytes(), sources, Some(CspSource::Hash(alg, digest_b64)));
+        #[inline] bytes_written(&self) -> usize => self.out.len().saturating_sub(self.start_len), "Returns the number of bytes written by this builder so far.";
+        #[inline] directive_nonce(&mut self, directive: CspDirective, sources: &[CspSource<'_>], nonce: &[u8]) -> Result<&mut Self, CspError> => self.write_directive(directive.as_bytes(), sources, Some(CspSource::Nonce(nonce))), "Appends a standard directive with `sources` followed by a validated `'nonce-<nonce>'` source.";
+        #[inline] directive(&mut self, directive: CspDirective, sources: &[CspSource<'_>]) -> Result<&mut Self, CspError> => self.write_directive(directive.as_bytes(), sources, None), "Appends a standard directive with one or more validated [`CspSource`] expressions.";
+        #[inline] flag(&mut self, directive: CspDirective) -> Result<&mut Self, CspError> => self.write_directive(directive.as_bytes(), &[], None), "Appends a valueless standard directive (e.g. [`CspDirective::UpgradeInsecureRequests`]).";
+        #[inline] directive_hash(&mut self, directive: CspDirective, sources: &[CspSource<'_>], alg: CspHashAlgorithm, digest_b64: &[u8]) -> Result<&mut Self, CspError> => self.write_directive(directive.as_bytes(), sources, Some(CspSource::Hash(alg, digest_b64))), "Appends a standard directive with `sources` followed by a validated hash source (`'sha256-...'`, `'sha384-...'`, or `'sha512-...'`).";
     }
     #[inline(always)]
     fn write_directive(&mut self, name: &[u8], sources: &[CspSource<'_>], extra: Option<CspSource<'_>>) -> Result<&mut Self, CspError> {
@@ -665,6 +659,5 @@ pub const DEFAULT_STRICT_POLICY: &[u8] = concat!(
 )
 .as_bytes();
 crate::pub_getters! {
-    "Transactionally writes the `helmet`-compatible strict default CSP baseline policy into `out`." =>
-        fn encode_default_policy[S: crate::ByteSink + ?Sized](out: &mut S) -> Result<usize, CspError>  = crate::sink::write_atomic_slice(out, DEFAULT_STRICT_POLICY);
+    #[inline] fn encode_default_policy[S: crate::ByteSink + ?Sized](out: &mut S) -> Result<usize, CspError> => crate::sink::write_atomic_slice(out, DEFAULT_STRICT_POLICY), "Transactionally writes the `helmet`-compatible strict default CSP baseline policy into `out`.";
 }

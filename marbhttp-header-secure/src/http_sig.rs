@@ -347,7 +347,7 @@ impl<'a> ComponentId<'a> {
             "Creates a `@query-param;name=\"...\"` [`ComponentId`].";
         #[inline(always)] const fn derived(kind: DerivedComponent) -> Self => Self::field(kind.as_bytes()), "Creates a derived [`ComponentId`] from a [`DerivedComponent`].";
         #[inline(always)] const is_derived(&self) -> bool => !self.name.is_empty() && self.name[0] == b'@', "Returns `true` if this component is an `@`-prefixed derived component.";
-        "Classifies this component as a standard [`DerivedComponent`], if applicable." => derived_kind(&self) -> Option<DerivedComponent> = DerivedComponent::from_bytes(self.name);
+        #[inline] derived_kind(&self) -> Option<DerivedComponent> => DerivedComponent::from_bytes(self.name), "Classifies this component as a standard [`DerivedComponent`], if applicable.";
     }
     dirty_setters! {
         /// Sets `;sf`.
@@ -497,8 +497,7 @@ impl<'a> SignatureParams<'a> {
         #[inline(always)] const fn new() -> Self =>
             Self { created: None, expires: None, nonce: None, alg: None, keyid: None, tag: None, raw_params: None, orig_hash: 0, raw_dirty: false },
             "Creates an empty [`SignatureParams`].";
-        "Validates `;alg=\"...\"` (if present) against the RFC 9421 §6.2 HTTP Signature Algorithms registry." =>
-            validate_alg(&self) -> Result<Option<SignatureAlgorithm>, HttpSigError> = self.alg.map(|a| SignatureAlgorithm::from_bytes(a).ok_or(HttpSigError::InvalidParam)).transpose();
+        #[inline] validate_alg(&self) -> Result<Option<SignatureAlgorithm>, HttpSigError> => self.alg.map(|a| SignatureAlgorithm::from_bytes(a).ok_or(HttpSigError::InvalidParam)).transpose(), "Validates `;alg=\"...\"` (if present) against the RFC 9421 §6.2 HTTP Signature Algorithms registry.";
     }
     /// Returns the original parsed RFC 9651 [`sfv::Params`] (preserving parameter order and any extension parameters), if parsed from wire bytes and not subsequently mutated.
     #[inline]
@@ -606,7 +605,7 @@ fn write_parsed_comp_id(item: sfv::Item<'_>, s: &mut dyn ByteSink) -> Result<(),
 impl<'a> SignatureInputEntry<'a> {
     crate::pub_getters! {
         #[inline(always)] const components(&self) -> ComponentIter<'a> => ComponentIter { inner: self.list.iter() }, "Returns a zero-copy iterator over all covered [`ComponentId`] entries.";
-        "Validates this entry's `;alg` parameter (if present) against RFC 9421 §6.2 registered algorithms." => validate_alg(&self) -> Result<Option<SignatureAlgorithm>, HttpSigError> = self.params.validate_alg();
+        #[inline] validate_alg(&self) -> Result<Option<SignatureAlgorithm>, HttpSigError> => self.params.validate_alg(), "Validates this entry's `;alg` parameter (if present) against RFC 9421 §6.2 registered algorithms.";
         #[inline(always)] const fn inner_list(&self) -> InnerList<'a> =>
             self.list, "Returns the parsed RFC 9651 [`InnerList`] backing this signature input entry (preserving parameter order and extension parameters).";
     }
@@ -637,8 +636,7 @@ impl<'a> SignatureInputEntry<'a> {
         Ok(Self { label, list, params })
     }
     crate::pub_getters! {
-        "Transactionally serializes the canonical `@signature-params` value for this entry into `out`," =>
-            sink encode_signature_params(&self, out) -> Result<usize, HttpSigError>  = self.encode_signature_params_dyn(&mut crate::sink::DynSinkRef(out));
+        #[inline] fn encode_signature_params[S: crate::ByteSink + ?Sized](&self, out: &mut S) -> Result<usize, HttpSigError> => self.encode_signature_params_dyn(&mut crate::sink::DynSinkRef(out)), "Transactionally serializes the canonical `@signature-params` value for this entry into `out`,";
     }
     #[inline(never)]
     fn encode_signature_base_with_dyn(&self, resolve_into: &mut dyn FnMut(&ComponentId<'_>, &mut dyn ByteSink) -> Result<(), HttpSigError>, out: &mut dyn ByteSink) -> Result<usize, HttpSigError> {
@@ -822,9 +820,8 @@ define_sig_dict_header! {
 }
 impl<'a> SignatureInput<'a> {
     crate::pub_getters! {
-        "Validates a complete `Signature-Input` header value in a single zero-allocation pass." => fn parse(input: &'a [u8]) -> Result<Self, HttpSigError> = Self::parse_inner::<false>(input);
-        "Validates a complete `Signature-Input` header in a single pass and additionally verifies that every entry's `;alg` parameter (if present) is an RFC 9421 §6.2 registered algorithm identifier." =>
-            fn parse_strict(input: &'a [u8]) -> Result<Self, HttpSigError> = Self::parse_inner::<true>(input);
+        #[inline] fn parse(input: &'a [u8]) -> Result<Self, HttpSigError> => Self::parse_inner::<false>(input), "Validates a complete `Signature-Input` header value in a single zero-allocation pass.";
+        #[inline] fn parse_strict(input: &'a [u8]) -> Result<Self, HttpSigError> => Self::parse_inner::<true>(input), "Validates a complete `Signature-Input` header in a single pass and additionally verifies that every entry's `;alg` parameter (if present) is an RFC 9421 §6.2 registered algorithm identifier.";
     }
     #[inline]
     fn parse_inner<const STRICT: bool>(input: &'a [u8]) -> Result<Self, HttpSigError> {
@@ -957,13 +954,9 @@ impl core::iter::FusedIterator for SignatureIter<'_> {}
 crate::pub_getters! {
     #[inline(always)] const fn parse_signature(input: &[u8]) -> SignatureIter<'_> => SignatureIter { inner: sfv::parse_dict(input) },
         "Parses an RFC 9421 §4.2 `Signature` Structured Field Dictionary into a zero-copy [`SignatureIter`].";
-    "Validates and transactionally encodes a `Signature` dictionary member (`label=:b64:`) from pre-encoded standard Base64 bytes." =>
-        fn encode_signature_b64[S: ByteSink + ?Sized](label: &[u8], b64: &[u8], out: &mut S) -> Result<usize, HttpSigError> = encode_signature_b64_dyn(label, b64, &mut crate::sink::DynSinkRef(out));
-    "Validates and transactionally encodes raw signature bytes as a `Signature` dictionary member (`label=:base64:`) in constant time." =>
-        fn encode_signature[S: ByteSink + ?Sized](label: &[u8], raw_sig: &[u8], out: &mut S) -> Result<usize, HttpSigError> = encode_signature_dyn(label, raw_sig, &mut crate::sink::DynSinkRef(out));
-    "Validates and transactionally encodes a single RFC 9421 §5.1 `Accept-Signature` dictionary member (`label=(components);params`) into `out`." =>
-        fn encode_accept_signature[S: ByteSink + ?Sized](label: &[u8], components: &[ComponentId<'_>], params: &SignatureParams<'_>, out: &mut S) -> Result<usize, HttpSigError> =
-            encode_signature_input_dyn(label, components, params, &mut crate::sink::DynSinkRef(out));
+    #[inline] fn encode_signature_b64[S: ByteSink + ?Sized](label: &[u8], b64: &[u8], out: &mut S) -> Result<usize, HttpSigError> => encode_signature_b64_dyn(label, b64, &mut crate::sink::DynSinkRef(out)), "Validates and transactionally encodes a `Signature` dictionary member (`label=:b64:`) from pre-encoded standard Base64 bytes.";
+    #[inline] fn encode_signature[S: ByteSink + ?Sized](label: &[u8], raw_sig: &[u8], out: &mut S) -> Result<usize, HttpSigError> => encode_signature_dyn(label, raw_sig, &mut crate::sink::DynSinkRef(out)), "Validates and transactionally encodes raw signature bytes as a `Signature` dictionary member (`label=:base64:`) in constant time.";
+    #[inline] fn encode_accept_signature[S: ByteSink + ?Sized](label: &[u8], components: &[ComponentId<'_>], params: &SignatureParams<'_>, out: &mut S) -> Result<usize, HttpSigError> => encode_signature_input_dyn(label, components, params, &mut crate::sink::DynSinkRef(out)), "Validates and transactionally encodes a single RFC 9421 §5.1 `Accept-Signature` dictionary member (`label=(components);params`) into `out`.";
     #[inline(always)] const fn parse_signature_input(input: &[u8]) -> SignatureInputIter<'_> => SignatureInputIter { inner: sfv::parse_dict(input), validated: false },
         "Parses an RFC 9421 §4.1 `Signature-Input` Structured Field Dictionary into a zero-copy [`SignatureInputIter`].";
 }
@@ -1065,10 +1058,8 @@ define_sig_dict_header! {
 }
 impl<'a> AcceptSignature<'a> {
     crate::pub_getters! {
-        "Validates a complete RFC 9421 §5.1 `Accept-Signature` header value in a single zero-allocation pass." =>
-            fn parse(input: &'a [u8]) -> Result<Self, HttpSigError> = SignatureInput::parse(input).map(|si| Self { raw: si.raw, count: si.count });
-        "Validates a complete `Accept-Signature` header and additionally verifies that every entry's `;alg` parameter (if present) is an RFC 9421 §6.2 registered algorithm identifier." =>
-            fn parse_strict(input: &'a [u8]) -> Result<Self, HttpSigError> = SignatureInput::parse_strict(input).map(|si| Self { raw: si.raw, count: si.count });
+        #[inline] fn parse(input: &'a [u8]) -> Result<Self, HttpSigError> => SignatureInput::parse(input).map(|si| Self { raw: si.raw, count: si.count }), "Validates a complete RFC 9421 §5.1 `Accept-Signature` header value in a single zero-allocation pass.";
+        #[inline] fn parse_strict(input: &'a [u8]) -> Result<Self, HttpSigError> => SignatureInput::parse_strict(input).map(|si| Self { raw: si.raw, count: si.count }), "Validates a complete `Accept-Signature` header and additionally verifies that every entry's `;alg` parameter (if present) is an RFC 9421 §6.2 registered algorithm identifier.";
     }
 }
 /// Selects the first requested signature entry in `accept` whose `;alg` parameter is either omitted or matches one of the caller's `supported` RFC 9421 §6.2 algorithms.

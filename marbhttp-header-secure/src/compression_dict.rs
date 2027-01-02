@@ -308,11 +308,11 @@ impl DictionaryMatchPolicy {
         };
         sfv::unescaped_string_eq(first, dest) == Ok(true) || iter.any(|d| sfv::unescaped_string_eq(d, dest) == Ok(true))
     }
-    /// Matches `target` against `pattern` supporting `*` wildcards in O(N + M) time and O(1) space.
+    /// Matches `target` against `pattern` supporting `*` wildcards, backslash escapes, and URLPattern `:name` segments.
     #[inline]
     pub fn matches_url_pattern(&self, pattern: &[u8], target: &[u8]) -> bool {
-        crate::ret_if!(pattern.is_empty() || pattern.len() > self.max_pattern_len || has_custom_regex_group(pattern), false);
-        wildcard_match_linear(pattern, target)
+        crate::ret_if!(pattern.is_empty() || pattern.len() > self.max_pattern_len || has_invalid_url_pattern_syntax(pattern), false);
+        url_pattern_match(pattern, target)
     }
     #[cold]
     #[inline(never)]
@@ -363,8 +363,8 @@ impl DictionaryMatchPolicy {
     }
     #[inline]
     fn matches_request_pattern(&self, raw_pat: &[u8], dict_uri: &[u8], request_uri: &[u8]) -> bool {
-        let pat_no_frag = strip_fragment(raw_pat);
-        crate::ret_if!(pat_no_frag.is_empty() || pat_no_frag.len() > self.max_pattern_len || has_custom_regex_group(pat_no_frag), false);
+        let pat_no_frag = strip_pattern_fragment(raw_pat);
+        crate::ret_if!(pat_no_frag.is_empty() || pat_no_frag.len() > self.max_pattern_len || has_invalid_url_pattern_syntax(pat_no_frag), false);
         let req_no_frag = strip_fragment(request_uri);
         if let Some(scheme_end) = scheme_colon_index(pat_no_frag) {
             let Some(req_scheme_end) = scheme_colon_index(req_no_frag) else {
@@ -382,7 +382,7 @@ impl DictionaryMatchPolicy {
             return self.match_full_uri(&dict_uri[..dict_scheme_end], after_slashes, &req_no_frag[..req_scheme_end], &req_no_frag[req_scheme_end + 3..]);
         }
         let (req_path_raw, req_query) = extract_path_and_query_parts(req_no_frag);
-        let (pat_path_raw, pat_query) = split_query(pat_no_frag);
+        let (pat_path_raw, pat_query) = split_pattern_query(pat_no_frag);
         crate::ret_if!(crate::uri::slice_has_dot_segment(req_path_raw), self.matches_request_req_dots(pat_path_raw, pat_query, dict_uri, req_path_raw, req_query));
         self.matches_request_paths(pat_path_raw, pat_query, dict_uri, req_path_raw, req_query)
     }
@@ -395,14 +395,14 @@ impl DictionaryMatchPolicy {
     }
     fn match_full_uri(&self, pat_scheme: &[u8], pat_rest: &[u8], req_scheme: &[u8], req_rest: &[u8]) -> bool {
         let mut pat_buf = crate::sink::StackSpillBuf::<DEFAULT_MAX_PATTERN_LEN>::new();
-        let Some(pat_query) = normalize_full_uri(pat_scheme, pat_rest, &mut pat_buf) else {
+        let Some(pat_query) = normalize_full_uri(pat_scheme, pat_rest, true, &mut pat_buf) else {
             return false;
         };
         let pat_base = pat_buf.as_slice();
         let total_pat_len = pat_base.len().saturating_add(pat_query.map_or(0, |q| 1 + q.len()));
         crate::ret_if!(total_pat_len > self.max_pattern_len, false);
         let mut req_buf = crate::sink::StackSpillBuf::<DEFAULT_MAX_PATTERN_LEN>::new();
-        let Some(req_query) = normalize_full_uri(req_scheme, req_rest, &mut req_buf) else {
+        let Some(req_query) = normalize_full_uri(req_scheme, req_rest, false, &mut req_buf) else {
             return false;
         };
         match_path_query(pat_base, pat_query, req_buf.as_slice(), req_query)
@@ -410,7 +410,7 @@ impl DictionaryMatchPolicy {
 }
 #[inline]
 fn match_path_query(pat_path: &[u8], pat_query: Option<&[u8]>, req_path: &[u8], req_query: Option<&[u8]>) -> bool {
-    wildcard_match_linear(pat_path, req_path) && pat_query.is_none_or(|pq| wildcard_match_linear(pq, req_query.unwrap_or(b"")))
+    url_pattern_match(pat_path, req_path) && pat_query.is_none_or(|pq| url_pattern_match(pq, req_query.unwrap_or(b"")))
 }
 #[inline]
 fn write_sfv_string(val: &[u8], raw_wire: bool, s: &mut dyn ByteSink) -> Result<(), CompressionDictError> {
@@ -419,12 +419,39 @@ fn write_sfv_string(val: &[u8], raw_wire: bool, s: &mut dyn ByteSink) -> Result<
     Ok(())
 }
 #[inline]
+fn find_unescaped_byte(s: &[u8], needle: u8) -> usize {
+    let mut i = 0usize;
+    while i < s.len() {
+        let b = s[i];
+        if b == b'\\' {
+            i = i.saturating_add(2);
+            continue;
+        }
+        crate::ret_if!(b == needle, i);
+        i += 1;
+    }
+    s.len()
+}
+#[inline]
 fn strip_fragment(uri: &[u8]) -> &[u8] {
     &uri[..crate::find_byte_from(uri, 0, b'#')]
 }
 #[inline]
+fn strip_pattern_fragment(pat: &[u8]) -> &[u8] {
+    &pat[..find_unescaped_byte(pat, b'#')]
+}
+#[inline]
 fn split_query(s: &[u8]) -> (&[u8], Option<&[u8]>) {
     let q = crate::find_byte_from(s, 0, b'?');
+    if q < s.len() {
+        (&s[..q], Some(&s[q + 1..]))
+    } else {
+        (s, None)
+    }
+}
+#[inline]
+fn split_pattern_query(s: &[u8]) -> (&[u8], Option<&[u8]>) {
+    let q = find_unescaped_byte(s, b'?');
     if q < s.len() {
         (&s[..q], Some(&s[q + 1..]))
     } else {
@@ -453,13 +480,13 @@ fn split_authority_host_port(authority: &[u8]) -> (&[u8], &[u8], Option<&[u8]>) 
     }
 }
 /// Normalizes a full URI (`scheme`, `rest` after `://`) into `out` (`scheme://authority/path`), returning the optional query slice without `?`.
-fn normalize_full_uri<'a, const N: usize>(scheme: &[u8], rest: &'a [u8], out: &mut crate::sink::StackSpillBuf<N>) -> Option<Option<&'a [u8]>> {
+fn normalize_full_uri<'a, const N: usize>(scheme: &[u8], rest: &'a [u8], is_pattern: bool, out: &mut crate::sink::StackSpillBuf<N>) -> Option<Option<&'a [u8]>> {
     for &b in scheme {
         out.try_push(b.to_ascii_lowercase()).ok()?;
     }
     out.try_extend_from_slice(b"://").ok()?;
-    let sl = crate::find_byte_from(rest, 0, b'/');
-    let q = crate::find_byte_from(rest, 0, b'?');
+    let sl = if is_pattern { find_unescaped_byte(rest, b'/') } else { crate::find_byte_from(rest, 0, b'/') };
+    let q = if is_pattern { find_unescaped_byte(rest, b'?') } else { crate::find_byte_from(rest, 0, b'?') };
     let auth_end = sl.min(q);
     let authority = &rest[..auth_end];
     crate::ret_if!(authority.is_empty(), None);
@@ -506,20 +533,115 @@ fn scheme_colon_index(s: &[u8]) -> Option<usize> {
         None
     }
 }
-/// Returns `true` if `pattern` contains an unescaped URLPattern custom regular expression group `(...)`.
+/// Returns `true` if `pattern` contains forbidden URLPattern syntax (custom regex group `(...)`, dangling `\`, or unbalanced `{}` / `)`).
 #[inline]
-fn has_custom_regex_group(pattern: &[u8]) -> bool {
-    let mut i = 0usize;
+fn has_invalid_url_pattern_syntax(pattern: &[u8]) -> bool {
+    let (mut i, mut brace_depth) = (0usize, 0usize);
     while i < pattern.len() {
         let b = pattern[i];
         if b == b'\\' {
-            i = i.saturating_add(2);
+            crate::ret_if!(i + 1 >= pattern.len(), true);
+            i += 2;
             continue;
         }
-        crate::ret_if!(b == b'(', true);
+        match b {
+            b'(' | b')' => return true,
+            b'{' => brace_depth += 1,
+            b'}' => {
+                crate::ret_if!(brace_depth == 0, true);
+                brace_depth -= 1;
+            }
+            _ => {}
+        }
         i += 1;
     }
-    false
+    brace_depth != 0
+}
+/// Returns `true` if `pattern` contains URLPattern escape or named-group/grouping metacharacters.
+#[inline]
+fn has_url_pattern_specials(pattern: &[u8]) -> bool {
+    pattern.iter().any(|&b| matches!(b, b'\\' | b':' | b'{' | b'}'))
+}
+#[inline]
+fn is_ident_start(b: u8) -> bool {
+    b.is_ascii_alphabetic() || b == b'_' || b == b'$'
+}
+#[inline]
+fn is_ident_cont(b: u8) -> bool {
+    b.is_ascii_alphanumeric() || b == b'_' || b == b'$'
+}
+/// Matches `text` against an RFC 9842 / WHATWG URLPattern `pattern`, supporting `*`, backslash escapes (`\*`, `\?`, `\#`, `\\`, `\:`, `\{`, `\}`), `:name` single-segment parameters, and `{...}` grouping.
+#[inline]
+fn url_pattern_match(pattern: &[u8], text: &[u8]) -> bool {
+    crate::ret_if!(!has_url_pattern_specials(pattern), wildcard_match_linear(pattern, text));
+    url_pattern_match_slow(pattern, text)
+}
+fn url_pattern_match_slow(pattern: &[u8], text: &[u8]) -> bool {
+    let (mut pi, mut ti, mut star_p, mut star_t) = (0usize, 0usize, usize::MAX, 0usize);
+    while pi < pattern.len() || ti < text.len() {
+        if pi < pattern.len() {
+            match pattern[pi] {
+                b'{' | b'}' => {
+                    pi += 1;
+                    continue;
+                }
+                b'*' => {
+                    star_p = pi;
+                    star_t = ti;
+                    pi += 1;
+                    continue;
+                }
+                b'\\' => {
+                    crate::ret_if!(pi + 1 >= pattern.len(), false);
+                    let lit = pattern[pi + 1];
+                    if ti < text.len() && text[ti] == lit {
+                        pi += 2;
+                        ti += 1;
+                        continue;
+                    }
+                }
+                b':' if pattern.get(pi + 1).is_some_and(|&c| is_ident_start(c)) => {
+                    let mut name_end = pi + 2;
+                    while name_end < pattern.len() && is_ident_cont(pattern[name_end]) {
+                        name_end += 1;
+                    }
+                    // Named segment `:name` matches 1+ non-'/' bytes; advance greedily to next '/' or end,
+                    // backtracking if needed via recursion/bounded loop on the remaining suffix.
+                    let seg_start = ti;
+                    let mut seg_end = ti;
+                    while seg_end < text.len() && text[seg_end] != b'/' {
+                        seg_end += 1;
+                    }
+                    if seg_end > seg_start {
+                        let rest_pat = &pattern[name_end..];
+                        // Try matching from longest segment down to length 1 so `:id.js` matches `foo.js`.
+                        let mut k = seg_end;
+                        while k > seg_start {
+                            if url_pattern_match_slow(rest_pat, &text[k..]) {
+                                return true;
+                            }
+                            k -= 1;
+                        }
+                    }
+                }
+                b => {
+                    if ti < text.len() && text[ti] == b {
+                        pi += 1;
+                        ti += 1;
+                        continue;
+                    }
+                }
+            }
+        }
+        if star_p != usize::MAX && star_t < text.len() {
+            star_t += 1;
+            ti = star_t;
+            pi = star_p + 1;
+        } else {
+            return false;
+        }
+    }
+    true
 }
 /// Streams RFC 3986 §5.2.4 `remove_dot_segments` directly into `out`, ensuring at least `/`.
 fn resolve_path_into(a: &[u8], b: &[u8], b_dots: bool, out: &mut dyn ByteSink) -> bool {

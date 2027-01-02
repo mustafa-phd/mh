@@ -190,37 +190,101 @@ pub(crate) const fn classify_known_header_const(name: &[u8]) -> Option<KnownHead
     }
     None
 }
-pub(crate) const fn known_mask_u64(headers: &[KnownHeader]) -> u64 {
-    let (mut m, mut i) = (0u64, 0usize);
-    while i < headers.len() {
-        assert!(headers[i].index() < 64);
-        (m, i) = (m | (1u64 << headers[i].index()), i + 1);
+/// Compact 128-bit bitset over [`KnownHeader`] indices (8-byte aligned to preserve packed struct layouts).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub(crate) struct KnownBitset(pub(crate) [u64; 2]);
+impl KnownBitset {
+    pub(crate) const EMPTY: Self = Self([0, 0]);
+    #[inline(always)]
+    pub(crate) const fn from_headers(headers: &[KnownHeader]) -> Self {
+        let (mut m, mut i) = ([0u64; 2], 0usize);
+        while i < headers.len() {
+            let idx = headers[i].index();
+            m[idx >> 6] |= 1u64 << (idx & 63);
+            i += 1;
+        }
+        Self(m)
     }
-    m
-}
-#[cfg(feature = "alloc")]
-pub(crate) const fn known_mask_u128(headers: &[KnownHeader]) -> [u64; 2] {
-    let (mut m, mut i) = ([0u64; 2], 0usize);
-    while i < headers.len() {
-        let idx = headers[i].index();
-        m[idx >> 6] |= 1u64 << (idx & 63);
-        i += 1;
+    #[inline(always)]
+    pub(crate) const fn contains_index(self, idx: usize) -> bool {
+        (self.0[idx >> 6] & (1u64 << (idx & 63))) != 0
     }
-    m
+    #[inline(always)]
+    pub(crate) const fn contains(self, h: KnownHeader) -> bool {
+        self.contains_index(h.index())
+    }
+    #[inline(always)]
+    pub(crate) const fn insert_index(&mut self, idx: usize) {
+        self.0[idx >> 6] |= 1u64 << (idx & 63);
+    }
+    #[inline(always)]
+    pub(crate) const fn insert(&mut self, h: KnownHeader) {
+        self.insert_index(h.index());
+    }
+    #[cfg(feature = "alloc")]
+    #[inline(always)]
+    pub(crate) const fn remove_index(&mut self, idx: usize) {
+        self.0[idx >> 6] &= !(1u64 << (idx & 63));
+    }
+    #[inline(always)]
+    pub(crate) const fn is_empty(self) -> bool {
+        (self.0[0] | self.0[1]) == 0
+    }
+    #[cfg(feature = "alloc")]
+    #[inline(always)]
+    pub(crate) const fn count(self) -> u32 {
+        self.0[0].count_ones() + self.0[1].count_ones()
+    }
+    #[cfg(feature = "alloc")]
+    #[inline(always)]
+    pub(crate) const fn intersection(self, other: Self) -> Self {
+        Self([self.0[0] & other.0[0], self.0[1] & other.0[1]])
+    }
+    #[cfg(feature = "alloc")]
+    #[inline(always)]
+    pub(crate) const fn difference(self, other: Self) -> Self {
+        Self([self.0[0] & !other.0[0], self.0[1] & !other.0[1]])
+    }
+    #[cfg(feature = "alloc")]
+    #[inline(always)]
+    pub(crate) const fn intersects(self, other: Self) -> bool {
+        !self.intersection(other).is_empty()
+    }
+    #[inline(always)]
+    pub(crate) const fn to_u128(self) -> u128 {
+        (self.0[0] as u128) | ((self.0[1] as u128) << 64)
+    }
+    #[inline(always)]
+    pub(crate) const fn low_u64(self) -> u64 {
+        self.0[0]
+    }
+    #[cfg(feature = "alloc")]
+    #[inline(always)]
+    pub(crate) fn for_each_index(self, mut f: impl FnMut(usize)) {
+        for (word_idx, mut bits) in self.0.into_iter().enumerate() {
+            while bits != 0 {
+                let tz = bits.trailing_zeros() as usize;
+                bits &= bits - 1;
+                f((word_idx << 6) | tz);
+            }
+        }
+    }
 }
-pub(crate) const HOP_BY_HOP_KNOWN_MASK: u64 =
-    known_mask_u64(&[KnownHeader::Connection, KnownHeader::ProxyAuthenticate, KnownHeader::ProxyAuthorization, KnownHeader::Trailer, KnownHeader::TransferEncoding, KnownHeader::Upgrade, KnownHeader::Te]);
+pub(crate) const HOP_BY_HOP_KNOWN_MASK: KnownBitset =
+    KnownBitset::from_headers(&[KnownHeader::Connection, KnownHeader::ProxyAuthenticate, KnownHeader::ProxyAuthorization, KnownHeader::Trailer, KnownHeader::TransferEncoding, KnownHeader::Upgrade, KnownHeader::Te]);
 #[cfg(feature = "alloc")]
-pub(crate) const H2_H3_FORBIDDEN_CONN_MASK: [u64; 2] = known_mask_u128(&[KnownHeader::Connection, KnownHeader::TransferEncoding, KnownHeader::Upgrade, KnownHeader::Te]);
+pub(crate) const H2_H3_FORBIDDEN_CONN_MASK: KnownBitset = KnownBitset::from_headers(&[KnownHeader::Connection, KnownHeader::TransferEncoding, KnownHeader::Upgrade, KnownHeader::Te]);
+#[inline(always)]
+pub(crate) fn is_custom_hop_by_hop_name(name: &[u8]) -> bool {
+    eq_ascii_ci_fast(name, b"keep-alive") || eq_ascii_ci_fast(name, b"proxy-connection")
+}
 #[doc = "Returns `true` if `header` is one of the standard RFC 9110 §7.6.1 hop-by-hop [`KnownHeader`] variants."]
 #[inline(always)]
 pub const fn is_hop_by_hop_known(header: KnownHeader) -> bool {
-    let k = header as u8;
-    k < 64 && ((HOP_BY_HOP_KNOWN_MASK >> k) & 1) != 0
+    HOP_BY_HOP_KNOWN_MASK.contains(header)
 }
 crate::pub_getters! {
-    "Returns `true` if `name` is an RFC 9110 §7.6.1 standard hop-by-hop header (including `Keep-Alive` and `Proxy-Connection`), ASCII case-insensitively." =>
-        fn is_hop_by_hop_header(name: &[u8]) -> bool  = classify_known_header(name).map_or_else(|| eq_ascii_ci_fast(name, b"keep-alive") || eq_ascii_ci_fast(name, b"proxy-connection"), is_hop_by_hop_known);
+    #[inline] fn is_hop_by_hop_header(name: &[u8]) -> bool => classify_known_header(name).map_or_else(|| is_custom_hop_by_hop_name(name), is_hop_by_hop_known), "Returns `true` if `name` is an RFC 9110 §7.6.1 standard hop-by-hop header (including `Keep-Alive` and `Proxy-Connection`), ASCII case-insensitively.";
 }
 #[doc = "Returns `true` if `name` is a proxy forwarding header (`Forwarded`, `X-Forwarded-For`, `X-Forwarded-Host`, or `X-Forwarded-Proto`) that must be protected from client `Connection` header stripping."]
 #[inline]
@@ -232,8 +296,7 @@ pub(crate) const fn is_protected_connection_target_known(header: KnownHeader) ->
     matches!(header, KnownHeader::Host | KnownHeader::ContentLength | KnownHeader::Authorization | KnownHeader::Forwarded | KnownHeader::XForwardedFor | KnownHeader::XForwardedHost | KnownHeader::XForwardedProto)
 }
 crate::pub_getters! {
-    "Returns `true` if `name` is a protected framing, authentication, or forwarding header" =>
-        fn is_protected_connection_target(name: &[u8]) -> bool  = classify_known_header(name).is_some_and(is_protected_connection_target_known);
+    #[inline] fn is_protected_connection_target(name: &[u8]) -> bool => classify_known_header(name).is_some_and(is_protected_connection_target_known), "Returns `true` if `name` is a protected framing, authentication, or forwarding header";
 }
 impl HeaderIndex {
     #[doc = "Creates an empty [`HeaderIndex`] with no headers recorded."]

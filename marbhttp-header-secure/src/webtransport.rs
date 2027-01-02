@@ -69,13 +69,10 @@ fn encode_wt_available_protocols_dyn(protocols: &[&[u8]], out: &mut dyn ByteSink
     })
 }
 crate::pub_getters! {
-    "Transactionally encodes a non-empty list of WebTransport subprotocols as an RFC 9651 Structured Field List of Strings for `WT-Available-Protocols`." =>
-        fn encode_wt_available_protocols[S: ByteSink + ?Sized](protocols: &[&[u8]], out: &mut S) -> Result<usize, WtProtocolError> = encode_wt_available_protocols_dyn(protocols, &mut DynSinkRef(out));
-    "Transactionally encodes a single selected WebTransport subprotocol as an RFC 9651 Structured Field String for `WT-Protocol`." =>
-        fn encode_wt_protocol[S: ByteSink + ?Sized](protocol: &[u8], out: &mut S) -> Result<usize, WtProtocolError> = encode_wt_available_protocols_dyn(&[protocol], &mut DynSinkRef(out));
-    "Builds WebTransport `200` Extended `CONNECT` response headers." => const fn webtransport_response_headers() -> [(&'static [u8], &'static [u8]); 1] = [(b":status", b"200")];
-    "Builds WebTransport `200` Extended `CONNECT` response headers including a pre-encoded `wt-protocol` header value." =>
-        const fn webtransport_response_headers_with_protocol(protocol: &[u8]) -> [(&[u8], &[u8]); 2] = [(b":status", b"200"), (WT_PROTOCOL_HEADER, protocol)];
+    #[inline] fn encode_wt_available_protocols[S: ByteSink + ?Sized](protocols: &[&[u8]], out: &mut S) -> Result<usize, WtProtocolError> => encode_wt_available_protocols_dyn(protocols, &mut DynSinkRef(out)), "Transactionally encodes a non-empty list of WebTransport subprotocols as an RFC 9651 Structured Field List of Strings for `WT-Available-Protocols`.";
+    #[inline] fn encode_wt_protocol[S: ByteSink + ?Sized](protocol: &[u8], out: &mut S) -> Result<usize, WtProtocolError> => encode_wt_available_protocols_dyn(&[protocol], &mut DynSinkRef(out)), "Transactionally encodes a single selected WebTransport subprotocol as an RFC 9651 Structured Field String for `WT-Protocol`.";
+    #[inline] const fn webtransport_response_headers() -> [(&'static [u8], &'static [u8]); 1] => [(b":status", b"200")], "Builds WebTransport `200` Extended `CONNECT` response headers.";
+    #[inline] const fn webtransport_response_headers_with_protocol(protocol: &[u8]) -> [(&[u8], &[u8]); 2] => [(b":status", b"200"), (WT_PROTOCOL_HEADER, protocol)], "Builds WebTransport `200` Extended `CONNECT` response headers including a pre-encoded `wt-protocol` header value.";
     #[inline(always)] const fn wt_stream_is_client(stream_id: u64) -> bool => (stream_id & 0x01) == 0, "Returns `true` if `stream_id` is client-initiated (even parity: `(stream_id & 0x01) == 0`).";
     #[inline(always)] const fn wt_stream_is_bidi(stream_id: u64) -> bool => (stream_id & 0x02) == 0, "Returns `true` if `stream_id` is bidirectional (`(stream_id & 0x02) == 0`).";
     #[inline(always)] const fn wt_stream_dir(stream_id: u64) -> WebTransportStreamDir =>
@@ -343,16 +340,14 @@ impl WtFlowControlState {
         }
     }
     crate::pub_getters! {
-        "Returns `true` if inbound session `MAX_DATA` enforcement is active." => const is_local_data_enforced(&self) -> bool = (self.local_mask & WT_FC_DATA) != 0;
-        "Returns `true` if inbound session `MAX_STREAMS_BIDI` enforcement is active." => const is_local_streams_bidi_enforced(&self) -> bool = (self.local_mask & WT_FC_BIDI) != 0;
-        "Returns `true` if inbound session `MAX_STREAMS_UNI` enforcement is active." => const is_local_streams_uni_enforced(&self) -> bool = (self.local_mask & WT_FC_UNI) != 0;
-        "Returns `true` if outbound session `MAX_DATA` enforcement is active." => const is_peer_data_enforced(&self) -> bool = (self.peer_mask & WT_FC_DATA) != 0;
-        "Returns `true` if outbound session `MAX_STREAMS_BIDI` enforcement is active." => const is_peer_streams_bidi_enforced(&self) -> bool = (self.peer_mask & WT_FC_BIDI) != 0;
-        "Returns `true` if outbound session `MAX_STREAMS_UNI` enforcement is active." => const is_peer_streams_uni_enforced(&self) -> bool = (self.peer_mask & WT_FC_UNI) != 0;
-        "Returns remaining outbound credit for `metric`, or `None` if not enforced." =>
-            const peer_available(&self, metric: WtFcMetric) -> Option<u64> = match self.peer_slot(metric) { Some((cur, max)) => Some(max.saturating_sub(cur)), None => None };
-        "Returns the peer's advertised limit for `metric`, or `None` if not enforced." =>
-            const peer_limit(&self, metric: WtFcMetric) -> Option<u64> = match self.peer_slot(metric) { Some((_, max)) => Some(max), None => None };
+        #[inline] const is_local_data_enforced(&self) -> bool => (self.local_mask & WT_FC_DATA) != 0, "Returns `true` if inbound session `MAX_DATA` enforcement is active.";
+        #[inline] const is_local_streams_bidi_enforced(&self) -> bool => (self.local_mask & WT_FC_BIDI) != 0, "Returns `true` if inbound session `MAX_STREAMS_BIDI` enforcement is active.";
+        #[inline] const is_local_streams_uni_enforced(&self) -> bool => (self.local_mask & WT_FC_UNI) != 0, "Returns `true` if inbound session `MAX_STREAMS_UNI` enforcement is active.";
+        #[inline] const is_peer_data_enforced(&self) -> bool => (self.peer_mask & WT_FC_DATA) != 0, "Returns `true` if outbound session `MAX_DATA` enforcement is active.";
+        #[inline] const is_peer_streams_bidi_enforced(&self) -> bool => (self.peer_mask & WT_FC_BIDI) != 0, "Returns `true` if outbound session `MAX_STREAMS_BIDI` enforcement is active.";
+        #[inline] const is_peer_streams_uni_enforced(&self) -> bool => (self.peer_mask & WT_FC_UNI) != 0, "Returns `true` if outbound session `MAX_STREAMS_UNI` enforcement is active.";
+        #[inline] const peer_available(&self, metric: WtFcMetric) -> Option<u64> => match self.peer_slot(metric) { Some((cur, max)) => Some(max.saturating_sub(cur)), None => None }, "Returns remaining outbound credit for `metric`, or `None` if not enforced.";
+        #[inline] const peer_limit(&self, metric: WtFcMetric) -> Option<u64> => match self.peer_slot(metric) { Some((_, max)) => Some(max), None => None }, "Returns the peer's advertised limit for `metric`, or `None` if not enforced.";
     }
     /// Checks whether adding `add` to `(is_local, metric)` fits within the enforced limit without mutating state.
     #[inline]

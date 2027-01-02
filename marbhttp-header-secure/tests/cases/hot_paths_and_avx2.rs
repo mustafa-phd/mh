@@ -462,13 +462,12 @@ fn hot_path_validation_underscore_17_32_connection_and_ge32_values() {
 
 #[test]
 fn static_lookup_tables_are_64b_cache_line_aligned() {
-    use marbhttp_header_secure::{_swar, HEX_LUT_STATIC, TE_TOKEN_CHARS_STATIC};
+    use marbhttp_header_secure::{_swar, HEX_LUT_STATIC};
 
     let check = |ptr: *const (), name: &str| {
         assert_eq!(ptr.addr() % 64, 0, "{name} must be 64-byte aligned");
     };
     check(core::ptr::from_ref(&HEX_LUT_STATIC).cast(), "HEX_LUT_STATIC");
-    check(core::ptr::from_ref(&TE_TOKEN_CHARS_STATIC).cast(), "TE_TOKEN_CHARS_STATIC");
     check(core::ptr::from_ref(&_swar::CHAR_FLAGS).cast(), "_swar::CHAR_FLAGS");
     check(core::ptr::from_ref(&_swar::DEC_PAIRS_STATIC).cast(), "_swar::DEC_PAIRS_STATIC");
     check(core::ptr::from_ref(&_swar::HEX_LOWER_STATIC).cast(), "_swar::HEX_LOWER_STATIC");
