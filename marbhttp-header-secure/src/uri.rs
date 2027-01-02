@@ -350,7 +350,7 @@ fn parse_v4_oct_val<const LAST: bool>(s: &[u8], i: usize) -> Option<(u8, usize)>
     let v3 = (v2 as u32) * 10 + (d2 as u32);
     (v3 <= 255).then_some((v3 as u8, k + 1))
 }
-#[inline(always)]
+#[inline]
 pub(crate) fn parse_ipv4_prefix(s: &[u8], start: usize) -> Option<([u8; 4], usize)> {
     let (l, mut i) = (s.len(), start);
     crate::ret_if!(l - i < 7, None);
@@ -365,9 +365,35 @@ pub(crate) fn parse_ipv4_prefix(s: &[u8], start: usize) -> Option<([u8; 4], usiz
     octets[3] = v;
     Some((octets, end))
 }
-crate::pub_getters! {
-    #[doc(hidden)] "Validates a canonical dotted-quad IPv4 literal (`0.0.0.0`..`255.255.255.255`, no leading zeros)." =>
-        fn _fast_canonical_ipv4(s: &[u8]) -> bool  = (7..=15).contains(&s.len()) && scan_ipv4_end(s, 0) == Some(s.len());
+/// Validates a canonical dotted-quad IPv4 literal (`0.0.0.0`..`255.255.255.255`, no leading zeros).
+#[doc(hidden)]
+#[inline(never)]
+pub fn _fast_canonical_ipv4(s: &[u8]) -> bool {
+    let l = s.len();
+    crate::ret_if!(!(7..=15).contains(&l), false);
+    let (mut i, mut oct) = (0usize, 0u8);
+    loop {
+        crate::ret_if!(i >= l, false);
+        let d0 = s[i].wrapping_sub(b'0');
+        crate::ret_if!(d0 > 9, false);
+        i += 1;
+        if d0 != 0 && i < l && s[i] != b'.' {
+            let d1 = s[i].wrapping_sub(b'0');
+            crate::ret_if!(d1 > 9, false);
+            i += 1;
+            if i < l && s[i] != b'.' {
+                let d2 = s[i].wrapping_sub(b'0');
+                crate::ret_if!(d2 > 9 || (d0 as u32) * 100 + (d1 as u32) * 10 + (d2 as u32) > 255, false);
+                i += 1;
+            }
+        }
+        if oct == 3 {
+            return i == l;
+        }
+        crate::ret_if!(i >= l || s[i] != b'.', false);
+        i += 1;
+        oct += 1;
+    }
 }
 /// Parses an optional numeric port starting at `v[i]` up to EOF (or `/` / `?` when `allow_tail` is true).
 #[doc(hidden)]
@@ -824,7 +850,8 @@ fn origin_target_long(s: &[u8]) -> bool {
     scan_all_16(s, bad_pchar)
 }
 #[doc(hidden)]
-#[inline(always)]
+#[cold]
+#[inline(never)]
 pub fn _origin_target_fast(buf: &[u8], off: usize, len: usize) -> bool {
     len > 0 && off + len <= buf.len() && buf[off] == b'/' && origin_target_fast(buf, off, len)
 }

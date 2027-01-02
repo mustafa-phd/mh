@@ -526,18 +526,66 @@ impl FramingState {
     #[inline(never)]
     pub fn _scan_fused_masked<const IS_RESP: bool>(pre: &[u8], init: &[Header], mut sec_mask: u64, ver: u8, code: u16, g: &SecureConfig) -> Option<FusedScan> {
         crate::ret_if!(init.len() > 64, None);
-        let (mut scan, cfg) = (FusedScan::empty(), (ver, code, g.max_content_length, g.allow_te_list));
+        let (max_cl, allow_te) = (g.max_content_length, g.allow_te_list);
+        let (mut host_p, mut cl_val, mut rem, mut flags) = (0u64, 0u64, 0u64, 0u8);
         while sec_mask != 0 {
             let idx = sec_mask.trailing_zeros() as usize;
             sec_mask &= sec_mask - 1;
             let &hdr = init.get(idx)?;
             let (no, nl) = (hdr.name.off as usize, hdr.name.len as usize);
-            if nl <= 17 && (!IS_RESP || nl >= 7) {
+            if !IS_RESP && nl == 4 {
+                let b = pre.get(no..no + 4).and_then(|s| <&[u8; 4]>::try_from(s).ok())?;
+                if (u32::from_le_bytes(*b) | 0x2020_2020) == u32::from_le_bytes(*b"host") {
+                    crate::ret_if!((flags & FusedScan::FL_HOST) != 0, None);
+                    flags |= FusedScan::FL_HOST;
+                    host_p = (hdr.value.off as u64) | ((hdr.value.len as u64) << 32);
+                }
+            } else if nl == 10 {
+                let b = pre.get(no..no + 10).and_then(|s| <&[u8; 10]>::try_from(s).ok())?;
+                if (u64::from_le_bytes([b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7]]) | _swar::LOWER) == u64::from_le_bytes(*b"connecti") && (u16::from_le_bytes([b[8], b[9]]) | 0x2020) == u16::from_le_bytes(*b"on") {
+                    let vs = hdr.value.get(pre)?;
+                    if let Some(bits) = match_conn_fast(vs)
+                        && (bits & FS_CUPG) == 0
+                    {
+                        flags |= (bits >> 13) as u8;
+                    } else {
+                        rem |= 1u64 << idx;
+                    }
+                }
+            } else if nl == 14 {
+                let &b = pre.get(no..).and_then(<[u8]>::first_chunk::<14>)?;
+                let b0 = b[0] | 0x20;
+                if b0 == b'c' {
+                    let w0 = u64::from_le_bytes([b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7]]);
+                    let w1 = u64::from_le_bytes([b[6], b[7], b[8], b[9], b[10], b[11], b[12], b[13]]);
+                    if (w0 | 0x0020_2020_2020_2020) == _swar::pack8(b"content-length", 0) && (w1 | 0x2020_2020_2020_0020) == _swar::pack8(b"content-length", 6) {
+                        crate::ret_if!((flags & FusedScan::FL_CL) != 0 || (IS_RESP && (code < 200 || code == 204)), None);
+                        cl_val = hdr.value.get(pre).and_then(|vs| parse_cl_fast(vs, max_cl))?;
+                        flags |= FusedScan::FL_CL;
+                    }
+                } else if !IS_RESP && b0 == b'h' {
+                    rem = Self::scan_fused_other::<IS_RESP>(pre, hdr, idx, rem)?;
+                }
+            } else if nl == 17 {
+                let &b = pre.get(no..).and_then(<[u8]>::first_chunk::<17>)?;
+                if (b[0] | 0x20) == b't' {
+                    let w0 = u64::from_le_bytes([b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7]]);
+                    let w1 = u64::from_le_bytes([b[9], b[10], b[11], b[12], b[13], b[14], b[15], b[16]]);
+                    if b[8] == b'-' && (w0 | _swar::LOWER) == _swar::pack8(b"transfer-encoding", 0) && (w1 | _swar::LOWER) == _swar::pack8(b"transfer-encoding", 9) {
+                        crate::ret_if!((flags & FusedScan::FL_TE_CHUNKED) != 0 || ver != 1 || (IS_RESP && (code < 200 || code == 204 || code == 304)), None);
+                        let vs = hdr.value.get(pre)?;
+                        crate::ret_if!(!eq_ascii_7(vs, b"chun", b"nked") || (allow_te && rem != 0), None);
+                        flags |= FusedScan::FL_TE_CHUNKED;
+                    }
+                }
+            } else if nl == 7 || (!IS_RESP && nl == 6) {
                 let b0 = *pre.get(no)? | 0x20;
-                crate::ret_if!((b0 == SEC_FIRST_BYTE_STATIC[nl] || (!IS_RESP && nl == 14 && b0 == b'h')) && !Self::scan_fused_sec_hdr::<IS_RESP>(pre, hdr, idx, (no, nl, b0), cfg, &mut scan), None);
+                if b0 == SEC_FIRST_BYTE_STATIC[nl] {
+                    rem = Self::scan_fused_other::<IS_RESP>(pre, hdr, idx, rem)?;
+                }
             }
         }
-        ((scan.flags & FusedScan::FL_CL_TE_MASK) != FusedScan::FL_CL_TE_MASK).then_some(scan)
+        ((flags & FusedScan::FL_CL_TE_MASK) != FusedScan::FL_CL_TE_MASK).then_some(FusedScan { host_p, cl_val, rem, flags })
     }
     #[doc = "Fast fused header framing scan for SIMD-validated underscore-free headers (works identically in `std` and `no_std`)."]
     #[doc(hidden)]
@@ -837,18 +885,9 @@ static SEC_FIRST_BITS: crate::Aligned64<[u32; 16]> = crate::Aligned64({
 });
 #[cold]
 #[inline(never)]
-fn scan_fast_sec_other<const RESP: bool>(buf: &[u8], (no, nl, vo, ve): (usize, usize, usize, usize), b0: u8, max_cl: u64, flags: u32) -> Option<(u32, u64)> {
+fn scan_fast_sec_other<const RESP: bool>(nl: usize, b0: u8) -> bool {
     let b0 = b0 | 0x20;
-    if nl == 14 {
-        if b0 == b'c' {
-            return ((flags & (FS_CL | FS_TE)) == 0 && _swar::is_content_length_14(&buf[no..no + 14])).then(|| parse_cl_fast(&buf[vo..ve], max_cl).map(|v| (flags | FS_CL, v))).flatten();
-        } else if !RESP && b0 == b'h' {
-            return None;
-        }
-    } else if (nl == 6 && !RESP && b0 == b'e') || (nl == 7 && b0 == b'u') {
-        return None;
-    }
-    Some((flags, 0))
+    !((nl == 6 && !RESP && b0 == b'e') || (nl == 7 && b0 == b'u'))
 }
 #[cold]
 #[inline(never)]
@@ -929,15 +968,22 @@ fn scan_fast_headers_inner<const TRUSTED: bool, const RESP: bool>(buf: &[u8], hs
                         };
                         flags |= b;
                     }
-                } else {
-                    let Some((nf, cv)) = scan_fast_sec_other::<RESP>(buf, (no, nl, vo, ve), c[0], max_cl, flags) else {
+                } else if nl == 14 {
+                    if (c[0] | 0x20) == b'c' {
+                        if _swar::is_content_length_14(&buf[no..no + 14]) {
+                            let Some(cv) = ((flags & (FS_CL | FS_TE)) == 0).then(|| parse_cl_fast(&buf[vo..ve], max_cl)).flatten() else {
+                                bail_idx = idx;
+                                break;
+                            };
+                            (flags, cl_value) = (flags | FS_CL, cv);
+                        }
+                    } else if !RESP && (c[0] | 0x20) == b'h' {
                         bail_idx = idx;
                         break;
-                    };
-                    if (nf & FS_CL) != (flags & FS_CL) {
-                        cl_value = cv;
                     }
-                    flags = nf;
+                } else if !scan_fast_sec_other::<RESP>(nl, c[0]) {
+                    bail_idx = idx;
+                    break;
                 }
             }
         } else {

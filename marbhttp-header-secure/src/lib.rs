@@ -528,7 +528,7 @@ pub mod _swar {
             return false;
         };
         let (w0, w1) = (u64::from_le_bytes([b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7]]), u64::from_le_bytes([b[6], b[7], b[8], b[9], b[10], b[11], b[12], b[13]]));
-        (w0 | 0x0020_2020_2020_2020) == CL.0 && (w1 | 0x2020_2020_2020_0020) == CL.1
+        (((w0 | 0x0020_2020_2020_2020) ^ CL.0) | ((w1 | 0x2020_2020_2020_0020) ^ CL.1)) == 0
     }
     crate::pub_getters! {
         #[inline(always)] fn validate_token_name(name: &[u8]) -> Option<bool> =>
@@ -604,7 +604,7 @@ pub mod _swar {
             return false;
         };
         let (w0, w1) = (u64::from_le_bytes([b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7]]), u64::from_le_bytes([b[9], b[10], b[11], b[12], b[13], b[14], b[15], b[16]]));
-        b[8] == b'-' && (w0 | LOWER) == TE.0 && (w1 | LOWER) == TE.1
+        (((w0 | LOWER) ^ TE.0) | ((w1 | LOWER) ^ TE.1) | u64::from(b[8] ^ b'-')) == 0
     }
     #[inline(always)]
     const fn read_le_u32_const(s: &[u8], off: usize) -> u32 {
@@ -1115,7 +1115,7 @@ pub(crate) fn masked_nonzero16(a: [u8; 16], len: usize) -> bool {
 }
 #[inline(always)]
 pub(crate) fn eq_ascii_7(s: &[u8], a: &[u8; 4], b: &[u8; 4]) -> bool {
-    s.len() == 7 && eq_ascii_4(s, 0, a) && eq_ascii_4(s, 3, b)
+    s.len() == 7 && (((read_le_u32(s, 0) | 0x2020_2020) ^ u32::from_le_bytes(*a)) | ((read_le_u32(s, 3) | 0x2020_2020) ^ u32::from_le_bytes(*b))) == 0
 }
 #[inline(always)]
 pub(crate) fn eq_ascii_ci_fast(a: &[u8], b: &[u8]) -> bool {
@@ -1134,7 +1134,7 @@ pub(crate) fn is_host_name_4(s: &[u8], off: usize) -> bool {
 }
 #[inline(always)]
 pub(crate) fn is_connection_name_10(s: &[u8], off: usize) -> bool {
-    eq_ascii_8(s, off, b"connecti") && (read_le_u16(s, off + 8) | 0x2020) == u16::from_le_bytes(*b"on")
+    (((read_le_u64(s, off) | _swar::LOWER) ^ _swar::pack8(b"connecti", 0)) | u64::from((read_le_u16(s, off + 8) | 0x2020) ^ u16::from_le_bytes(*b"on"))) == 0
 }
 #[inline(always)]
 pub(crate) const fn lower_hex_nibble(b: u8) -> Option<u8> {
