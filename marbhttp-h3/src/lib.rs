@@ -607,12 +607,16 @@ pub mod frame {
             Self::encode_slow(self.frame_type, self.length, &mut as_dyn_sink(out))
         }
     }
+    macro_rules! frame_fns {
+        (@sink $($(#[$m:meta])* $vis:vis fn $fn:ident($($sig:tt)*) -> $ret:ty = $body:expr;)*) => {
+            $($(#[$m])* $vis fn $fn<S: ByteSink + ?Sized>($($sig)*) -> $ret { $body })*
+        };
+        ($($(#[$m:meta])* $vis:vis $(const $(@$c:tt)?)? fn $fn:ident($($sig:tt)*) -> $ret:ty = $body:expr;)*) => {
+            $($(#[$m])* $vis $(const $($c)?)? fn $fn($($sig)*) -> $ret { $body })*
+        };
+    }
     impl<'a> H3SettingsIter<'a> {
-        #[doc = "Creates a new [`H3SettingsIter`] over `payload`."]
-        #[inline]
-        pub const fn new(payload: &'a [u8]) -> Self {
-            Self { buf: payload }
-        }
+        frame_fns! { #[doc = "Creates a new [`H3SettingsIter`] over `payload`."] #[inline] pub const fn new(payload: &'a [u8]) -> Self = Self { buf: payload }; }
     }
     impl Iterator for H3SettingsIter<'_> {
         type Item = Result<H3Setting, H3Error>;
@@ -631,11 +635,7 @@ pub mod frame {
         }
     }
     impl<'a> H3OriginIter<'a> {
-        #[doc = "Creates a new [`H3OriginIter`] over `payload`."]
-        #[inline]
-        pub const fn new(payload: &'a [u8]) -> Self {
-            Self { inner: OriginPayloadIter::new(payload) }
-        }
+        frame_fns! { #[doc = "Creates a new [`H3OriginIter`] over `payload`."] #[inline] pub const fn new(payload: &'a [u8]) -> Self = Self { inner: OriginPayloadIter::new(payload) }; }
     }
     impl<'a> Iterator for H3OriginIter<'a> {
         type Item = Result<&'a [u8], H3Error>;
@@ -669,10 +669,9 @@ pub mod frame {
             Ok(())
         })
     }
-    #[doc = "Encodes a slice of origin byte slices into a complete RFC 9412 `ORIGIN` (`0x0c`) HTTP/3 frame in `out` with zero temporary allocations."]
-    #[inline(always)]
-    pub fn encode_h3_origin<S: ByteSink + ?Sized>(origins: &[&[u8]], out: &mut S) -> Result<usize, H3Error> {
-        encode_h3_origin_dyn(origins, &mut as_dyn_sink(out))
+    frame_fns! { @sink
+        #[doc = "Encodes a slice of origin byte slices into a complete RFC 9412 `ORIGIN` (`0x0c`) HTTP/3 frame in `out` with zero temporary allocations."] #[inline(always)]
+        pub fn encode_h3_origin(origins: &[&[u8]], out: &mut S) -> Result<usize, H3Error> = encode_h3_origin_dyn(origins, &mut as_dyn_sink(out));
     }
     #[inline(never)]
     fn encode_h3_settings_dyn(settings: &[H3Setting], out: &mut dyn ByteSink) -> Result<usize, H3Error> {
@@ -698,14 +697,11 @@ pub mod frame {
             Ok(())
         })
     }
-    #[doc = "Encodes a slice of [`H3Setting`] entries into a complete `SETTINGS` HTTP/3 frame in `out` with zero temporary allocations."]
-    #[inline(always)]
-    pub fn encode_h3_settings<S: ByteSink + ?Sized>(settings: &[H3Setting], out: &mut S) -> Result<usize, H3Error> {
-        encode_h3_settings_dyn(settings, &mut as_dyn_sink(out))
+    frame_fns! { @sink
+        #[doc = "Encodes a slice of [`H3Setting`] entries into a complete `SETTINGS` HTTP/3 frame in `out` with zero temporary allocations."] #[inline(always)]
+        pub fn encode_h3_settings(settings: &[H3Setting], out: &mut S) -> Result<usize, H3Error> = encode_h3_settings_dyn(settings, &mut as_dyn_sink(out));
     }
-    fn decode_single_varint(payload: &[u8]) -> Result<u64, H3Error> {
-        decode_varint(payload).ok().filter(|&(_, n)| n == payload.len()).map(|(v, _)| v).ok_or(H3Error::FrameError)
-    }
+    frame_fns! { fn decode_single_varint(payload: &[u8]) -> Result<u64, H3Error> = decode_varint(payload).ok().filter(|&(_, n)| n == payload.len()).map(|(v, _)| v).ok_or(H3Error::FrameError); }
     #[inline(always)]
     fn slice_frame_payload(buf: &[u8], hdr_len: usize, length: u64, max_payload_len: usize) -> Result<(&[u8], usize), H3Error> {
         let payload_len = usize::try_from(length).map_err(|_| H3Error::FrameTooLarge)?;
@@ -804,16 +800,13 @@ pub mod frame {
         let (hdr, payload) = H3FrameHeaderBuf::for_frame(frame)?;
         crate::write_atomic(out, |out| {
             out.try_extend_from_slice(hdr.as_bytes())?;
-            if !payload.is_empty() {
-                out.try_extend_from_slice(payload)?;
-            }
+            out.try_extend_from_slice(payload)?;
             Ok(())
         })
     }
-    #[doc = "Encodes a typed [`H3Frame`] into `out`, returning the number of bytes written."]
-    #[inline(always)]
-    pub fn encode_h3_frame<S: ByteSink + ?Sized>(frame: &H3Frame<'_>, out: &mut S) -> Result<usize, H3Error> {
-        encode_h3_frame_dyn(frame, &mut as_dyn_sink(out))
+    frame_fns! { @sink
+        #[doc = "Encodes a typed [`H3Frame`] into `out`, returning the number of bytes written."] #[inline(always)]
+        pub fn encode_h3_frame(frame: &H3Frame<'_>, out: &mut S) -> Result<usize, H3Error> = encode_h3_frame_dyn(frame, &mut as_dyn_sink(out));
     }
     /// Stack-allocated HTTP/3 frame header prefix buffer (`<= 24` bytes) for zero-copy vectored output.
     ///
@@ -839,22 +832,13 @@ pub mod frame {
     impl H3FrameHeaderBuf {
         /// Maximum encoded prefix length in bytes (`Type` + `Length` + optional leading varint ID = `3 * 8`).
         pub const MAX_LEN: usize = 24;
-        #[doc = "Encodes an [`H3FrameHeader`] (`Type` + `Length`) into a stack-allocated [`H3FrameHeaderBuf`]."]
-        #[inline]
-        pub fn encode_header(header: H3FrameHeader) -> Result<Self, H3Error> {
-            let mut buf = [0u8; Self::MAX_LEN];
-            let len = header.encode_into_slice(&mut buf)?;
-            Ok(Self { buf, len: len as u8 })
-        }
-        #[doc = "Encodes an HTTP/3 `DATA` (`0x00`) frame header for `payload_len` bytes onto the stack."]
-        #[inline]
-        pub fn encode_data_header(payload_len: u64) -> Result<Self, H3Error> {
-            Self::encode_header(H3FrameHeader { frame_type: H3FrameType::Data, length: payload_len })
-        }
-        #[doc = "Encodes an HTTP/3 `HEADERS` (`0x01`) frame header for `encoded_len` bytes onto the stack."]
-        #[inline]
-        pub fn encode_headers_header(encoded_len: u64) -> Result<Self, H3Error> {
-            Self::encode_header(H3FrameHeader { frame_type: H3FrameType::Headers, length: encoded_len })
+        frame_fns! {
+            #[doc = "Encodes an [`H3FrameHeader`] (`Type` + `Length`) into a stack-allocated [`H3FrameHeaderBuf`]."] #[inline]
+            pub fn encode_header(header: H3FrameHeader) -> Result<Self, H3Error> = { let mut buf = [0u8; Self::MAX_LEN]; let len = header.encode_into_slice(&mut buf)?; Ok(Self { buf, len: len as u8 }) };
+            #[doc = "Encodes an HTTP/3 `DATA` (`0x00`) frame header for `payload_len` bytes onto the stack."] #[inline]
+            pub fn encode_data_header(payload_len: u64) -> Result<Self, H3Error> = Self::encode_header(H3FrameHeader { frame_type: H3FrameType::Data, length: payload_len });
+            #[doc = "Encodes an HTTP/3 `HEADERS` (`0x01`) frame header for `encoded_len` bytes onto the stack."] #[inline]
+            pub fn encode_headers_header(encoded_len: u64) -> Result<Self, H3Error> = Self::encode_header(H3FrameHeader { frame_type: H3FrameType::Headers, length: encoded_len });
         }
         fn encode_varint_prefixed(frame_type: H3FrameType, id: u64, tail_len: usize) -> Result<Self, H3Error> {
             let id_len = varint_len(id).ok_or(H3Error::VarIntOverflow)?;
@@ -890,20 +874,10 @@ pub mod frame {
             };
             Ok((hdr, payload))
         }
-        #[doc = "Returns the encoded frame header prefix bytes."]
-        #[inline(always)]
-        pub const fn as_bytes(&self) -> &[u8] {
-            self.buf.split_at(self.len as usize).0
-        }
-        #[doc = "Returns the encoded frame header prefix length in bytes."]
-        #[inline(always)]
-        pub const fn len(&self) -> usize {
-            self.len as usize
-        }
-        #[doc = "Returns `true` if the encoded prefix length is zero."]
-        #[inline(always)]
-        pub const fn is_empty(&self) -> bool {
-            self.len == 0
+        frame_fns! {
+            #[doc = "Returns the encoded frame header prefix bytes."] #[inline(always)] pub const fn as_bytes(&self) -> &[u8] = self.buf.split_at(self.len as usize).0;
+            #[doc = "Returns the encoded frame header prefix length in bytes."] #[inline(always)] pub const fn len(&self) -> usize = self.len as usize;
+            #[doc = "Returns `true` if the encoded prefix length is zero."] #[inline(always)] pub const fn is_empty(&self) -> bool = self.len == 0;
         }
         /// Returns the `[header_bytes, payload]` slice pair for `no_std` vectored writers.
         #[inline(always)]
@@ -926,26 +900,21 @@ pub mod frame {
     #[cfg(feature = "std")]
     fn write_all_io_slices<W: std::io::Write + ?Sized>(mut bufs: &mut [std::io::IoSlice<'_>], writer: &mut W) -> std::io::Result<usize> {
         let mut total = 0usize;
-        while !bufs.is_empty() {
-            while let Some(first) = bufs.first()
-                && first.is_empty()
-            {
+        loop {
+            while bufs.first().is_some_and(|b| b.is_empty()) {
                 bufs = &mut bufs[1..];
             }
-            if bufs.is_empty() {
-                break;
-            }
+            ret_if!(bufs.is_empty(), Ok(total));
             match writer.write_vectored(bufs) {
                 Ok(0) => return Err(std::io::Error::new(std::io::ErrorKind::WriteZero, "failed to write whole HTTP/3 frame")),
                 Ok(n) => {
                     total = total.saturating_add(n);
                     std::io::IoSlice::advance_slices(&mut bufs, n);
                 }
-                Err(err) if err.kind() == std::io::ErrorKind::Interrupted => continue,
+                Err(err) if err.kind() == std::io::ErrorKind::Interrupted => {}
                 Err(err) => return Err(err),
             }
         }
-        Ok(total)
     }
     /// Writes a typed [`H3Frame`] to `writer` using vectored [`std::io::IoSlice`] I/O without copying the frame payload into an intermediate buffer, returning total wire bytes written.
     ///
@@ -986,14 +955,6 @@ pub mod frame {
         vec.push(std::io::IoSlice::new(hdr.as_bytes()));
         vec.extend_from_slice(chunks);
         write_all_io_slices(&mut vec, writer)
-    }
-    macro_rules! frame_fns {
-        (@sink $($(#[$m:meta])* $vis:vis fn $fn:ident($($sig:tt)*) -> $ret:ty = $body:expr;)*) => {
-            $($(#[$m])* $vis fn $fn<S: ByteSink + ?Sized>($($sig)*) -> $ret { $body })*
-        };
-        ($($(#[$m:meta])* $vis:vis $(const $(@$c:tt)?)? fn $fn:ident($($sig:tt)*) -> $ret:ty = $body:expr;)*) => {
-            $($(#[$m])* $vis $(const $($c)?)? fn $fn($($sig)*) -> $ret { $body })*
-        };
     }
     impl UniStreamType {
         frame_fns! {
