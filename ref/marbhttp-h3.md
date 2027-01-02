@@ -2,7 +2,7 @@
 
 `marbhttp-h3` is a pure-safe (`#![forbid(unsafe_code)]`), `no_std + alloc` HTTP/3 (RFC 9114), QPACK (RFC 9204), QUIC Compatible Version Negotiation (RFC 9368), MASQUE (`CONNECT-UDP` RFC 9298 / `CONNECT-IP` RFC 9484 + ICMP / RFC 9209 `Proxy-Status`), WebTransport, qlog, and QUIC lifecycle state-machine crate with zero default external dependencies and opt-in adapters for `quinn-proto`, `quinn` (async Tokio + `QuinnH3ClientPool` + `ZeroRttSettingsCache`), and `tokio-quiche`.
 
-- **Crate root**: `marbhttp-h3/src/lib.rs` (audited at `HEAD` `640119ef`)
+- **Crate root**: `marbhttp-h3/src/lib.rs` (audited at `HEAD` `4a204342`, post-PR `#1113`; includes Wave 126-C P1/P2, async driver & perf fixes)
 - **Safety & Attributes**: `#![cfg_attr(not(feature = "std"), no_std)]`, `#![forbid(unsafe_code)]`, `#![deny(missing_docs)]`
 - **Dependencies**: `marbhttp-header-secure` (`default-features = false, features = ["alloc", "proto-h2-h3"]`); optional `quinn-proto`, `quinn` + `tokio` + `bytes` (+ `marbhttp-header-secure/pool`), `tokio-quiche`.
 - **Features**: `default = ["std"]`, `alloc = []`, `std = ["alloc", "marbhttp-header-secure/std"]`, `quinn-proto`, `quinn-proto-ring`, `quinn`, `tokio-quiche`.
@@ -11,31 +11,41 @@
 
 ## Part 1: Structure, Module Hierarchy & Cross-Crate Communication
 
-### Directory & File Tree (`11` source modules, `18,989` LOC at `HEAD` `640119ef`)
+### Directory & File Tree (`11` source modules, `19,531` LOC at `HEAD` `4a204342` — `0` Omitted)
 
 ```text
 marbhttp-h3/
-├── Cargo.toml                        # [package.metadata.docs.rs] features = ["std", "quinn-proto", "quinn-proto-ring", "quinn"]
-├── README.md
-├── examples/h3_roundtrip.rs          (87 lines)
+├── marbhttp-h3/Cargo.toml (59L)      # [package.metadata.docs.rs] features = ["std", "quinn-proto", "quinn-proto-ring", "quinn"]
+├── marbhttp-h3/LICENSE-APACHE (201L) / marbhttp-h3/LICENSE-MIT (19L)
+├── marbhttp-h3/README.md (161L)
+├── marbhttp-h3/examples/h3_roundtrip.rs (87L)
 ├── src/
-│   ├── lib.rs          (1,389 lines) # H3ErrorCode, QuicTransportErrorCode, varint, frame (H3Frame/Capsule/IoSlice), huffman, validate, early_data, crate-root re-exports
-│   ├── qpack.rs        (2,555 lines) # RFC 9204 99-entry static table, QpackDynamicTable, QpackScratch, QpackDecoder (qpack+qpack_enc = 4,905 LOC)
-│   ├── qpack_enc.rs    (2,350 lines) # QpackEncoder, single-pass StageBuf sinks, blocked-stream & section-ack tracking (caches in header-secure::proto_shared)
-│   ├── conn_state.rs   (1,028 lines) # Per-stream/push/WebTransport state, WtFlowControlState, H3PriorityScheduler -> proto_shared::SlabPriorityScheduler<u64>
-│   ├── conn.rs         (2,934 lines) # H3Connection sans-IO state machine (control, QPACK, request, push, WT, datagrams, 0-RTT)
-│   ├── quic.rs         (1,142 lines) # QUIC v1/v2 headers, RFC 9368 Compatible Version Negotiation, CONNECTION_CLOSE, 0-RTT, QuicLifecycle, GSO/GRO
-│   ├── masque.rs         (698 lines) # RFC 9298 CONNECT-UDP, RFC 9484 CONNECT-IP (O(log N) ConnectIpSession), IP/ICMP & RFC 9209 Proxy-Status delegation, StageBuf
-│   ├── webtransport.rs   (127 lines) # Thin wrapper delegating to marbhttp-header-secure::webtransport + H3OriginPolicy
-│   ├── qlog.rs           (266 lines) # H3ConnectionStats, H3QlogEvent, H3QlogObserver, RFC 7464 JSON-seq collector
-│   ├── transport.rs    (3,475 lines) # QuicTransport trait, H3TransportDriver (GSO/GRO/ECN wired), QuinnProtoTransport & TokioQuicheTransport
-│   └── quinn_async.rs  (3,025 lines) # #[cfg(feature = "quinn")] ZeroRttSettingsCache, QuinnH3Connection (0-RTT), Bidi/Send/Recv, Masque/WT, QuinnH3ClientPool (MuxClientPoolCore)
-└── tests/
-    ├── integration.rs                # Consolidated integration test binary
-    ├── cases/ (12 case modules)      # conformance_and_parity, conn, ext_uni_qlog_stats, masque, p1_p2_insights,
-    │                                 # perf_and_compaction, push_wt_capsules, qpack, quinn_async, transport, wave122b, wave124_h3
-    └── common/ (9 files)             # mod, core, mock_transport, qpack_pair, quiche_loopback, quinn_loopback,
-                                      # quinn_proto_loopback, test_cert, wt
+│   ├── marbhttp-h3/src/lib.rs          (1,397 lines) # H3ErrorCode, QuicTransportErrorCode, varint, frame (H3Frame/Capsule/IoSlice), huffman, validate, early_data, crate-root re-exports
+│   ├── marbhttp-h3/src/qpack.rs        (2,566 lines) # RFC 9204 99-entry static table, QpackDynamicTable, QpackScratch, QpackDecoder (qpack+qpack_enc = 4,899 LOC)
+│   ├── marbhttp-h3/src/qpack_enc.rs    (2,333 lines) # QpackEncoder, single-pass StageBuf sinks, blocked-stream & section-ack tracking (caches in header-secure::proto_shared)
+│   ├── marbhttp-h3/src/conn_state.rs   (1,046 lines) # Per-stream/push/WebTransport state, WtFlowControlState, H3PriorityScheduler -> proto_shared::SlabPriorityScheduler<u64>
+│   ├── marbhttp-h3/src/conn.rs         (2,948 lines) # H3Connection sans-IO state machine (control, QPACK, request, push, WT, datagrams, 0-RTT)
+│   ├── marbhttp-h3/src/quic.rs         (1,142 lines) # QUIC v1/v2 headers, RFC 9368 Compatible Version Negotiation, CONNECTION_CLOSE, 0-RTT, QuicLifecycle, GSO/GRO
+│   ├── marbhttp-h3/src/masque.rs         (865 lines) # RFC 9298 CONNECT-UDP, RFC 9484 CONNECT-IP (O(log N) ConnectIpSession), IP/ICMP & RFC 9209 Proxy-Status delegation, StageBuf
+│   ├── marbhttp-h3/src/webtransport.rs   (127 lines) # Thin wrapper delegating to marbhttp-header-secure::webtransport + H3OriginPolicy
+│   ├── marbhttp-h3/src/qlog.rs           (266 lines) # H3ConnectionStats, H3QlogEvent, H3QlogObserver, RFC 7464 JSON-seq collector
+│   ├── marbhttp-h3/src/transport.rs    (3,536 lines) # QuicTransport trait, H3TransportDriver (GSO/GRO/ECN wired), QuinnProtoTransport & TokioQuicheTransport
+│   └── marbhttp-h3/src/quinn_async.rs  (3,305 lines) # #[cfg(feature = "quinn")] ZeroRttSettingsCache, QuinnH3Connection (0-RTT), Bidi/Send/Recv, Masque/WT, QuinnH3ClientPool (MuxClientPoolCore)
+└── tests/ (22 files — complete index)
+    ├── marbhttp-h3/tests/integration.rs (45L)
+    ├── cases/ (12 case modules):
+    │   marbhttp-h3/tests/cases/conformance_and_parity.rs (485L), marbhttp-h3/tests/cases/conn.rs,
+    │   marbhttp-h3/tests/cases/ext_uni_qlog_stats.rs (460L), marbhttp-h3/tests/cases/masque.rs (1,008L),
+    │   marbhttp-h3/tests/cases/p1_p2_insights.rs (927L), marbhttp-h3/tests/cases/perf_and_compaction.rs (142L),
+    │   marbhttp-h3/tests/cases/push_wt_capsules.rs, marbhttp-h3/tests/cases/qpack.rs,
+    │   marbhttp-h3/tests/cases/quinn_async.rs (2,899L), marbhttp-h3/tests/cases/transport.rs (3,246L),
+    │   marbhttp-h3/tests/cases/wave122b.rs, marbhttp-h3/tests/cases/wave124_h3.rs (348L)
+    └── common/ (9 files):
+        marbhttp-h3/tests/common/mod.rs (28L), marbhttp-h3/tests/common/core.rs (139L),
+        marbhttp-h3/tests/common/mock_transport.rs (270L), marbhttp-h3/tests/common/qpack_pair.rs (53L),
+        marbhttp-h3/tests/common/quiche_loopback.rs (220L), marbhttp-h3/tests/common/quinn_loopback.rs (251L),
+        marbhttp-h3/tests/common/quinn_proto_loopback.rs (391L), marbhttp-h3/tests/common/test_cert.rs (19L),
+        marbhttp-h3/tests/common/wt.rs (67L)
 ```
 
 ### Layered Architecture

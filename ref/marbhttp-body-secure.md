@@ -1,8 +1,8 @@
 # `marbhttp-body-secure` — Technical Reference
 
-`marbhttp-body-secure` provides fail-closed, DoS-hardened HTTP/1.1 body decoders, encoders, decompression-bomb guards, hardened `Content-Encoding` transcoders, slow-body timeout guards, and constant-time RFC 9530 digest verifiers layered directly over `marbhttp-body` and `marbhttp-header-secure` (`6` source modules, `2,734` LOC at `HEAD` `640119ef`; `18` total source modules together with `marbhttp-body`).
+`marbhttp-body-secure` provides fail-closed, DoS-hardened HTTP/1.1 body decoders, encoders, decompression-bomb guards, hardened `Content-Encoding` transcoders, slow-body timeout guards, and constant-time RFC 9530 digest verifiers layered directly over `marbhttp-body` and `marbhttp-header-secure` (`6` source modules, `2,796` LOC at `HEAD` `4a204342`, post-PR `#1113`; `18` total source modules together with `marbhttp-body`).
 
-- **Crate root**: `marbhttp-body-secure/src/lib.rs` (audited at `HEAD` `640119ef`)
+- **Crate root**: `marbhttp-body-secure/src/lib.rs` (audited at `HEAD` `4a204342`)
 - **Safety & Attributes**: `#![cfg_attr(not(feature = "std"), no_std)]`, `#![forbid(unsafe_code)]`, `#![deny(missing_docs)]`
 - **Dependencies**: `marbhttp-body` (`default-features = false`), `marbhttp-header-secure` (`default-features = false`). Zero external runtime dependencies.
 - **Features (`marbhttp-body-secure/Cargo.toml`)**: `default = ["std", "deflate", "brotli", "zstd"]`, `alloc = ["marbhttp-body/alloc", "marbhttp-header-secure/alloc"]`, `std = ["alloc", "marbhttp-body/std", "marbhttp-header-secure/std", "deflate", "brotli", "zstd"]`, `deflate = ["alloc", "marbhttp-body/deflate"]`, `brotli = ["alloc", "marbhttp-body/brotli"]`, `zstd = ["alloc", "marbhttp-body/zstd"]`. Single-codec `no_std` builds (`--no-default-features --features deflate|brotli|zstd`) are independently verified in `scripts/run_no_std_tests.sh` and `.githooks/pre-push`.
@@ -11,29 +11,31 @@
 
 ## Part 1: Structure, Module Hierarchy & Threat Model
 
-### Directory & File Tree (`6` source modules, `2,734` LOC at `HEAD` `640119ef`)
+### Directory & File Tree (`6` source modules, `2,796` LOC at `HEAD` `4a204342` — `0` Omitted)
 
 ```text
 marbhttp-body-secure/
-├── Cargo.toml
-├── README.md
-├── examples/secure_chunked.rs     (16 lines) # Self-contained secure chunked + trailer validation example
+├── marbhttp-body-secure/Cargo.toml
+├── marbhttp-body-secure/LICENSE-APACHE (201L) / marbhttp-body-secure/LICENSE-MIT (20L)
+├── marbhttp-body-secure/README.md (222L)
+├── marbhttp-body-secure/examples/secure_chunked.rs (16L) # Self-contained secure chunked + trailer validation example
 ├── src/
-│   ├── lib.rs       (1,493 lines) # SecureBodyConfig, SecureAllowlistConfig, TrailerAllowlist wrapper,
-│   │                              # SecureNdjsonConfig, SecureDecompressionConfig, SecureTranscodeConfig,
-│   │                              # SecureContentTranscoder, Secure*Decoder/Encoder/Reader/Writer aliases
-│   ├── multipart.rs   (278 lines) # SecureMultipartConfig, SecureMultipartEncodePolicy, random boundary gen
-│   ├── form.rs         (93 lines) # SecureFormConfig, SecureFormDecoder/Encoder/Reader/Writer
-│   ├── sse.rs         (116 lines) # SecureSseConfig, SecureSseEncodePolicy, SecureSseDecoder/Encoder/Reader/Writer
-│   ├── timeout.rs     (434 lines) # BodyClock, StdMonotonicClock, BodyTimeoutGuard (inline u64 fast path), TimeoutBody/Reader
-│   └── digest.rs      (320 lines) # constant_time_eq, DigestVerifier, VerifyDigestBody, VerifyDigestReader
-└── tests/
-    ├── integration.rs             # Consolidated integration test binary
-    ├── common/clock.rs            # Deterministic BodyClock test mock
-    ├── mp_common/mod.rs           # Shared multipart test fixture helpers
-    └── cases/ (10 case modules)   # api_coverage.rs, body_trait.rs, chunked.rs, competitor_parity.rs,
-                                   # decompression_policy.rs, digest_verify.rs, multipart.rs,
-                                   # secure_transcode.rs, sse_form.rs, streaming_secure.rs
+│   ├── marbhttp-body-secure/src/lib.rs       (1,555 lines) # SecureBodyConfig, SecureAllowlistConfig, TrailerAllowlist wrapper, SecureNdjsonConfig, SecureDecompressionConfig, SecureTranscodeConfig, SecureContentTranscoder, Secure*Decoder/Encoder/Reader/Writer aliases
+│   ├── marbhttp-body-secure/src/multipart.rs   (278 lines) # SecureMultipartConfig, SecureMultipartEncodePolicy, random boundary gen
+│   ├── marbhttp-body-secure/src/form.rs         (93 lines) # SecureFormConfig, SecureFormDecoder/Encoder/Reader/Writer
+│   ├── marbhttp-body-secure/src/sse.rs         (116 lines) # SecureSseConfig, SecureSseEncodePolicy, SecureSseDecoder/Encoder/Reader/Writer
+│   ├── marbhttp-body-secure/src/timeout.rs     (434 lines) # BodyClock, StdMonotonicClock, BodyTimeoutGuard (inline u64 fast path), TimeoutBody/Reader
+│   └── marbhttp-body-secure/src/digest.rs      (320 lines) # constant_time_eq, DigestVerifier, VerifyDigestBody, VerifyDigestReader
+└── tests/ (13 files — complete index)
+    ├── marbhttp-body-secure/tests/integration.rs (30L)
+    ├── marbhttp-body-secure/tests/common/clock.rs (50L)
+    ├── marbhttp-body-secure/tests/mp_common/mod.rs
+    └── cases/ (10 case modules):
+        marbhttp-body-secure/tests/cases/api_coverage.rs (240L), marbhttp-body-secure/tests/cases/body_trait.rs (217L),
+        marbhttp-body-secure/tests/cases/chunked.rs, marbhttp-body-secure/tests/cases/competitor_parity.rs (288L),
+        marbhttp-body-secure/tests/cases/decompression_policy.rs, marbhttp-body-secure/tests/cases/digest_verify.rs,
+        marbhttp-body-secure/tests/cases/multipart.rs (580L), marbhttp-body-secure/tests/cases/secure_transcode.rs (374L),
+        marbhttp-body-secure/tests/cases/sse_form.rs (346L), marbhttp-body-secure/tests/cases/streaming_secure.rs (477L)
 ```
 
 ### Cross-Crate Architecture & Policy Injection

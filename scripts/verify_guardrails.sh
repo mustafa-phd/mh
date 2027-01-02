@@ -1203,42 +1203,95 @@ if os.path.isfile(fetch_script_path) and os.path.isfile(rfc_conf_path):
             errors.append(f"corpora-sync-drift: expected in rfc_conformance.rs but missing from fetch_official_corpora.sh: {only_consumed}")
         corpora_synced_count = len(fetched_suites & consumed_suites)
 
-# 8c. Root TECH_AND_STANDARDS.md inventory guardrail (existence, <=220 char lines, valid backticked repo paths)
+# 8c. Root TECH_AND_STANDARDS.md inventory guardrail (existence, <=220 char lines, valid backticked repo paths,
+# unambiguous Used/Not Used table statuses, and referenced Rust symbol existence)
 tech_standards_path = "TECH_AND_STANDARDS.md"
 tech_standards_refs_verified = 0
+tech_standards_symbols_verified = 0
 tech_standards_long_lines = 0
+tech_lines = []
 if not os.path.isfile(tech_standards_path) or os.path.getsize(tech_standards_path) == 0:
     errors.append("tech-standards-missing: root TECH_AND_STANDARDS.md is missing or empty")
 else:
     tech_repo_path_re = re.compile(
         r'`((?:(?:marbhttp-[a-z0-9-]+|bench|scripts|verification|ref|fuzz|\.githooks|\.github)/[^`\s]+|Cargo\.toml|Cargo\.lock|README\.md|TECH_AND_STANDARDS\.md|rustfmt\.toml))(?:\s[^`]*)?`'
     )
+    tech_rs_paren_re = re.compile(
+        r'`((?:marbhttp-[a-z0-9-]+|bench|fuzz)/[^`\s]*\.rs(?:\}|[^`\s]*))`\s*\(([^)]+)\)'
+    )
+    tech_sym_tok_re = re.compile(r'`([A-Za-z_][A-Za-z0-9_]*(?:::[A-Za-z_][A-Za-z0-9_]*)*)`')
+
+    def expand_brace_paths(raw_ref):
+        bm = re.match(r'^([^{]*)\{([^}]+)\}(.*)$', raw_ref)
+        if not bm:
+            return [raw_ref]
+        pre, mid, suf = bm.group(1), bm.group(2), bm.group(3)
+        return [pre + part.strip() + suf for part in mid.split(",") if part.strip() and "*" not in part]
+
+    def looks_like_rust_symbol(tok):
+        leaf = tok.split("::")[-1]
+        if leaf in ("httpbin_mh", "no_std", "x86_64"):
+            return False
+        if re.match(r'^[A-Z][a-z0-9]+[A-Za-z0-9_]*$', leaf):
+            return True
+        if re.match(r'^[A-Z][A-Z0-9]*_[A-Z0-9_]+$', leaf):
+            return True
+        if re.match(r'^[a-z][a-z0-9]*_[a-z0-9_]+$', leaf):
+            return True
+        return False
+
     with open(tech_standards_path, "r", encoding="utf-8") as fh:
         tech_lines = fh.read().splitlines()
     for lineno, line in enumerate(tech_lines, 1):
         if len(line) > 220:
             tech_standards_long_lines += 1
             errors.append(f"tech-standards-line-too-long: {tech_standards_path}:{lineno}: line length {len(line)} > 220")
+        if line.startswith("|") and not line.startswith("|---") and "| Status |" not in line:
+            cols = [c.strip() for c in line.strip().strip("|").split("|")]
+            if len(cols) >= 3:
+                status_col = cols[2] if (len(cols) == 4 and re.match(r'^\d+[a-z]?$', cols[0])) else cols[1]
+                if status_col not in ("**Used**", "**Not Used**"):
+                    errors.append(
+                        f"tech-standards-invalid-status: {tech_standards_path}:{lineno}: "
+                        f"expected **Used** or **Not Used**, got `{status_col}`"
+                    )
         for m in tech_repo_path_re.finditer(line):
             raw_ref = m.group(1)
             if "*" in raw_ref:
                 continue
-            bm = re.match(r'^([^{]*)\{([^}]+)\}(.*)$', raw_ref)
-            if bm:
-                pre, mid, suf = bm.group(1), bm.group(2), bm.group(3)
-                for part in (p.strip() for p in mid.split(",")):
-                    if not part or "*" in part:
-                        continue
-                    expanded = pre + part + suf
-                    tech_standards_refs_verified += 1
-                    if not os.path.exists(expanded):
-                        errors.append(
-                            f"tech-standards-dead-ref: {tech_standards_path}:{lineno}: missing path `{expanded}` (from `{raw_ref}`)"
-                        )
-            else:
+            sym_spec = None
+            if "::" in raw_ref:
+                raw_ref, sym_spec = raw_ref.split("::", 1)
+            for expanded in expand_brace_paths(raw_ref):
                 tech_standards_refs_verified += 1
-                if not os.path.exists(raw_ref):
-                    errors.append(f"tech-standards-dead-ref: {tech_standards_path}:{lineno}: missing path `{raw_ref}`")
+                if not os.path.exists(expanded):
+                    errors.append(
+                        f"tech-standards-dead-ref: {tech_standards_path}:{lineno}: missing path `{expanded}` (from `{m.group(1)}`)"
+                    )
+                elif sym_spec and expanded.endswith(".rs"):
+                    leaf = sym_spec.split("::")[-1].strip()
+                    if leaf and re.match(r'^[A-Za-z_][A-Za-z0-9_]*$', leaf):
+                        tech_standards_symbols_verified += 1
+                        if not rust_file_has_symbol(expanded, leaf):
+                            errors.append(
+                                f"tech-standards-stale-rust-symbol: {tech_standards_path}:{lineno}: "
+                                f"`{expanded}::{sym_spec}` (leaf `{leaf}`) not found in `{expanded}`"
+                            )
+        for m in tech_rs_paren_re.finditer(line):
+            rs_candidates = [p for p in expand_brace_paths(m.group(1)) if p.endswith(".rs") and os.path.isfile(p)]
+            if not rs_candidates:
+                continue
+            for sm in tech_sym_tok_re.finditer(m.group(2)):
+                tok = sm.group(1)
+                if not looks_like_rust_symbol(tok):
+                    continue
+                leaf = tok.split("::")[-1]
+                tech_standards_symbols_verified += 1
+                if not any(rust_file_has_symbol(rp, leaf) for rp in rs_candidates):
+                    errors.append(
+                        f"tech-standards-stale-rust-symbol: {tech_standards_path}:{lineno}: "
+                        f"symbol `{tok}` (leaf `{leaf}`) not found in {rs_candidates}"
+                    )
 
 # 9. aarch64 cfg(target_arch = "aarch64") syntax & safety invariant sweep across marbhttp-header/src/
 aarch64_cfg_blocks_checked = 0
@@ -1701,6 +1754,91 @@ if os.path.isdir(rattle_root):
                     f"rattle-domain-dedup-exec-regression: domain `{dname}` dedup_exec_pct={d_dedup_pct:.1f}% < PR #1065 floor 50.0%"
                 )
 
+# 10b. Live key counts & table status drift checks for TECH_AND_STANDARDS.md
+if tech_lines:
+    tech_text = "\n".join(tech_lines)
+
+    def find_tech_row(prefix):
+        for ln in tech_lines:
+            if ln.startswith(prefix):
+                return ln
+        return None
+
+    fuzz_targets_count = 0
+    for fdir in ("fuzz/fuzz_targets", "marbhttp-header/fuzz/fuzz_targets"):
+        if os.path.isdir(fdir):
+            fuzz_targets_count += sum(1 for fn in os.listdir(fdir) if fn.endswith(".rs"))
+    fuzz_seeds_count = 0
+    if os.path.isdir("fuzz/corpus"):
+        for _, _, fns in os.walk("fuzz/corpus"):
+            fuzz_seeds_count += len(fns)
+    rattle_diff_tests_count = 0
+    if os.path.isfile("bench/tests/rattle_differential.rs"):
+        with open("bench/tests/rattle_differential.rs", "r", encoding="utf-8") as rfh:
+            rattle_diff_tests_count = len(re.findall(r'#\[test\]', rfh.read()))
+
+    row_rattle = find_tech_row("| Stage 2 Rattle + Bazel")
+    if row_rattle:
+        for label, val in (
+            ("crates", f"`{rattle_crates_checked}`"),
+            ("specs", f"`{rattle_antt_specs:,}`"),
+            ("kernels", f"`{rattle_total_kernels:,}`"),
+        ):
+            if val not in row_rattle:
+                errors.append(f"tech-standards-count-drift: Stage 2 Rattle row missing live {label} count {val}")
+    row_kani = find_tech_row("| Kani Rust Verifier")
+    if row_kani and f"`{kani_harnesses_audited}`" not in row_kani:
+        errors.append(
+            f"tech-standards-count-drift: Kani row missing live harness total `{kani_harnesses_audited}`"
+        )
+    row_fuzz = find_tech_row("| `libFuzzer` / `cargo-fuzz`")
+    if row_fuzz:
+        if f"`{fuzz_targets_count}` total" not in row_fuzz:
+            errors.append(
+                f"tech-standards-count-drift: libFuzzer row missing live target total `{fuzz_targets_count}` total"
+            )
+        if f"`{fuzz_seeds_count}` seeds" not in row_fuzz:
+            errors.append(
+                f"tech-standards-count-drift: libFuzzer row missing live seed count `{fuzz_seeds_count}` seeds"
+            )
+    row_rdiff = find_tech_row("| `rattle_differential`")
+    if row_rdiff:
+        if f"`{rattle_diff_tests_count}/{rattle_diff_tests_count}`" not in row_rdiff:
+            errors.append(
+                f"tech-standards-count-drift: rattle_differential row missing live test count `{rattle_diff_tests_count}/{rattle_diff_tests_count}`"
+            )
+        if f"`{rattle_total_kernels:,}` kernels" not in row_rdiff:
+            errors.append(
+                f"tech-standards-count-drift: rattle_differential row missing live kernel count `{rattle_total_kernels:,}` kernels"
+            )
+    row_rfc = find_tech_row("| `rfc_conformance`")
+    if row_rfc and f"`{corpora_synced_count}` corpora" not in row_rfc:
+        errors.append(
+            f"tech-standards-count-drift: rfc_conformance row missing live corpora count `{corpora_synced_count}` corpora"
+        )
+    m_sec63 = re.search(r'### 6\.3\b.*?(?=\n### 6\.4\b)', tech_text, re.DOTALL)
+    if m_sec63:
+        sec63_rows = [
+            ln for ln in m_sec63.group(0).splitlines()
+            if re.match(r'^\|\s*\d+[a-z]?\s*\|', ln)
+        ]
+        if len(sec63_rows) != corpora_synced_count:
+            errors.append(
+                f"tech-standards-corpora-table-drift: Section 6.3 lists {len(sec63_rows)} corpora rows != live {corpora_synced_count}"
+            )
+    if os.path.isfile("scripts/_compliance_common.sh"):
+        with open("scripts/_compliance_common.sh", "r", encoding="utf-8") as cfh:
+            has_go_httpbin = "mh_resolve_go_httpbin_bin" in cfh.read()
+        row_go_httpbin = find_tech_row("| `go-httpbin`")
+        if has_go_httpbin and row_go_httpbin and "| **Used** |" not in row_go_httpbin:
+            errors.append("tech-standards-status-drift: `go-httpbin` is wired in scripts/_compliance_common.sh but not marked **Used**")
+    if os.path.isfile("marbhttp-header/src/simd/dispatch.rs"):
+        with open("marbhttp-header/src/simd/dispatch.rs", "r", encoding="utf-8") as dfh:
+            has_sve2_tier = "FEAT_SVE2" in dfh.read()
+        row_sve2 = find_tech_row("| ARM SVE2")
+        if has_sve2_tier and row_sve2 and "| **Used** |" not in row_sve2:
+            errors.append("tech-standards-status-drift: ARM SVE2 dispatch tier exists in marbhttp-header/src/simd/dispatch.rs but not marked **Used**")
+
 if strict_provenance_mode in ("1", "zero") and unapproved_ptr_casts:
     errors.extend(unapproved_ptr_casts)
 
@@ -1725,6 +1863,7 @@ static_payload = {
         "standards_symbols_verified": standards_symbols_verified,
         "standards_test_targets_verified": standards_test_targets_verified,
         "tech_standards_refs_verified": tech_standards_refs_verified,
+        "tech_standards_symbols_verified": tech_standards_symbols_verified,
         "tech_standards_long_lines": tech_standards_long_lines,
         "corpora_synced_count": corpora_synced_count,
         "aarch64_cfg_blocks_checked": aarch64_cfg_blocks_checked,
@@ -1763,7 +1902,7 @@ out_stream.write(
     f"{rattle_total_kernels} kernels / {rattle_total_slice_loop} slice+loop / {rattle_total_fn_loc} fn LOC across {len(rattle_domain_coverage)} domains, "
     f"{citations_checked} Rust symbol citations verified), {kani_harnesses_audited} Kani harnesses audited, "
     f"{standards_docs_checked} standards docs checked ({standards_refs_verified} path refs, {standards_symbols_verified} Rust symbols, {standards_test_targets_verified} test targets verified), "
-    f"TECH_AND_STANDARDS.md ({tech_standards_refs_verified} path refs verified, {tech_standards_long_lines} lines >220 chars), "
+    f"TECH_AND_STANDARDS.md ({tech_standards_refs_verified} path refs, {tech_standards_symbols_verified} Rust symbols verified, {tech_standards_long_lines} lines >220 chars), "
     f"{corpora_synced_count} official corpora synchronized, "
     f"{aarch64_cfg_blocks_checked} aarch64 cfg blocks & {aarch64_neon_fns_checked} NEON fns verified; "
     f"0 forbidden attributes, 0 inline #[cfg(test)], 0 hot-path/unaudited panic ops, "

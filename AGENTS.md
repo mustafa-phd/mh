@@ -1,8 +1,8 @@
 # AGENTS.md
 
-Guardrails for contributors and automated coding agents working in `mustafa-phd/mh` (`HEAD` `fb9fb223`, post-PR
-`#1082`; `112` library `src/*.rs` files / `123,712` LOC across `6` crates; `305` tracked `*.rs` files /
-`266,795` LOC total).
+Guardrails for contributors and automated coding agents working in `mustafa-phd/mh` (`HEAD` `4a204342`, post-PR
+`#1113`; `112` library `src/*.rs` files / `127,153` LOC across `6` crates; `316` tracked `*.rs` files /
+`278,109` LOC total).
 
 ## Invariants to Preserve
 
@@ -50,14 +50,14 @@ git config core.hooksPath .githooks
   `bash scripts/verify_guardrails.sh --pre-commit --strict-provenance "$@"` — enforcing all static/formal/Kani/
   standards guardrails, `rattle_differential`, locked metadata across workspace + both fuzz crates, workspace +
   tracked + standalone competitor + fuzz `rustfmt`, and full `no_std`/`alloc`/workspace/feature/fuzz Clippy.
-- **`.githooks/pre-push`** (`196` lines): runs `mh_check_lockfiles`, `mh_check_standards_docs pre-push` +
-  `verify_guardrails.sh --strict-provenance --skip-aarch64`, `scripts/test_debug_fast.sh`, release workspace
-  tests, `rfc_conformance`, `httpbin_mh` smoke & parity tests, `check_bytesink_bloat.sh`, `sec_diff`, `difffuzz`,
-  `fuzz_all`, `proto_harness --features h3-quic --self-test`, warning-free `cargo doc` across 5 feature matrices,
-  `no_std`/`alloc`/single-codec tests, H2 `tokio-async` + `bench --all-features` + H3 Quinn Clippy & tests, all
-  5 x86-64 SIMD tiers + `simd-tier-override`, `aarch64` cross-check/QEMU NEON tests, `miri_verify.sh`, optional
-  Kani (`STRICT_KANI=1`) & `tokio-quiche`, offline competitor tests + `test_merge_report.py`, and competitor/fuzz
-  `rustfmt` + check + Clippy.
+- **`.githooks/pre-push`** (`169` lines): runs `mh_check_lockfiles`, `mh_check_standards_docs pre-push` +
+  `scripts/verify_guardrails.sh --strict-provenance --skip-aarch64`, `scripts/test_debug_fast.sh`, release workspace
+  tests, `rfc_conformance`, `httpbin_mh` smoke & parity tests, `bench/verify/check_bytesink_bloat.sh`, `sec_diff`,
+  `difffuzz`, `fuzz_all`, `proto_harness --features h3-quic --self-test`, warning-free `cargo doc` across 5 feature
+  matrices, `no_std`/`alloc`/single-codec tests, H2 `tokio-async` + `bench --all-features` + H3 Quinn Clippy &
+  tests, all 5 x86-64 SIMD tiers + `simd-tier-override`, `aarch64` cross-check/QEMU NEON tests,
+  `scripts/miri_verify.sh`, optional Kani (`STRICT_KANI=1`) & `tokio-quiche`, offline competitor tests +
+  `bench/competitors_ext/test_merge_report.py`, and competitor/fuzz `rustfmt` + check + Clippy.
 
 Run all of the following locally before opening or updating a PR (use `bash scripts/test_debug_fast.sh` as the
 primary fast debug test entry point — workspace `--lib --tests --bins` plus parallel per-crate doctests in under
@@ -131,7 +131,7 @@ cargo clippy --no-deps -p marbhttp-h3 --features tokio-quiche --all-targets -- -
 cargo test -p marbhttp-h3 --features tokio-quiche --lib --tests
 # Requires nightly toolchain with miri and rust-src components
 bash scripts/miri_verify.sh --quick
-# Requires cargo-kani (`136` total harnesses: `96` bench + `40` marbhttp-header; set `STRICT_KANI=1`)
+# Requires cargo-kani (`142` total harnesses: `102` bench + `40` marbhttp-header; set `STRICT_KANI=1`)
 cargo kani -p bench
 cargo kani -p marbhttp-header
 # Or via guardrails:
@@ -143,9 +143,10 @@ antt check --no-cache verification/antt/src
 ## Formal Verification (Staged AnTT & Rattle)
 
 Formal verification is intentionally decoupled from the 7-crate Cargo workspace and staged into two phases
-(`121` tracked files in `verification/`, `118` scanned; `18` Rattle crates, `2,867` AnTT specs, `2,689`
-`#[total]` kernels / `2,039` slice+loop, `4,758` verified Rust symbol citations, `61,783 / 117,995 = 52.36%`
-`dedup_exec` >= `50%` per-domain ratchet, and `220/220` `rattle_differential` tests):
+(`123` tracked files in `verification/`, `118` scanned; `18` Rattle crates, `3,020` AnTT specs, `2,842`
+`#[total]` kernels / `2,186` slice+loop, `4,940` verified Rust symbol citations, `65,456 / 121,251 = 53.98%`
+`dedup_exec` >= `50%` per-domain ratchet, `9,344/9,344` live diff contracts via `antt_contracts_to_rust.py`, and
+`244/244` `rattle_differential` tests):
 
 - **Stage 1 — Standalone AnTT (`verification/antt/`)**: Build or locate the standalone `antt` CLI from
   `anthropics/rattle` (`antt/` crate) and verify all `21` `.antt` protocol models with zero open goals:
@@ -174,13 +175,15 @@ Formal verification is intentionally decoupled from the 7-crate Cargo workspace 
   mark a Rattle rewrite complete, until Stage 2 compiles the `.rt` implementation and passes full AnTT proof
   verification via `bazel build` with exit code `0`.
 
-Optional official upstream corpora verification (downloads all `27` synchronized official corpora — including
-`http2jp/hpack-test-case`, `httpwg/structured-field-tests`, WPT `urltestdata.json` / `eventsource` / `cookies` /
-`cors` / `csp` / `fetch`, `qpackers/qifs`, `narfindustries/http-garden`, `nodejs/llhttp`, `http-tests/cache-tests`,
-`kazu-yamamoto/h3spec`, RFC 9458 OHTTP, and more — into a local cache without dirtying the git tree):
+Optional official upstream corpora verification (downloads all `34` pinned fetches / `35` synchronized official
+corpora — including `http2jp/hpack-test-case`, `httpwg/structured-field-tests`, WPT `urltestdata.json` /
+`eventsource` / `cookies` / `cors` / `csp` / `fetch` / `websockets` / `compression-dictionary` / `urlpattern` /
+`nosniff` / `content-length` / `content-type` / `stale-while-revalidate` / `content-disposition`, `qpackers/qifs`,
+`narfindustries/http-garden`, `nodejs/llhttp`, `http-tests/cache-tests`, `kazu-yamamoto/h3spec`, RFC 9458 OHTTP,
+RFC 9368 QUIC CVN, and RFC 9209 Proxy-Status — into a local cache without dirtying the git tree):
 
 ```bash
-bench/verify/fetch_official_corpora.sh --dir /tmp/mh_corpora
+bash bench/verify/fetch_official_corpora.sh --dir /tmp/mh_corpora
 cargo run --release -p bench --bin rfc_conformance -- --corpora-dir /tmp/mh_corpora
 ```
 

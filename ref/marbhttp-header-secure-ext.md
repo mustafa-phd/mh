@@ -1,6 +1,6 @@
 # `marbhttp-header-secure` (38 Security, Caching, Negotiation, Extension, Pool, Crypto, OHTTP, MASQUE, Proxy-Status, WebTransport & Shared Codec Modules) — Technical Reference
 
-Detailed reference for the **38 security, RFC 9111 caching, content negotiation, HTTP extension, connection-pool, cryptographic, RFC 9458 OHTTP, RFC 9484 MASQUE IP/ICMP, RFC 9209 Proxy-Status, WebTransport, and shared H2/H3 wire-codec modules** in `marbhttp-header-secure` at `HEAD` `72b1327a`. Every module is `#![forbid(unsafe_code)]`, zero-dependency, and `#![no_std]`-compatible (with optional `alloc` conveniences where noted). See [`ref/marbhttp-header-secure.md`](./marbhttp-header-secure.md) for the crate-wide overview (`52` modules, `53,750` LOC) and [`ref/marbhttp-header-secure-core.md`](./marbhttp-header-secure-core.md) for the 14 core modules.
+Detailed reference for the **38 security, RFC 9111 caching, content negotiation, HTTP extension, connection-pool, cryptographic, RFC 9458 OHTTP, RFC 9484 MASQUE IP/ICMP, RFC 9209 Proxy-Status, WebSocket (`WsCloseHandshake`, RFC 6455/7692), WebTransport, and shared H2/H3 wire-codec modules** in `marbhttp-header-secure` at `HEAD` `4a204342` (post-PR `#1113`). Every module is `#![forbid(unsafe_code)]`, zero-dependency, and `#![no_std]`-compatible (with optional `alloc` conveniences where noted). See [`ref/marbhttp-header-secure.md`](./marbhttp-header-secure.md) for the crate-wide overview (`52` modules, `48,773` LOC) and [`ref/marbhttp-header-secure-core.md`](./marbhttp-header-secure-core.md) for the 14 core modules.
 
 ---
 

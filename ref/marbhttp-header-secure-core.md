@@ -1,34 +1,34 @@
 # `marbhttp-header-secure` (Core 14 Modules) — Technical Reference
 
-`marbhttp-header-secure` is the zero-dependency, `#![forbid(unsafe_code)]`, `#![no_std]`-capable security and protocol foundation shared by all other crates in `mustafa-phd/mh`. See [`ref/marbhttp-header-secure.md`](./marbhttp-header-secure.md) for the crate-wide overview (`52` modules, `53,750` LOC at `HEAD` `72b1327a`). This document covers its **14 core modules** (strict RFC 9110/9112 head validation, anti-smuggling, O(1) header dispatch, `HeaderMap` with zero-copy H2/H3 cleanliness bitmask & `arena`, `RequestHead`/`ResponseHead`, `ByteSink`/`StageSink`/`StackSpillBuf`/`OffsetVecSink`, `TypedHeader`, `uri`, `http1_encode` with `IoSlice` vectored I/O, `trailer_allowlist`, and `range`). For the remaining **38** security, caching, negotiation, extension, pool, crypto, OHTTP, MASQUE, Proxy-Status, WebTransport, and shared H2/H3 codec modules (including `proto_shared.rs`), see [`ref/marbhttp-header-secure-ext.md`](./marbhttp-header-secure-ext.md).
+`marbhttp-header-secure` is the zero-dependency, `#![forbid(unsafe_code)]`, `#![no_std]`-capable security and protocol foundation shared by all other crates in `mustafa-phd/mh`. See [`ref/marbhttp-header-secure.md`](./marbhttp-header-secure.md) for the crate-wide overview (`52` modules, `48,773` LOC at `HEAD` `4a204342`, post-PR `#1113`). This document covers its **14 core modules** (strict RFC 9110/9112 head validation, anti-smuggling, `seed_intmap_entropy`, O(1) header dispatch, `HeaderMap` with zero-copy H2/H3 cleanliness bitmask & `arena`, `RequestHead`/`ResponseHead`, `ByteSink`/`StageSink`/`StackSpillBuf`/`OffsetVecSink`, `TypedHeader`, `uri`, `http1_encode` with `IoSlice` vectored I/O, `trailer_allowlist`, and `range`). For the remaining **38** security, caching, negotiation, extension, pool, crypto, OHTTP, MASQUE, Proxy-Status, WebSocket, WebTransport, and shared H2/H3 codec modules (including `proto_shared.rs`), see [`ref/marbhttp-header-secure-ext.md`](./marbhttp-header-secure-ext.md).
 
 - **Crate root**: `marbhttp-header-secure/src/lib.rs`
 - **Safety & Attributes**: `#![cfg_attr(not(feature = "std"), no_std)]`, `#![forbid(unsafe_code)]`, `#![deny(missing_docs)]`
 - **Dependencies**: **Zero** external runtime dependencies.
-- **Features**: `default = ["std"]`, `alloc`, `std` (`["alloc"]`).
+- **Features**: `default = ["std", "proto-h2-h3", "crypto", "extensions", "pool"]`, `alloc`, `std` (`["alloc"]`).
 
 ---
 
 ## Part 1: Structure, Module Hierarchy & Cross-Crate Communication
 
-### Core 14 Module Inventory (`HEAD` `72b1327a`)
+### Core 14 Module Inventory (`HEAD` `4a204342`)
 
 | # | File | Lines | Feature Gate | Responsibility |
 |---|---|---:|---|---|
-| 1 | `src/lib.rs` | 2,365 | core | Root re-exports, `_swar` bit-parallel helpers, shared static `.rodata` `CHAR_FLAGS` / `TE_TOKEN_CHARS` LUTs, shared macros (`ensure!`, `bail_if!`, `define_capsule_reader!`), `parse_content_length`, `host_valid`, `te_chunked`, `trim_ows`, `value_control_free` |
-| 2 | `src/types.rs` | 336 | core | `Span`, `Header`, `HeadMeta`, `SecureConfig` (strict fail-closed defaults), `SecureError`, `SecureMetadata`, `SecureOutcome`, `SecureResponseOutcome`, `ResponseFraming`, `ConnectionSignals`, `ParseError` |
-| 3 | `src/validate.rs` | 1,493 | core | `FramingState`, `FusedScan`, `validate_request_headers_strict`, `validate_response_headers`, `validate_preparsed_*`, `validate_method`, `is_forbidden_trailer_*`, `matches_obfuscated_header` |
-| 4 | `src/known_header.rs` | 424 | core | 70-variant `KnownHeader`, compile-time PHF `classify_known_header`, stack-allocated `HeaderIndex`, hop-by-hop & protected forwarding classification |
-| 5 | `src/header_map.rs` | 2,269 | `alloc` | Keyed hash-flood-resistant `HeaderMap` (backed by `KeyValTable<(u32, u32)>`), `HeaderKey`, `Entry`/`OccupiedEntry`/`VacantEntry`, indexing/sensitive flags, `_is_h2_h3_connection_clean` O(1) bitmask check, iterators |
-| 6 | `src/arena.rs` | 1,816 | `alloc` | Compact inline-or-heap byte arena (`FieldBlock`, `ArenaEntry`, `FieldBlockInlineParts`, unified `KeyValTable<V>` & `IntMap`); `SlabPriorityScheduler<K>` moved to `proto_shared.rs` in Wave 122-B |
-| 7 | `src/head.rs` | 603 | `alloc` | `RequestHead`, `ResponseHead` (using `sink::StackSpillBuf`), `sanitize_hop_by_hop`, typed-header & `Extensions` accessors |
-| 8 | `src/extensions.rs` | 420 | `alloc` | Type-erased `Extensions` map (`SMALL_CAP` inline fast path + `KeyValTable<ExtSlot>` keyed lookup) |
-| 9 | `src/sink.rs` | 828 | core (+`alloc`) | `ByteSink`, `SliceSink`, `BoundedVecSink`, `OffsetVecSink`, `StackSpillBuf<N>`, `StageSink`, `SinkOverflow`, `DynSinkRef`, `write_atomic`, percent-encoding helper |
-| 10 | `src/typed.rs` | 469 | core | `TypedHeader`, `CombinableTypedHeader`, `TypedHeaderName`, `TypedInsertError`, `decode_combined`, standard typed headers (`Host`, `ContentLength`, `TransferEncoding`, `Connection`, etc.) |
-| 11 | `src/uri.rs` | 3,216 | core (+`alloc`) | RFC 3986 target/authority/host/IPv4/IPv6/port/path/query parser, percent-decoding (`Decoded`), path normalization (`MAX_NORMALIZE_DEPTH`), `UriBuilder` |
-| 12 | `src/http1_encode.rs` | 747 | core (+`alloc`/`std`) | Safe HTTP/1.1 head encoder (`encode_http1_*`), `canonical_reason`, CRLF-injection prevention, plus `std` `IoSlice` vectored head+body writers (`write_http1_*_vectored*`, `write_vectored_head_and_body`, `Http1WriteError`) |
-| 13 | `src/trailer_allowlist.rs` | 387 | core | `TrailerAllowlist` (`MAX_CUSTOM_ALLOWLIST`), `KnownHeader` bitmask + inline custom hash slots, `from_trailer_header` |
-| 14 | `src/range.rs` | 652 | core | `ByteRangeSpec`, `ContentRange`, `ResolvedByteRange`, `RangeError`, `parse_range_header`, `parse_byte_ranges_into`, `parse_content_range`, `format_content_range`, SWAR decimal helpers |
+| 1 | `src/lib.rs` | 2,316 | core | Root re-exports, `_swar` bit-parallel helpers, `seed_intmap_entropy`, shared static `.rodata` `CHAR_FLAGS` / `TE_TOKEN_CHARS` LUTs, shared macros (`ensure!`, `bail_if!`, `define_capsule_reader!`), `parse_content_length`, `host_valid`, `te_chunked`, `trim_ows`, `value_control_free` |
+| 2 | `src/types.rs` | 274 | core | `Span`, `Header`, `HeadMeta`, `SecureConfig` (strict fail-closed defaults), `SecureError`, `SecureMetadata`, `SecureOutcome`, `SecureResponseOutcome`, `ResponseFraming`, `ConnectionSignals`, `ParseError` |
+| 3 | `src/validate.rs` | 2,040 | core | `FramingState`, `FusedScan`, `validate_request_headers_strict`, `validate_response_headers`, `validate_preparsed_*`, `validate_method`, `is_forbidden_trailer_*`, `matches_obfuscated_header` |
+| 4 | `src/known_header.rs` | 367 | core | 70-variant `KnownHeader`, compile-time PHF `classify_known_header`, stack-allocated `HeaderIndex`, hop-by-hop & protected forwarding classification |
+| 5 | `src/header_map.rs` | 1,974 | `alloc` | Keyed hash-flood-resistant `HeaderMap` (backed by `KeyValTable<(u32, u32)>`), `HeaderKey`, `Entry`/`OccupiedEntry`/`VacantEntry`, indexing/sensitive flags, `_is_h2_h3_connection_clean` O(1) bitmask check, iterators |
+| 6 | `src/arena.rs` | 1,606 | `alloc` | Compact inline-or-heap byte arena (`FieldBlock`, `ArenaEntry`, `FieldBlockInlineParts`, unified `KeyValTable<V>` & `IntMap`); `SlabPriorityScheduler<K>` in `proto_shared.rs` |
+| 7 | `src/head.rs` | 491 | `alloc` | `RequestHead`, `ResponseHead` (using `sink::StackSpillBuf`), `sanitize_hop_by_hop`, typed-header & `Extensions` accessors |
+| 8 | `src/extensions.rs` | 354 | `alloc` | Type-erased `Extensions` map (`SMALL_CAP` inline fast path + `KeyValTable<ExtSlot>` keyed lookup) |
+| 9 | `src/sink.rs` | 915 | core (+`alloc`) | `ByteSink`, `SliceSink`, `BoundedVecSink`, `OffsetVecSink`, `StackSpillBuf<N>`, `StageSink`, `SinkOverflow`, `DynSinkRef`, `write_atomic`, percent-encoding helper |
+| 10 | `src/typed.rs` | 407 | core | `TypedHeader`, `CombinableTypedHeader`, `TypedHeaderName`, `TypedInsertError`, `decode_combined`, standard typed headers (`Host`, `ContentLength`, `TransferEncoding`, `Connection`, etc.) |
+| 11 | `src/uri.rs` | 2,873 | core (+`alloc`) | RFC 3986 target/authority/host/IPv4/IPv6/port/path/query parser, percent-decoding (`Decoded`), path normalization (`MAX_NORMALIZE_DEPTH`), `UriBuilder` |
+| 12 | `src/http1_encode.rs` | 636 | core (+`alloc`/`std`) | Safe HTTP/1.1 head encoder (`encode_http1_*`), `canonical_reason`, CRLF-injection prevention, plus `std` `IoSlice` vectored head+body writers (`write_http1_*_vectored*`, `write_vectored_head_and_body`, `Http1WriteError`) |
+| 13 | `src/trailer_allowlist.rs` | 345 | core | `TrailerAllowlist` (`MAX_CUSTOM_ALLOWLIST`), `KnownHeader` bitmask + inline custom hash slots, `from_trailer_header` |
+| 14 | `src/range.rs` | 597 | core | `ByteRangeSpec`, `ContentRange`, `ResolvedByteRange`, `RangeError`, `parse_range_header`, `parse_byte_ranges_into`, `parse_content_range`, `format_content_range`, SWAR decimal helpers |
 
 ### Cross-Crate Consumers of Core Primitives
 
