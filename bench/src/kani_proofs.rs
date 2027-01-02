@@ -1341,6 +1341,28 @@ pub fn run_smoke_checks() {
     check_h2_priority_and_flow_control_window_bounds(b"u=7", MAX_WINDOW_SIZE, 1);
     check_rfc9651_sfv_and_browser_sec_headers_bounds(b"a=1, b=(2 3);c=?1");
     check_rfc9651_sfv_and_browser_sec_headers_bounds(b"same-origin");
+    for s in [&b""[..], b"edge.example.net", b"bad\r\nX-Inject: 1", b"upstream reset", b"192.0.2.1"] {
+        check_rfc9209_proxy_status_encode_cwe113_bounds(s, 504);
+    }
+    let ohttp_req = [0x01u8, 0x00, 0x20, 0x00, 0x01, 0x00, 0x01, 0xaa, 0xbb, 0xcc, 0xdd];
+    for s in [&b""[..], ohttp_req.as_slice(), &[0x42; 48][..]] {
+        check_rfc9458_ohttp_encapsulated_req_resp_bounds(s, 0);
+        check_rfc9458_ohttp_encapsulated_req_resp_bounds(s, 1);
+    }
+    for (ct, raw, hop) in [(1u64, &b"\x00\x04\xc0\x00\x02\x01\x20"[..], 64u8), (2, b"\x00\x04\xc0\x00\x02\x01\x20", 1), (3, b"\x04\xc0\x00\x02\x00\xc0\x00\x02\xff\x00", 0)] {
+        check_rfc9484_masque_ip_capsules_and_ipv6_hop_bounds(ct, raw, hop);
+    }
+    for (hdr, body) in
+        [(&b"sha-256=:X48E9qOokqqrvdts8nOJRJN3OWDUoyWxBf7kbu9DBPE=:"[..], &b"{\"hello\": \"world\"}"[..]), (b"sha-256=:AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=:", b"tampered"), (b"sha-512=8, sha-256=10", b"")]
+    {
+        check_rfc9530_digest_and_verifier_bounds(hdr, body);
+    }
+    for s in [&b"ok-value"[..], b"a\r\nX-Inject: 1", b"a\nb", b"a\x00b", b"https://example.com/ok"] {
+        check_cwe113_header_cookie_redirect_injection_bounds(s);
+    }
+    for (cl1, cl2, te, ver) in [(&b"5"[..], &b"5"[..], &b"chunked"[..], 1u8), (b"5", b"6", b"", 1), (b"", b"", b"chunked", 0), (b"", b"", b"chunked, gzip", 1)] {
+        check_cwe444_smuggling_framing_invariants(cl1, cl2, te, ver);
+    }
 }
 
 fn check_anti_smuggling_framing_state(cl: &[u8], te: &[u8], host: &[u8], ver: u8, status: u16, is_resp: bool) {
@@ -2872,6 +2894,174 @@ fn check_rfc9651_sfv_and_browser_sec_headers_bounds(s: &[u8]) {
     let _ = ClearSiteData::parse(s);
 }
 
+fn check_rfc9209_proxy_status_encode_cwe113_bounds(s: &[u8], status_code: u16) {
+    use marbhttp_header_secure::proxy_status::{encode_proxy_status_entry, parse_proxy_status, ProxyErrorType, ProxyStatusEntry};
+
+    let has_crlf = s.iter().any(|&b| b == b'\r' || b == b'\n' || b == 0);
+    if let Ok(text) = core::str::from_utf8(s) {
+        let mut entry = ProxyStatusEntry::new("edge.example.net").with_error(ProxyErrorType::DnsTimeout).with_details(text).with_next_hop(text);
+        if (100..=599).contains(&status_code) {
+            entry = entry.with_received_status(status_code);
+        }
+        let mut out = [0u8; 256];
+        let mut sink = SliceSink::new(&mut out);
+        if let Ok(written) = encode_proxy_status_entry(&entry, &mut sink) {
+            let wire = sink.as_slice();
+            assert_eq!(written, wire.len());
+            assert!(!wire.contains(&b'\r') && !wire.contains(&b'\n') && !wire.contains(&0));
+            assert!(!has_crlf);
+            if let Ok(parsed) = parse_proxy_status(wire) {
+                assert_eq!(parsed.len(), 1);
+            }
+        }
+    }
+    if has_crlf {
+        assert!(parse_proxy_status(s).is_err());
+    }
+}
+
+fn check_rfc9458_ohttp_encapsulated_req_resp_bounds(s: &[u8], aead_sel: u8) {
+    use marbhttp_header_secure::ohttp::{encode_encapsulated_response, encode_request_info, parse_encapsulated_request, parse_encapsulated_response, HpkeAeadId, OhttpEncapsulatedResponse};
+
+    let aead = match aead_sel & 3 {
+        0 => HpkeAeadId::Aes128Gcm,
+        1 => HpkeAeadId::Aes256Gcm,
+        _ => HpkeAeadId::ChaCha20Poly1305,
+    };
+    if let Ok(req) = parse_encapsulated_request(s) {
+        assert!(req.enc.len() + req.ciphertext.len() <= s.len());
+        let mut info_buf = [0u8; 64];
+        let mut sink = SliceSink::new(&mut info_buf);
+        if let Ok(n) = encode_request_info(req.key_id, req.kem_id, req.kdf_id, req.aead_id, &mut sink) {
+            assert_eq!(n, sink.as_slice().len());
+            assert!(n >= 7);
+        }
+    }
+    if let Ok(resp) = parse_encapsulated_response(s, aead) {
+        assert_eq!(resp.response_nonce.len(), aead.key_len().max(aead.nonce_len()));
+        assert_eq!(resp.response_nonce.len() + resp.ciphertext.len(), s.len());
+        let mut out = [0u8; 96];
+        let mut sink = SliceSink::new(&mut out);
+        if let Ok(n) = encode_encapsulated_response(&OhttpEncapsulatedResponse { response_nonce: resp.response_nonce, ciphertext: resp.ciphertext }, aead, &mut sink) {
+            assert_eq!(n, s.len());
+            assert_eq!(sink.as_slice(), s);
+        }
+    }
+}
+
+fn check_rfc9484_masque_ip_capsules_and_ipv6_hop_bounds(capsule_type: u64, raw: &[u8], hop_limit: u8) {
+    use marbhttp_h3::masque::{decode_ip_capsule_raw, ConnectIpSession, CAPSULE_TYPE_ADDRESS_ASSIGN, CAPSULE_TYPE_ADDRESS_REQUEST, CAPSULE_TYPE_ROUTE_ADVERTISEMENT};
+    use marbhttp_header_secure::masque_ip::{decrement_ip_ttl, validate_ip_packet};
+
+    let ctype = match capsule_type % 4 {
+        0 => CAPSULE_TYPE_ADDRESS_ASSIGN,
+        1 => CAPSULE_TYPE_ADDRESS_REQUEST,
+        2 => CAPSULE_TYPE_ROUTE_ADVERTISEMENT,
+        _ => capsule_type,
+    };
+    let mut sess = ConnectIpSession::new();
+    if let Ok(cap) = decode_ip_capsule_raw(ctype, raw) {
+        let _ = sess.apply_capsule(&cap);
+    }
+    let _ = sess.apply_raw_capsule(ctype, raw);
+
+    let mut ipv6 = [0u8; 40];
+    ipv6[0] = 0x60;
+    ipv6[6] = 17;
+    ipv6[7] = hop_limit;
+    assert!(validate_ip_packet(&ipv6).is_ok());
+    let dec = decrement_ip_ttl(&mut ipv6);
+    if hop_limit <= 1 {
+        assert!(dec.is_err());
+    } else if let Ok(info) = dec {
+        assert_eq!(info.ttl, hop_limit - 1);
+    }
+}
+
+fn check_rfc9530_digest_and_verifier_bounds(hdr: &[u8], body: &[u8]) {
+    use marbhttp_body_secure::digest::{constant_time_eq, DigestVerifier};
+    use marbhttp_header_secure::digest::{is_deprecated_algorithm, ContentDigest, WantContentDigest};
+
+    assert!(is_deprecated_algorithm(b"md5") && is_deprecated_algorithm(b"sha"));
+    assert!(!is_deprecated_algorithm(b"sha-256") && !is_deprecated_algorithm(b"sha-512"));
+    assert!(constant_time_eq(body, body));
+    if !body.is_empty() {
+        let mut flipped = body.to_vec();
+        flipped[0] ^= 0x01;
+        assert!(!constant_time_eq(body, &flipped));
+    }
+    if let Ok(cd) = ContentDigest::parse_strict(hdr) {
+        let mut out = [0u8; 96];
+        let mut sink = SliceSink::new(&mut out);
+        if let Ok(n) = cd.encode(&mut sink) {
+            assert_eq!(n, sink.as_slice().len());
+            assert!(ContentDigest::parse_strict(sink.as_slice()).is_ok());
+        }
+        if let Ok(mut verifier) = DigestVerifier::from_content_digest(&cd) {
+            verifier.update(body);
+            let _ = verifier.verify();
+        }
+    }
+    if let Ok(wd) = WantContentDigest::parse(hdr) {
+        for pref in wd.iter().take(8) {
+            assert!(pref.weight <= 10);
+        }
+    }
+}
+
+fn check_cwe113_header_cookie_redirect_injection_bounds(val: &[u8]) {
+    use marbhttp_header_secure::cookie::parse_set_cookie_strict;
+    use marbhttp_header_secure::encode_http1_request_head;
+
+    let has_crlf_or_nul = val.iter().any(|&b| b == b'\r' || b == b'\n' || b == 0);
+    let mut map = HeaderMap::new();
+    let map_res = map.insert(b"X-Test", val);
+    let mut line_buf = [0u8; 128];
+    let mut sink = SliceSink::new(&mut line_buf);
+    let enc_res = encode_http1_request_head(b"GET", b"/", &[(b"X-Test", val)], &SecureConfig::default(), &mut sink);
+    let mut sc_input = Vec::with_capacity(val.len() + 4);
+    sc_input.extend_from_slice(b"k=");
+    sc_input.extend_from_slice(val);
+    let sc_res = parse_set_cookie_strict(&sc_input);
+    if has_crlf_or_nul {
+        assert!(map_res.is_err());
+        assert!(enc_res.is_err());
+        assert!(sc_res.is_err());
+    }
+}
+
+fn check_cwe444_smuggling_framing_invariants(cl1: &[u8], cl2: &[u8], te: &[u8], ver: u8) {
+    let cfg = SecureConfig::default();
+    let v = ver & 1;
+
+    // 1. Conflicting Content-Length values MUST always be rejected.
+    if let (Some(a), Some(b)) = (parse_content_length(cl1), parse_content_length(cl2))
+        && a != b
+    {
+        let mut fr = FramingState::new(&cfg);
+        fr.header_pair(b"Host", b"example.com", v);
+        fr.header_pair(b"Content-Length", cl1, v);
+        fr.header_pair(b"Content-Length", cl2, v);
+        assert!(fr.finish_framing(v, None).is_err());
+    }
+
+    // 2. Simultaneous Content-Length + Transfer-Encoding MUST always be rejected.
+    if parse_content_length(cl1).is_some() && !te.is_empty() {
+        let mut fr = FramingState::new(&cfg);
+        fr.header_pair(b"Host", b"example.com", v);
+        fr.header_pair(b"Content-Length", cl1, v);
+        fr.header_pair(b"Transfer-Encoding", te, v);
+        assert!(fr.finish_framing(v, None).is_err());
+    }
+
+    // 3. Transfer-Encoding on HTTP/1.0 MUST always be rejected.
+    if !te.is_empty() {
+        let mut fr = FramingState::new(&cfg);
+        fr.header_pair(b"Transfer-Encoding", te, 0);
+        assert!(fr.finish_framing(0, None).is_err());
+    }
+}
+
 #[cfg(not(kani))]
 mod kani {
     pub(super) trait Arbitrary {
@@ -3106,6 +3296,27 @@ pub mod kani_harnesses {
     });
     kani_harness!(kani_rfc9651_sfv_and_browser_sec_headers_bounds, unwind = 52, buf = 48, |s| {
         check_rfc9651_sfv_and_browser_sec_headers_bounds(s);
+    });
+    kani_harness!(kani_rfc9209_proxy_status_encode_cwe113_bounds, unwind = 52, buf = 48, |s| {
+        check_rfc9209_proxy_status_encode_cwe113_bounds(s, kani::any());
+    });
+    kani_harness!(kani_rfc9458_ohttp_encapsulated_req_resp_bounds, unwind = 52, buf = 48, |s| {
+        check_rfc9458_ohttp_encapsulated_req_resp_bounds(s, kani::any());
+    });
+    kani_harness!(kani_rfc9484_masque_ip_capsules_and_ipv6_hop_bounds, unwind = 44, buf = 36, |s| {
+        check_rfc9484_masque_ip_capsules_and_ipv6_hop_bounds(kani::any(), s, kani::any());
+    });
+    kani_harness!(kani_rfc9530_digest_and_verifier_bounds, unwind = 52, {
+        let ((hb, hl), (bb, bl)) = (any_buf::<48>(), any_buf::<24>());
+        check_rfc9530_digest_and_verifier_bounds(&hb[..hl], &bb[..bl]);
+    });
+    kani_harness!(kani_cwe113_header_cookie_redirect_injection_bounds, unwind = 40, buf = 32, |s| {
+        check_cwe113_header_cookie_redirect_injection_bounds(s);
+    });
+    kani_harness!(kani_cwe444_smuggling_framing_invariants, unwind = 28, {
+        let ((c1, l1), (c2, l2)) = (any_buf::<16>(), any_buf::<16>());
+        let (tb, tl) = any_buf::<16>();
+        check_cwe444_smuggling_framing_invariants(&c1[..l1], &c2[..l2], &tb[..tl], kani::any());
     });
 }
 
