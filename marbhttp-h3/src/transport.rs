@@ -559,6 +559,15 @@ impl ExtTransportState {
     }
 }
 type TxPartsRem<'a> = (&'a [u8], &'a [u8], &'a [u8], Option<H3Error>);
+const LOCAL_CTRL_OPENED_BIT: u64 = 1u64 << 63;
+#[inline(always)]
+const fn ctrl_id_opt(raw: u64) -> Option<u64> {
+    if raw == NO_ID {
+        None
+    } else {
+        Some(raw & !LOCAL_CTRL_OPENED_BIT)
+    }
+}
 #[doc = "High-level driver that routes [`TransportEvent`]s from any [`QuicTransport`] into an [`H3Connection`]."]
 #[derive(Clone, Debug)]
 pub struct H3TransportDriver {
@@ -584,7 +593,7 @@ impl H3TransportDriver {
     }
     fwd_driver! { @const
         "Returns a shared reference to the underlying [`H3Connection`]." => connection() -> &H3Connection => |s| &s.conn;
-        "Returns the configured local Control stream ID, if set." => local_control_stream_id() -> Option<u64> => |s| id_opt(s.local_control_stream_id);
+        "Returns the configured local Control stream ID, if set." => local_control_stream_id() -> Option<u64> => |s| ctrl_id_opt(s.local_control_stream_id);
         "Returns the configured local QPACK encoder stream ID, if set." => local_qpack_encoder_stream_id() -> Option<u64> => |s| id_opt(s.local_qpack_encoder_stream_id);
         "Returns the configured local QPACK decoder stream ID, if set." => local_qpack_decoder_stream_id() -> Option<u64> => |s| id_opt(s.local_qpack_decoder_stream_id);
     }
@@ -625,7 +634,7 @@ impl H3TransportDriver {
             let non_cap = bidi_bytes.saturating_add(s.ext.as_deref().map_or(0, |e| e.out_uni.total_bytes().saturating_add(e.in_push_bytes).saturating_add(e.wt_buffered_bytes)));
             s.max_total_stream_buf().saturating_sub(non_cap)
         };
-        is_local_critical_uni(sid: u64) -> bool => |s| s.local_control_stream_id == sid || s.local_qpack_encoder_stream_id == sid || s.local_qpack_decoder_stream_id == sid;
+        is_local_critical_uni(sid: u64) -> bool => |s| ctrl_id_opt(s.local_control_stream_id) == Some(sid) || s.local_qpack_encoder_stream_id == sid || s.local_qpack_decoder_stream_id == sid;
         is_wt_bidi_stream(stream_id: u64) -> bool => |s| s.conn.has_wt_bidi_stream(stream_id) || s.ext.as_deref().is_some_and(|e| e.pending_wt_bidi.contains_key(stream_id) || e.aborted_wt_bidi.contains(stream_id));
     }
     #[inline(always)]
@@ -1180,7 +1189,7 @@ impl H3TransportDriver {
     fn flush_pending_dyn(&mut self, transport: &mut DynTransportRef<'_>) -> Result<usize, H3Error> {
         let res = (|| -> Result<usize, H3Error> {
             let mut total = 0usize;
-            for (raw_id, is_enc) in [(self.local_control_stream_id, false), (self.local_qpack_encoder_stream_id, true)] {
+            for (raw_id, is_enc) in [(ctrl_id_opt(self.local_control_stream_id).unwrap_or(NO_ID), false), (self.local_qpack_encoder_stream_id, true)] {
                 if is_enc {
                     self.queue_tx_enc_buf();
                 }
@@ -2088,10 +2097,13 @@ impl H3TransportDriver {
     #[inline(never)]
     fn open_local_control_stream_dyn(&mut self, transport: &mut DynTransportRef<'_>, sid: u64) -> Result<usize, H3Error> {
         bail_if!(sid > MAX_VARINT, H3Error::IdError);
+        self.conn.ensure_app_data()?;
+        let opened = self.local_control_stream_id != NO_ID && (self.local_control_stream_id & LOCAL_CTRL_OPENED_BIT) != 0;
+        bail_if!(opened || ctrl_id_opt(self.local_control_stream_id).is_some_and(|existing| existing != sid), H3Error::StreamCreationError);
         self.tx_wire_buf.clear();
         self.conn.encode_local_control_stream(&mut self.tx_wire_buf)?;
         let settings_payload_len = self.tx_wire_buf.get(1..).and_then(|b| crate::frame::H3FrameHeader::decode(b).ok()).map_or(0, |(h, _)| h.length);
-        self.local_control_stream_id = sid;
+        self.local_control_stream_id = sid | LOCAL_CTRL_OPENED_BIT;
         self.conn.note_local_uni_stream_opened(sid, 0x00, false);
         self.conn.note_local_settings_sent(sid, settings_payload_len);
         let max_buf = self.max_frame_buf().min(self.max_total_stream_buf());
@@ -2099,7 +2111,7 @@ impl H3TransportDriver {
     }
     fn send_control_frame(&mut self, transport: &mut DynTransportRef<'_>, frame_type: u64, is_extension: bool, encode: impl FnOnce(&mut H3Connection, &mut Vec<u8>) -> Result<usize, H3Error>) -> Result<usize, H3Error> {
         self.conn.ensure_app_data()?;
-        let ctrl_id = id_opt(self.local_control_stream_id).ok_or(H3Error::IdError)?;
+        let ctrl_id = ctrl_id_opt(self.local_control_stream_id).ok_or(H3Error::IdError)?;
         self.tx_wire_buf.clear();
         let written = encode(&mut self.conn, &mut self.tx_wire_buf)?;
         if is_extension {
@@ -3027,13 +3039,17 @@ impl H3TransportDriver {
         let mtu = transport.path_mtu().unwrap_or(max_pay).clamp(1, max_pay);
         let seed = self.conn.hash_seed();
         let mut flushed = 0usize;
+        if let Some(e) = self.ext.as_deref()
+            && !e.gso_batcher.is_empty()
+            && (mtu < e.gso_batcher.segment_size() || max_pay < e.gso_batcher.buffered_bytes() || max_seg < e.gso_batcher.packet_count())
+        {
+            flushed = flushed.saturating_add(self.drain_gso_loop(transport, true)?);
+        }
         for attempt in 0..2 {
             let gso = &mut Self::ensure_ext(&mut self.ext, seed).gso_batcher;
-            if gso.is_empty() {
-                gso.set_max_segments(max_seg);
-                gso.set_max_payload_bytes(max_pay);
-                gso.set_path_mtu(mtu);
-            }
+            gso.set_max_segments(max_seg);
+            gso.set_max_payload_bytes(max_pay);
+            gso.set_path_mtu(mtu);
             ret_if!(gso.try_push_with_ecn(packet, level, key_phase, ecn, Some(self.conn.lifecycle()))? == crate::quic::QuicGsoPushOutcome::Queued, Ok(flushed));
             if attempt == 0 {
                 flushed = flushed.saturating_add(self.drain_gso_loop(transport, true)?);

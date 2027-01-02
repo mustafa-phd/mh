@@ -13,23 +13,22 @@ use bench::httpbin_mh::mt19937::Mt19937;
 use bench::httpbin_mh::parity::{contains_header_ctl, is_valid_cookie_name, is_valid_header_name, is_valid_uri_scheme, set_cookie_error};
 use bench::httpbin_mh::{ConnState, ConnStatePool};
 use bench::loopback::{decompress_all, read_http_response, HttpResp, HttpbinTestServer as TestServer};
-use bench::{parse_json_value, JVal};
+use bench::{decode_base64_standard, encode_hex_lower, load_httpbin_corpus_jsonl, parse_json_value, HttpbinCorpusRow as CorpusRow, JVal};
 use marbhttp_body::codec::{BrotliDecoder, GzipDecoder, ZlibDecoder, ZstdDecoder};
 use marbhttp_body::digest::{Sha256, Sha512};
 use marbhttp_header::span::{parse_request_secure, SecureStatus};
-use marbhttp_header_secure::base64 as mh_base64;
 use marbhttp_header_secure::SecureConfig;
 
 fn hex_sha256(data: &[u8]) -> String {
     let mut h = Sha256::new();
     h.update(data);
-    h.finalize().iter().map(|b| format!("{b:02x}")).collect()
+    encode_hex_lower(&h.finalize())
 }
 
 fn hex_sha512(data: &[u8]) -> String {
     let mut h = Sha512::new();
     h.update(data);
-    h.finalize().iter().map(|b| format!("{b:02x}")).collect()
+    encode_hex_lower(&h.finalize())
 }
 
 #[test]
@@ -388,54 +387,9 @@ fn httpbin_mh_nonblocking_concurrency_pipelining_and_pool_reuse() {
     }
 }
 
-struct CorpusRow {
-    id: u64,
-    family: String,
-    method: String,
-    path: String,
-    headers: Vec<(String, String)>,
-    body: String,
-}
-
 fn load_corpus(rel: &str) -> Vec<CorpusRow> {
     let path = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join(rel);
-    let content = std::fs::read_to_string(&path).unwrap_or_else(|e| panic!("read {}: {e}", path.display()));
-    let mut rows = Vec::new();
-    for (idx, line) in content.lines().enumerate() {
-        if line.trim().is_empty() {
-            continue;
-        }
-        let val = parse_json_value(line).unwrap_or_else(|e| panic!("{rel}:{} invalid JSON: {e}", idx + 1));
-        let JVal::Obj(entries) = val else { panic!("{rel}:{} expected object", idx + 1) };
-        let mut id = 0u64;
-        let mut family = String::new();
-        let mut method = String::new();
-        let mut req_path = String::new();
-        let mut headers = Vec::new();
-        let mut body = String::new();
-        for (k, v) in entries {
-            match (k.as_str(), v) {
-                ("id", JVal::Num(n)) => id = n.parse().unwrap_or(0),
-                ("family", JVal::Str(s)) => family = s,
-                ("method", JVal::Str(s)) => method = s,
-                ("path", JVal::Str(s)) => req_path = s,
-                ("body", JVal::Str(s)) => body = s,
-                ("headers", JVal::Arr(arr)) => {
-                    for item in arr {
-                        if let JVal::Arr(pair) = item
-                            && pair.len() == 2
-                            && let (Some(hk), Some(hv)) = (pair[0].as_str(), pair[1].as_str())
-                        {
-                            headers.push((hk.to_owned(), hv.to_owned()));
-                        }
-                    }
-                }
-                _ => {}
-            }
-        }
-        rows.push(CorpusRow { id, family, method, path: req_path, headers, body });
-    }
-    rows
+    load_httpbin_corpus_jsonl(&path).unwrap_or_else(|e| panic!("load {rel}: {e}"))
 }
 
 fn is_inf_delay_path(path: &str) -> bool {
@@ -448,45 +402,7 @@ fn is_inf_delay_path(path: &str) -> bool {
 }
 
 fn decode_corpus_base64(input: &str) -> Vec<u8> {
-    if input.is_empty() {
-        return Vec::new();
-    }
-    let clean: Vec<u8> = input.bytes().filter(|b| !b.is_ascii_whitespace()).collect();
-    assert!(clean.len().is_multiple_of(4), "corpus base64 length not multiple of 4: {}", clean.len());
-    let pad = mh_base64::pad_len(&clean).expect("valid corpus base64 padding");
-    let mut out = Vec::with_capacity((clean.len() / 4) * 3);
-    let mut off = 0usize;
-    while off < clean.len() {
-        let is_last = off + 4 == clean.len();
-        let (v0, e0) = mh_base64::ct_val(clean[off]);
-        let (v1, e1) = mh_base64::ct_val(clean[off + 1]);
-        assert!(e0 == 0 && e1 == 0, "invalid corpus base64 byte");
-        let (v2, v3, n_out) = if is_last && pad == 2 {
-            (0, 0, 1)
-        } else if is_last && pad == 1 {
-            let (v2, e2) = mh_base64::ct_val(clean[off + 2]);
-            assert!(e2 == 0, "invalid corpus base64 byte");
-            (v2, 0, 2)
-        } else {
-            let (v2, e2) = mh_base64::ct_val(clean[off + 2]);
-            let (v3, e3) = mh_base64::ct_val(clean[off + 3]);
-            assert!(e2 == 0 && e3 == 0, "invalid corpus base64 byte");
-            (v2, v3, 3)
-        };
-        let mut triple = [0u8; 3];
-        mh_base64::decode_quad([v0, v1, v2, v3], &mut triple);
-        out.extend_from_slice(&triple[..n_out]);
-        off += 4;
-    }
-    out
-}
-
-fn jval_field<'a>(val: &'a JVal, key: &str) -> Option<&'a JVal> {
-    if let JVal::Obj(entries) = val {
-        entries.iter().find(|(k, _)| k == key).map(|(_, v)| v)
-    } else {
-        None
-    }
+    decode_base64_standard(input).unwrap_or_else(|e| panic!("invalid corpus base64: {e}"))
 }
 
 fn query_param<'a>(path: &'a str, key: &str) -> Option<&'a str> {
@@ -507,7 +423,7 @@ fn req_header<'a>(headers: &'a [(String, String)], name: &str) -> Option<&'a str
 
 fn assert_json_keys(val: &JVal, keys: &[&str], ctx: &str) {
     for &k in keys {
-        assert!(jval_field(val, k).is_some(), "{ctx}: missing JSON key {k:?}");
+        assert!(val.get(k).is_some(), "{ctx}: missing JSON key {k:?}");
     }
 }
 
@@ -1069,7 +985,7 @@ fn verify_corpus_row(rel: &str, row: &CorpusRow, body_bytes: &[u8], resp: &HttpR
             let j = parse_json_value(&resp.text()).unwrap_or_else(|e| panic!("{ctx}: invalid JSON: {e}"));
             assert_json_keys(&j, &["args", "headers", "origin", "url"], &ctx);
             if let Some(xff) = req_header(&row.headers, "x-forwarded-for") {
-                assert_eq!(jval_field(&j, "origin").and_then(JVal::as_str), Some(xff), "{ctx}: origin mismatch");
+                assert_eq!(j.get("origin").and_then(JVal::as_str), Some(xff), "{ctx}: origin mismatch");
             }
         }
         "post" | "put" | "patch" | "delete" | "anything" => {
@@ -1083,24 +999,24 @@ fn verify_corpus_row(rel: &str, row: &CorpusRow, body_bytes: &[u8], resp: &HttpR
             let j = parse_json_value(&resp.text()).unwrap_or_else(|e| panic!("{ctx}: invalid JSON: {e}"));
             assert_json_keys(&j, &["args", "data", "files", "form", "headers", "json", "origin", "url"], &ctx);
             if row.family == "anything" {
-                assert_eq!(jval_field(&j, "method").and_then(JVal::as_str), Some(row.method.as_str()), "{ctx}: method mismatch");
+                assert_eq!(j.get("method").and_then(JVal::as_str), Some(row.method.as_str()), "{ctx}: method mismatch");
             }
             if !body_bytes.is_empty() {
                 let ct = req_header(&row.headers, "content-type").unwrap_or("").to_ascii_lowercase();
                 if ct.starts_with("application/json") && std::str::from_utf8(body_bytes).ok().is_some_and(|s| parse_json_value(s).is_ok()) {
-                    assert!(!matches!(jval_field(&j, "json"), Some(JVal::Null) | None), "{ctx}: valid JSON body should populate json field");
+                    assert!(!matches!(j.get("json"), Some(JVal::Null) | None), "{ctx}: valid JSON body should populate json field");
                 } else if ct.starts_with("application/x-www-form-urlencoded") {
-                    if let Some(JVal::Obj(entries)) = jval_field(&j, "form") {
+                    if let Some(JVal::Obj(entries)) = j.get("form") {
                         assert!(!entries.is_empty(), "{ctx}: form-urlencoded body should populate form");
                     } else {
                         panic!("{ctx}: form should be object");
                     }
                 } else if ct.starts_with("multipart/form-data") {
-                    let has_form = matches!(jval_field(&j, "form"), Some(JVal::Obj(e)) if !e.is_empty());
-                    let has_files = matches!(jval_field(&j, "files"), Some(JVal::Obj(e)) if !e.is_empty());
+                    let has_form = matches!(j.get("form"), Some(JVal::Obj(e)) if !e.is_empty());
+                    let has_files = matches!(j.get("files"), Some(JVal::Obj(e)) if !e.is_empty());
                     assert!(has_form || has_files, "{ctx}: multipart body should populate form or files");
                 } else if std::str::from_utf8(body_bytes).is_err() {
-                    let data_s = jval_field(&j, "data").and_then(JVal::as_str).unwrap_or("");
+                    let data_s = j.get("data").and_then(JVal::as_str).unwrap_or("");
                     assert!(data_s.starts_with("data:application/octet-stream;base64,"), "{ctx}: binary body should be base64 data URI, got {data_s:?}");
                 }
             }
@@ -1108,28 +1024,28 @@ fn verify_corpus_row(rel: &str, row: &CorpusRow, body_bytes: &[u8], resp: &HttpR
         "headers" => {
             assert_eq!(resp.status, 200, "{ctx}");
             let j = parse_json_value(&resp.text()).unwrap_or_else(|e| panic!("{ctx}: invalid JSON: {e}"));
-            assert!(matches!(jval_field(&j, "headers"), Some(JVal::Obj(_))), "{ctx}: missing headers object");
+            assert!(matches!(j.get("headers"), Some(JVal::Obj(_))), "{ctx}: missing headers object");
         }
         "ip" => {
             assert_eq!(resp.status, 200, "{ctx}");
             let j = parse_json_value(&resp.text()).unwrap_or_else(|e| panic!("{ctx}: invalid JSON: {e}"));
-            assert!(jval_field(&j, "origin").and_then(JVal::as_str).is_some_and(|s| !s.is_empty()), "{ctx}: missing origin");
+            assert!(j.get("origin").and_then(JVal::as_str).is_some_and(|s| !s.is_empty()), "{ctx}: missing origin");
         }
         "user-agent" => {
             assert_eq!(resp.status, 200, "{ctx}");
             let j = parse_json_value(&resp.text()).unwrap_or_else(|e| panic!("{ctx}: invalid JSON: {e}"));
-            assert!(jval_field(&j, "user-agent").is_some(), "{ctx}: missing user-agent");
+            assert!(j.get("user-agent").is_some(), "{ctx}: missing user-agent");
         }
         "uuid" => {
             assert_eq!(resp.status, 200, "{ctx}");
             let j = parse_json_value(&resp.text()).unwrap_or_else(|e| panic!("{ctx}: invalid JSON: {e}"));
-            let u = jval_field(&j, "uuid").and_then(JVal::as_str).unwrap_or("");
+            let u = j.get("uuid").and_then(JVal::as_str).unwrap_or("");
             assert!(is_uuid_v4_str(u), "{ctx}: invalid UUID v4: {u:?}");
         }
         "cookies" => {
             assert_eq!(resp.status, 200, "{ctx}");
             let j = parse_json_value(&resp.text()).unwrap_or_else(|e| panic!("{ctx}: invalid JSON: {e}"));
-            assert!(matches!(jval_field(&j, "cookies"), Some(JVal::Obj(_))), "{ctx}: missing cookies object");
+            assert!(matches!(j.get("cookies"), Some(JVal::Obj(_))), "{ctx}: missing cookies object");
         }
         "cookies-set" | "cookies-delete" => {
             let path_only = row.path.split('?').next().unwrap_or(&row.path);
@@ -1162,7 +1078,7 @@ fn verify_corpus_row(rel: &str, row: &CorpusRow, body_bytes: &[u8], resp: &HttpR
                 _ => decompress_all(ZstdDecoder::new(), &resp.body),
             };
             let j = parse_json_value(&String::from_utf8_lossy(&dec)).unwrap_or_else(|e| panic!("{ctx}: invalid decompressed JSON: {e}"));
-            assert!(matches!(jval_field(&j, exp_flag), Some(JVal::Bool(true))), "{ctx}: missing {exp_flag}=true");
+            assert!(matches!(j.get(exp_flag), Some(JVal::Bool(true))), "{ctx}: missing {exp_flag}=true");
             assert_json_keys(&j, &["headers", "method", "origin"], &ctx);
         }
         "bytes" | "stream-bytes" => {
@@ -1264,7 +1180,7 @@ fn verify_corpus_row(rel: &str, row: &CorpusRow, body_bytes: &[u8], resp: &HttpR
             assert_eq!(lines.len(), expected_lines, "{ctx}: stream line count mismatch");
             for (i, line) in lines.iter().enumerate() {
                 let j = parse_json_value(line).unwrap_or_else(|e| panic!("{ctx}: stream line {i} invalid JSON: {e}"));
-                assert_eq!(jval_field(&j, "id").and_then(|v| if let JVal::Num(n) = v { n.parse::<usize>().ok() } else { None }), Some(i), "{ctx}: stream id mismatch");
+                assert_eq!(j.get("id").and_then(|v| if let JVal::Num(n) = v { n.parse::<usize>().ok() } else { None }), Some(i), "{ctx}: stream id mismatch");
             }
         }
         "dump" => {
@@ -1357,8 +1273,8 @@ fn verify_corpus_row(rel: &str, row: &CorpusRow, body_bytes: &[u8], resp: &HttpR
                 assert!(resp.hdr("www-authenticate").is_some_and(|v| v.starts_with("Basic ")), "{ctx}: missing Basic WWW-Authenticate");
             } else if expected_status == 200 {
                 let j = parse_json_value(&resp.text()).unwrap_or_else(|e| panic!("{ctx}: invalid auth JSON: {e}"));
-                assert!(matches!(jval_field(&j, "authenticated"), Some(JVal::Bool(true))), "{ctx}: expected authenticated=true");
-                assert_eq!(jval_field(&j, "user").and_then(JVal::as_str), Some(user_dec.as_str()), "{ctx}: basic-auth user mismatch");
+                assert!(matches!(j.get("authenticated"), Some(JVal::Bool(true))), "{ctx}: expected authenticated=true");
+                assert_eq!(j.get("user").and_then(JVal::as_str), Some(user_dec.as_str()), "{ctx}: basic-auth user mismatch");
             }
         }
         "bearer" => {
@@ -1370,9 +1286,9 @@ fn verify_corpus_row(rel: &str, row: &CorpusRow, body_bytes: &[u8], resp: &HttpR
                 assert_eq!(resp.hdr("www-authenticate"), Some("Bearer"), "{ctx}: missing Bearer WWW-Authenticate");
             } else {
                 let j = parse_json_value(&resp.text()).unwrap_or_else(|e| panic!("{ctx}: invalid bearer JSON: {e}"));
-                assert!(matches!(jval_field(&j, "authenticated"), Some(JVal::Bool(true))), "{ctx}: expected authenticated=true");
+                assert!(matches!(j.get("authenticated"), Some(JVal::Bool(true))), "{ctx}: expected authenticated=true");
                 let expected_tok: String = token.unwrap().bytes().map(char::from).collect();
-                assert_eq!(jval_field(&j, "token").and_then(JVal::as_str), Some(expected_tok.as_str()), "{ctx}: bearer token mismatch");
+                assert_eq!(j.get("token").and_then(JVal::as_str), Some(expected_tok.as_str()), "{ctx}: bearer token mismatch");
             }
         }
         "digest-auth" => {
@@ -1419,8 +1335,8 @@ fn verify_corpus_row(rel: &str, row: &CorpusRow, body_bytes: &[u8], resp: &HttpR
                 assert!(wa.starts_with("Digest ") && wa.contains("realm=") && wa.contains("nonce="), "{ctx}: malformed Digest WWW-Authenticate: {wa}");
             } else {
                 let j = parse_json_value(&resp.text()).unwrap_or_else(|e| panic!("{ctx}: invalid auth JSON: {e}"));
-                assert!(matches!(jval_field(&j, "authenticated"), Some(JVal::Bool(true))), "{ctx}: expected authenticated=true");
-                assert_eq!(jval_field(&j, "user").and_then(JVal::as_str), Some(user_dec.as_str()), "{ctx}: digest-auth user mismatch");
+                assert!(matches!(j.get("authenticated"), Some(JVal::Bool(true))), "{ctx}: expected authenticated=true");
+                assert_eq!(j.get("user").and_then(JVal::as_str), Some(user_dec.as_str()), "{ctx}: digest-auth user mismatch");
             }
         }
         "hidden-basic-auth" => {
@@ -1434,8 +1350,8 @@ fn verify_corpus_row(rel: &str, row: &CorpusRow, body_bytes: &[u8], resp: &HttpR
             assert_eq!(resp.status, expected_status, "{ctx}: expected exact hidden-basic-auth status {expected_status}, got {}", resp.status);
             if expected_status == 200 {
                 let j = parse_json_value(&resp.text()).unwrap_or_else(|e| panic!("{ctx}: invalid hidden-basic-auth JSON: {e}"));
-                assert!(matches!(jval_field(&j, "authenticated"), Some(JVal::Bool(true))), "{ctx}: expected authenticated=true");
-                assert_eq!(jval_field(&j, "user").and_then(JVal::as_str), Some(user_dec.as_str()), "{ctx}: hidden-basic-auth user mismatch");
+                assert!(matches!(j.get("authenticated"), Some(JVal::Bool(true))), "{ctx}: expected authenticated=true");
+                assert_eq!(j.get("user").and_then(JVal::as_str), Some(user_dec.as_str()), "{ctx}: hidden-basic-auth user mismatch");
             }
         }
         "cache" => {

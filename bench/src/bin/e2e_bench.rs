@@ -3,9 +3,11 @@ mod e2e_common;
 
 use bench::httpbin_mh::serve_multi_ready;
 use bench::loopback::{h2_connect_and_handshake, serve_h1_static_conn, serve_h2_conn, serve_tcp_loop};
-use bench::{decode_base64_standard, die_arg, parse_flags, parse_json_value, parse_usize_flag, take_flag_val};
+use bench::{decode_base64_standard, die_arg, load_httpbin_corpus_jsonl, parse_flags, parse_usize_flag, take_flag_val};
 use e2e_common::proc_metrics::{read_proc_pss_kib, read_proc_rss_kib};
-use e2e_common::{announce_ready, connect_tcp_stream, paced_start, percentile_us, read_http1_response, read_http1_response_from, run_concurrent_workers_sampled, scheduled_instant, ChildGuard, PeakMemSample, SyncGate};
+use e2e_common::{
+    announce_ready, connect_tcp_stream, json_escape, paced_start, percentile_us, read_http1_response, read_http1_response_from, run_concurrent_workers_sampled, scheduled_instant, ChildGuard, PeakMemSample, SyncGate,
+};
 use marbhttp_h2::H2Event;
 #[cfg(not(feature = "h3-quic"))]
 use marbhttp_h3::{
@@ -2379,7 +2381,7 @@ fn run_h3_bench(cfg: RunCfg) -> Result<BenchMetric, String> {
 #[cfg(feature = "h3-quic")]
 mod h3_quic_tls {
     use super::{announce_ready, paced_start, run_concurrent_workers, scheduled_instant, spawn_isolated_server, BenchMetric, MetricContext, RunCfg, ServerGuardKind, ServerHandle};
-    use bench::loopback::quic_tls::{build_pinned_client_config, build_server_config, test_cert_der};
+    use bench::loopback::quic_tls::{build_pinned_client_config, build_server_config, connect_h3_client, test_cert_der};
     use marbhttp_h3::{H3Config, H3Error, H3ErrorCode, QuinnH3BidiStream, QuinnH3Connection, QuinnH3Error, QuinnH3StreamFrame, ZeroRttSettingsCache};
     use quinn::Endpoint;
     use std::net::SocketAddr;
@@ -2658,19 +2660,7 @@ mod h3_quic_tls {
             let client_cfg = build_pinned_client_config(cert_der.clone())?;
             let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().map_err(|e| format!("h3 client rt: {e}"))?;
             rt.block_on(async move {
-                let bind_addr: SocketAddr = "127.0.0.1:0".parse().map_err(|e| format!("addr: {e}"))?;
-                let mut ep = Endpoint::client(bind_addr).map_err(|e| format!("h3 client bind: {e}"))?;
-                ep.set_default_client_config(client_cfg);
-                let conn = tokio::time::timeout(Duration::from_secs(5), ep.connect(addr, "example.com").map_err(|e| format!("h3 connect: {e}"))?)
-                    .await
-                    .map_err(|_| "h3 QUIC+TLS handshake timed out".to_string())?
-                    .map_err(|e| format!("h3 handshake: {e}"))?;
-                let client = QuinnH3Connection::new_client(conn, h3_bench_config()).map_err(|e| format!("h3 client init: {e:?}"))?;
-                client.open_control_streams().await.map_err(|e| format!("h3 control streams: {e:?}"))?;
-                let uni_cli = client.clone();
-                let uni_task = tokio::spawn(async move {
-                    let _ = uni_cli.drive_uni_streams().await;
-                });
+                let (ep, client, uni_task) = connect_h3_client(addr, "example.com", client_cfg, h3_bench_config(), Duration::from_secs(5), "h3").await?;
 
                 if cfg.warmup > 0 {
                     let _ = run_h3_phase(&client, worker_idx, cfg, cfg.warmup, false).await?;
@@ -2748,19 +2738,7 @@ mod h3_quic_tls {
             let client_cfg = build_pinned_client_config(cert_der.clone())?;
             let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().map_err(|e| format!("{label} rt: {e}"))?;
             rt.block_on(async move {
-                let bind_addr: SocketAddr = "127.0.0.1:0".parse().map_err(|e| format!("addr: {e}"))?;
-                let mut ep = Endpoint::client(bind_addr).map_err(|e| format!("{label} bind: {e}"))?;
-                ep.set_default_client_config(client_cfg);
-                let conn = tokio::time::timeout(Duration::from_secs(5), ep.connect(addr, "example.com").map_err(|e| format!("{label} connect: {e}"))?)
-                    .await
-                    .map_err(|_| format!("{label} handshake timed out"))?
-                    .map_err(|e| format!("{label} handshake: {e}"))?;
-                let client = QuinnH3Connection::new_client(conn, h3_bench_config()).map_err(|e| format!("{label} init: {e:?}"))?;
-                client.open_control_streams().await.map_err(|e| format!("{label} control: {e:?}"))?;
-                let uni_cli = client.clone();
-                let uni_task = tokio::spawn(async move {
-                    let _ = uni_cli.drive_uni_streams().await;
-                });
+                let (ep, client, uni_task) = connect_h3_client(addr, "example.com", client_cfg, h3_bench_config(), Duration::from_secs(5), label).await?;
 
                 let _wt_session;
                 let _anchor_stream;
@@ -2872,53 +2850,33 @@ fn decode_corpus_body_b64(input: &str) -> Vec<u8> {
 }
 
 fn load_rattle_corpus_requests(corpus_path: &Path, limit: usize) -> Vec<CorpusRequest> {
-    let Ok(raw) = std::fs::read_to_string(corpus_path) else {
+    let Ok(rows) = load_httpbin_corpus_jsonl(corpus_path) else {
         return Vec::new();
     };
     let mut family_index: HashMap<String, usize> = HashMap::new();
     let mut buckets: Vec<Vec<CorpusRequest>> = Vec::new();
-    for line in raw.lines() {
-        let trimmed = line.trim();
-        if trimmed.is_empty() {
+    for row in rows {
+        let family = if row.family.is_empty() { "unknown".to_string() } else { row.family };
+        let body_bytes = decode_corpus_body_b64(&row.body);
+        if !is_valid_http_method(&row.method) || !row.path.starts_with('/') || row.path.contains('\r') || row.path.contains('\n') {
             continue;
         }
-        let Ok(obj) = parse_json_value(trimmed) else {
-            continue;
-        };
-        if obj.as_obj().is_none() {
-            continue;
-        }
-        let family = obj.get_str("family").unwrap_or("unknown").to_string();
-        let method = obj.get_str("method").unwrap_or("GET");
-        let path = obj.get_str("path").unwrap_or("/get");
-        let body_b64 = obj.get_str("body").unwrap_or("");
-        let body_bytes = decode_corpus_body_b64(body_b64);
-        if !is_valid_http_method(method) || !path.starts_with('/') || path.contains('\r') || path.contains('\n') {
-            continue;
-        }
-        let mut req = format!("{method} {path} HTTP/1.1\r\n");
+        let mut req = format!("{} {} HTTP/1.1\r\n", row.method, row.path);
         let mut has_host = false;
-        if let Some(hdrs) = obj.get_arr("headers") {
-            for entry in hdrs {
-                let Some(pair) = entry.as_arr() else { continue };
-                if pair.len() != 2 {
-                    continue;
-                }
-                let (Some(name), Some(val)) = (pair[0].as_str(), pair[1].as_str()) else { continue };
-                if name.is_empty() || name.contains('\r') || name.contains('\n') || val.contains('\r') || val.contains('\n') {
-                    continue;
-                }
-                if name.eq_ignore_ascii_case("connection") {
-                    continue;
-                }
-                if !body_bytes.is_empty() && name.eq_ignore_ascii_case("content-length") {
-                    continue;
-                }
-                if name.eq_ignore_ascii_case("host") {
-                    has_host = true;
-                }
-                let _ = write!(req, "{name}: {val}\r\n");
+        for (name, val) in &row.headers {
+            if name.is_empty() || name.contains('\r') || name.contains('\n') || val.contains('\r') || val.contains('\n') {
+                continue;
             }
+            if name.eq_ignore_ascii_case("connection") {
+                continue;
+            }
+            if !body_bytes.is_empty() && name.eq_ignore_ascii_case("content-length") {
+                continue;
+            }
+            if name.eq_ignore_ascii_case("host") {
+                has_host = true;
+            }
+            let _ = write!(req, "{name}: {val}\r\n");
         }
         if !has_host {
             req.push_str("Host: 127.0.0.1\r\n");
@@ -2930,7 +2888,7 @@ fn load_rattle_corpus_requests(corpus_path: &Path, limit: usize) -> Vec<CorpusRe
         req.push_str("\r\n");
         let mut raw_req = req.into_bytes();
         raw_req.extend_from_slice(&body_bytes);
-        let item = CorpusRequest { family: family.clone(), raw: raw_req, is_head: method == "HEAD" };
+        let item = CorpusRequest { family: family.clone(), raw: raw_req, is_head: row.method == "HEAD" };
         if let Some(&idx) = family_index.get(&family) {
             buckets[idx].push(item);
         } else {
@@ -3076,10 +3034,10 @@ fn format_json(cli: &E2eCli, metrics: &[BenchMetric]) -> String {
                 "\"rss_kib\":{},\"pss_kib\":{},\"server_rss_kib\":{},\"server_pss_kib\":{},",
                 "\"client_rss_kib\":{},\"client_pss_kib\":{}}}"
             ),
-            m.name,
-            m.protocol,
-            m.load_mode,
-            m.isolation,
+            json_escape(m.name),
+            json_escape(m.protocol),
+            json_escape(m.load_mode),
+            json_escape(m.isolation),
             m.requests,
             m.elapsed_ms,
             m.rps,
@@ -3172,7 +3130,7 @@ fn main() -> ExitCode {
 mod tests {
     use super::*;
     use crate::e2e_common::validate_http1_status_2xx;
-    use bench::JVal;
+    use bench::{parse_json_value, JVal};
 
     #[test]
     fn e2e_cli_parsing_and_percentiles() {

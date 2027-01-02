@@ -6029,28 +6029,27 @@ mod std_io {
                 if total > 0 && self.io.is_empty() {
                     break;
                 }
-                match self.step_read(dst) {
-                    Ok((produced, finished)) => {
-                        total += produced;
-                        if finished {
-                            if total == 0 {
-                                self.check_trailing_eof()?;
-                            }
-                            break;
-                        }
-                        if produced == 0 {
-                            break;
-                        }
-                    }
-                    Err(err) => {
+                let (produced, finished) = match self.step_read(dst) {
+                    Ok(res) => res,
+                    Err(e) => {
                         if total > 0 {
                             if self.latched_err.is_none() {
-                                self.pending_io_err = Some(err);
+                                self.pending_io_err = Some(e);
                             }
-                            break;
+                            return Ok(total);
                         }
-                        return Err(err);
+                        return Err(e);
                     }
+                };
+                total += produced;
+                if finished {
+                    if total == 0 {
+                        self.check_trailing_eof()?;
+                    }
+                    break;
+                }
+                if produced == 0 {
+                    break;
                 }
             }
             Ok(total)
