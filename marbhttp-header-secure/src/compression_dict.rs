@@ -364,7 +364,7 @@ impl DictionaryMatchPolicy {
     #[inline(never)]
     fn matches_request_resolve_dot_path(&self, raw_path: &[u8], pat_query: Option<&[u8]>, req_path: &[u8], req_query: Option<&[u8]>) -> bool {
         let mut resolved_buf = crate::sink::StackSpillBuf::<DEFAULT_MAX_PATTERN_LEN>::new();
-        crate::ret_if!(!resolve_dot_segments_buf(raw_path, &mut resolved_buf), false);
+        crate::ret_if!(!resolve_path_into(raw_path, b"", false, &mut resolved_buf), false);
         wildcard_match_linear(resolved_buf.as_slice(), req_path) && pat_query.is_none_or(|pq| wildcard_match_linear(pq, req_query.unwrap_or(b"")))
     }
     #[cold]
@@ -374,7 +374,7 @@ impl DictionaryMatchPolicy {
         let dict_path = extract_path_and_query_parts(strip_fragment(dict_uri)).0;
         let dir_end = dict_path.iter().rposition(|&b| b == b'/').map_or(0, |i| i + 1);
         let dir = if dir_end > 0 { &dict_path[..dir_end] } else { b"/".as_slice() };
-        crate::ret_if!(!resolve_relative_path_buf(dir, pat_path_raw, &mut resolved_buf), false);
+        crate::ret_if!(!resolve_path_into(dir, pat_path_raw, crate::uri::slice_has_dot_segment(pat_path_raw), &mut resolved_buf), false);
         let pat_path = resolved_buf.as_slice();
         crate::ret_if!(pat_path.len() > self.max_pattern_len, false);
         wildcard_match_linear(pat_path, req_path) && pat_query.is_none_or(|pq| wildcard_match_linear(pq, req_query.unwrap_or(b"")))
@@ -398,7 +398,7 @@ impl DictionaryMatchPolicy {
     #[inline(never)]
     fn matches_request_req_dots(&self, pat_path_raw: &[u8], pat_query: Option<&[u8]>, dict_uri: &[u8], req_path_raw: &[u8], req_query: Option<&[u8]>) -> bool {
         let mut req_path_buf = crate::sink::StackSpillBuf::<DEFAULT_MAX_PATTERN_LEN>::new();
-        crate::ret_if!(!resolve_dot_segments_buf(req_path_raw, &mut req_path_buf), false);
+        crate::ret_if!(!resolve_path_into(req_path_raw, b"", false, &mut req_path_buf), false);
         self.matches_request_paths(pat_path_raw, pat_query, dict_uri, req_path_buf.as_slice(), req_query)
     }
     #[inline]
@@ -529,9 +529,7 @@ fn normalize_full_uri<'a, const N: usize>(scheme: &[u8], rest: &'a [u8], out: &m
     let path_raw = if sl < q { &rest[sl..q] } else { b"/".as_slice() };
     let query = if q < rest.len() { Some(&rest[q + 1..]) } else { None };
     if crate::uri::slice_has_dot_segment(path_raw) {
-        let mut path_buf = crate::sink::StackSpillBuf::<N>::new();
-        crate::ret_if!(!resolve_dot_segments_buf(path_raw, &mut path_buf), None);
-        out.try_extend_from_slice(path_buf.as_slice()).ok()?;
+        crate::ret_if!(!resolve_path_into(path_raw, b"", true, out), None);
     } else if path_raw.is_empty() {
         out.try_push(b'/').ok()?;
     } else {
@@ -563,15 +561,11 @@ fn has_custom_regex_group(pattern: &[u8]) -> bool {
     }
     false
 }
-fn resolve_relative_path_buf<const N: usize>(base_dir: &[u8], rel: &[u8], out: &mut crate::sink::StackSpillBuf<N>) -> bool {
-    let rel_dots = crate::uri::slice_has_dot_segment(rel);
-    crate::ret_if!(crate::uri::remove_dot_segments_pair(base_dir, rel, rel_dots, out).is_err(), false);
-    !(out.is_empty() && out.try_push(b'/').is_err())
-}
-/// RFC 3986 §5.2.4 `remove_dot_segments` into a stack-fast-path / `alloc`-fallback buffer.
-fn resolve_dot_segments_buf<const N: usize>(input: &[u8], out: &mut crate::sink::StackSpillBuf<N>) -> bool {
-    crate::ret_if!(crate::uri::remove_dot_segments_pair(input, b"", false, out).is_err(), false);
-    !(out.is_empty() && out.try_push(b'/').is_err())
+/// Streams RFC 3986 §5.2.4 `remove_dot_segments` directly into `out`, ensuring at least `/`.
+fn resolve_path_into(a: &[u8], b: &[u8], b_dots: bool, out: &mut dyn ByteSink) -> bool {
+    let start = out.len();
+    crate::ret_if!(crate::uri::remove_dot_segments_pair(a, b, b_dots, out).is_err(), false);
+    !(out.len() == start && out.try_push(b'/').is_err())
 }
 #[inline]
 fn extract_path_and_query_parts(uri: &[u8]) -> (&[u8], Option<&[u8]>) {

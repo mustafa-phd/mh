@@ -857,3 +857,106 @@ fn idle_and_mux_liveness_hooks_skip_and_evict_dead_connections() {
     assert_eq!(mux_pool.mux_stats().coalesced_origins, 0);
     assert_eq!(mux_pool.find_coalesced_mux(&PoolKey::from_origin(co).with_alpn(b"h2")), None);
 }
+
+#[test]
+fn expired_idle_mux_evicted_before_reuse_direct_and_coalesced() {
+    let mut pool: ConnectionPool<&'static str> = ConnectionPool::new(PoolConfig::new().with_idle_timeout_secs(30));
+    let k1 = PoolKey::new(b"https", b"mux-ttl.example", 443).with_alpn(b"h2");
+    let k2 = PoolKey::new(b"https", b"coalesce-ttl.example", 443).with_alpn(b"h2");
+    let alt_svc = AltSvcCache::new(AltSvcCacheConfig::new());
+
+    // 1. Expired idle mux conn is evicted on acquire_mux_stream; fresh idle conn is reused.
+    let stale = pool.register_mux_conn(&k1, "stale-mux", 100, 0, 10).unwrap();
+    let fresh = pool.register_mux_conn(&k1, "fresh-mux", 100, 0, 25).unwrap();
+    // At t=40: stale (idle_since=10, age=30 >= 30) is expired; fresh (age=15 < 30) is valid.
+    assert_eq!(pool.acquire_mux_stream(&k1, 40), Ok(MuxAcquireOutcome::Reused { id: fresh, active_streams: 1, max_streams: 100 }));
+    assert_eq!(pool.mux_conn(stale), None);
+    assert_eq!(pool.mux_stats().mux_connections, 1);
+
+    // Release fresh at t=45, then advance to t=75 (age=30 >= 30) -> evicted and NeedNew returned.
+    assert_eq!(pool.release_mux_stream(fresh, 45), MuxReleaseOutcome::StillActive { active_streams: 0 });
+    assert_eq!(pool.acquire_mux_stream(&k1, 75), Ok(MuxAcquireOutcome::NeedNew));
+    assert_eq!(pool.mux_conn(fresh), None);
+    assert_eq!(pool.mux_stats().mux_connections, 0);
+    pool.discard_mux_dial(&k1);
+
+    // 2. select_and_acquire_mux evicts expired direct and ORIGIN-coalesced idle mux connections.
+    let co_stale = pool.register_mux_conn(&k1, "co-stale", 100, 0, 100).unwrap();
+    assert!(pool.register_coalesced_origins(co_stale, core::slice::from_ref(k2.origin())));
+    // At t=130: co_stale is expired -> neither direct k1 nor coalesced k2 may reuse it.
+    assert_eq!(pool.select_and_acquire_mux(&k2, &alt_svc, &[], 130), Ok(AltSvcPoolDecision::OriginNeedNew { target_key: k2.clone() }));
+    assert_eq!(pool.mux_conn(co_stale), None);
+    assert_eq!(pool.mux_stats().mux_connections, 0);
+    assert_eq!(pool.mux_stats().coalesced_origins, 0);
+    pool.discard_mux_dial(&k2);
+
+    // Active (non-idle) mux conn is never expired even past idle_timeout_secs.
+    let active = pool.register_mux_conn(&k1, "active-mux", 100, 1, 100).unwrap();
+    assert_eq!(pool.acquire_mux_stream(&k1, 500), Ok(MuxAcquireOutcome::Reused { id: active, active_streams: 2, max_streams: 100 }));
+}
+
+#[cfg(feature = "std")]
+#[test]
+fn singleflight_dial_wakers_wake_after_mutex_drop_without_deadlock() {
+    use std::sync::{
+        atomic::{AtomicUsize, Ordering},
+        Arc, Mutex,
+    };
+    use std::task::{Wake, Waker};
+
+    struct ReentrantWake {
+        pool: Arc<Mutex<ConnectionPool<&'static str>>>,
+        key: PoolKey,
+        wakes: AtomicUsize,
+    }
+    impl Wake for ReentrantWake {
+        fn wake(self: Arc<Self>) {
+            // Re-acquiring the pool mutex inside wake() would deadlock if the lock were still held!
+            let guard = self.pool.try_lock().expect("pool mutex must be dropped before waking singleflight waiters");
+            assert!(!guard.is_dial_in_flight(&self.key));
+            drop(guard);
+            self.wakes.fetch_add(1, Ordering::SeqCst);
+        }
+    }
+
+    let pool = Arc::new(Mutex::new(ConnectionPool::new(PoolConfig::new())));
+    let key = PoolKey::new(b"https", b"lockfree-sf.example", 443).with_alpn(b"h2");
+    let wake_state = Arc::new(ReentrantWake { pool: Arc::clone(&pool), key: key.clone(), wakes: AtomicUsize::new(0) });
+    let waker = Waker::from(Arc::clone(&wake_state));
+
+    // 1. finish_dial_taking_wakers: drop lock before waking -> zero deadlock.
+    {
+        let mut g = pool.lock().unwrap();
+        assert_eq!(g.begin_dial(&key), Ok(DialOutcome::StartDial));
+        assert_eq!(g.begin_dial_with_waker(&key, &waker), Ok(DialOutcome::JoinInFlight { waiters: 1 }));
+    }
+    let (res, wakers) = {
+        let mut g = pool.lock().unwrap();
+        g.finish_dial_taking_wakers(&key, "h2-ok", 100, 1, 10)
+    };
+    let fin = res.unwrap();
+    assert_eq!((fin.waiters_notified, wakers.len()), (1, 1));
+    for w in wakers {
+        w.wake();
+    }
+    assert_eq!(wake_state.wakes.load(Ordering::SeqCst), 1);
+
+    // 2. cancel_dial_taking_wakers: drop lock before waking -> zero deadlock.
+    let key2 = PoolKey::new(b"https", b"lockfree-cancel.example", 443).with_alpn(b"h2");
+    let wake_state2 = Arc::new(ReentrantWake { pool: Arc::clone(&pool), key: key2.clone(), wakes: AtomicUsize::new(0) });
+    let waker2 = Waker::from(Arc::clone(&wake_state2));
+    {
+        let mut g = pool.lock().unwrap();
+        assert_eq!(g.begin_dial(&key2), Ok(DialOutcome::StartDial));
+        assert_eq!(g.begin_dial_with_waker(&key2, &waker2), Ok(DialOutcome::JoinInFlight { waiters: 1 }));
+    }
+    let (waiters, wakers2) = {
+        let mut g = pool.lock().unwrap();
+        g.cancel_dial_taking_wakers(&key2)
+    };
+    assert_eq!((waiters, wakers2.len()), (1, 1));
+    for w in wakers2 {
+        w.wake();
+    }
+    assert_eq!(wake_state2.wakes.load(Ordering::SeqCst), 1);
+}

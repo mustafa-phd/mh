@@ -509,3 +509,89 @@ fn header_index_get_span_and_connection_signals_has_upgrade() {
     let meta_no_up = validate_request_headers_strict(raw_no_up, &hs_no_up, &cfg, None, 1, None).unwrap();
     assert!(!meta_no_up.connection.has_upgrade() && meta_no_up.connection.has_close());
 }
+#[test]
+fn expect_417_and_valid_100_continue_across_fast_and_cold_paths() {
+    use marbhttp_header_secure::FramingState;
+    let cfg = SecureConfig::new();
+    // Unsupported Expect tokens MUST be rejected with ExpectationFailed (417) on all paths.
+    for val in [b"something-else".as_slice(), b"", b"   ", b", ,", b"100-continue, bogus", b"bogus, 100-continue", b"100-continue-extra"] {
+        let mut raw = [0u8; 160];
+        let p1 = b"POST /up HTTP/1.1\r\nHost: a.example\r\nExpect: ";
+        let p2 = b"\r\nContent-Length: 5\r\n\r\n";
+        let n = p1.len() + val.len() + p2.len();
+        raw[..p1.len()].copy_from_slice(p1);
+        raw[p1.len()..p1.len() + val.len()].copy_from_slice(val);
+        raw[p1.len() + val.len()..n].copy_from_slice(p2);
+        let slice = &raw[..n];
+        let hs = [
+            Header { name: Span { off: 19, len: 4 }, value: Span { off: 25, len: 9 } },
+            Header { name: Span { off: 36, len: 6 }, value: Span { off: p1.len() as u32, len: val.len() as u32 } },
+            Header { name: Span { off: (p1.len() + val.len() + 2) as u32, len: 14 }, value: Span { off: (p1.len() + val.len() + 18) as u32, len: 1 } },
+        ];
+        assert_eq!(validate_request_headers_strict(slice, &hs, &cfg, Some(Span { off: 5, len: 3 }), 1, Some(Span { off: 0, len: 4 })), Err(SecureError::ExpectationFailed));
+        assert_eq!(validate_preparsed_request_headers(slice, &hs, &cfg, Some(Span { off: 5, len: 3 }), 1, Some(Span { off: 0, len: 4 })), Err(SecureError::ExpectationFailed));
+        let mut fr = FramingState::new(&cfg);
+        fr.header_pair(b"Host", b"a.example", 1);
+        fr.header_pair(b"Expect", val, 1);
+        fr.header_pair(b"Content-Length", b"5", 1);
+        assert_eq!(fr.finish_framing(1, None), Err(SecureError::ExpectationFailed));
+        // HTTP/1.0 also rejects unsupported Expect tokens.
+        let mut fr10 = FramingState::new(&cfg);
+        fr10.header_pair(b"Expect", val, 0);
+        assert_eq!(fr10.finish_framing(0, None), Err(SecureError::ExpectationFailed));
+    }
+    // Valid Expect: 100-continue (single, case-insensitive, and comma-separated duplicate) succeeds.
+    for val in [b"100-continue".as_slice(), b"100-CONTINUE", b"100-continue, 100-continue"] {
+        let mut fr = FramingState::new(&cfg);
+        fr.header_pair(b"Host", b"a.example", 1);
+        fr.header_pair(b"Expect", val, 1);
+        let meta = fr.finish(b"", None, None, 1, None).unwrap();
+        assert!(meta.has_expect_100_continue());
+        // RFC 9110 §10.1.1: HTTP/1.0 ignores 100-continue expectation.
+        let mut fr10 = FramingState::new(&cfg);
+        fr10.header_pair(b"Expect", val, 0);
+        let meta10 = fr10.finish(b"", None, None, 0, None).unwrap();
+        assert!(!meta10.has_expect_100_continue());
+    }
+    // Responses ignore Expect headers.
+    let resp_raw = b"HTTP/1.1 200 OK\r\nExpect: custom\r\nContent-Length: 7\r\n\r\n";
+    let resp_hs = [hdr_pair(resp_raw, b"Expect", b"custom"), hdr_pair(resp_raw, b"Content-Length", b"7")];
+    assert_eq!(validate_response_headers(resp_raw, &resp_hs, &cfg, 1, Some(200)).unwrap().content_length, Some(7));
+}
+#[test]
+fn transfer_encoding_lists_and_http10_framing_edge_cases() {
+    use marbhttp_header_secure::FramingState;
+    let strict = SecureConfig::new();
+    let te_list = SecureConfig::new().with_allow_te_list(true);
+    // Comma-separated TE lists: rejected under default config, accepted when ending in single chunked under allow_te_list.
+    let raw_list = b"POST /up HTTP/1.1\r\nHost: a.example\r\nTransfer-Encoding: gzip, chunked\r\n\r\n";
+    let hs_list = [hdr_pair(raw_list, b"Host", b"a.example"), hdr_pair(raw_list, b"Transfer-Encoding", b"gzip, chunked")];
+    assert_eq!(validate_request_headers_strict(raw_list, &hs_list, &strict, Some(find_sp(raw_list, b"/up")), 1, Some(find_sp(raw_list, b"POST"))), Err(SecureError::MalformedTransferEncoding));
+    let m_ok = validate_request_headers_strict(raw_list, &hs_list, &te_list, Some(find_sp(raw_list, b"/up")), 1, Some(find_sp(raw_list, b"POST"))).unwrap();
+    assert!(m_ok.is_chunked && m_ok.content_length.is_none());
+    // Multi-line TE: gzip followed by chunked under allow_te_list must succeed, and fused scan must not reorder them.
+    let raw_multi = b"POST /up HTTP/1.1\r\nHost: a.example\r\nTransfer-Encoding: gzip\r\nTransfer-Encoding: chunked\r\n\r\n";
+    let hs_multi = [hdr_pair(raw_multi, b"Host", b"a.example"), Header { name: Span { off: 36, len: 17 }, value: Span { off: 55, len: 4 } }, Header { name: Span { off: 61, len: 17 }, value: Span { off: 80, len: 7 } }];
+    assert!(FramingState::_scan_fused_masked::<false>(raw_multi, &hs_multi, 0b111, 1, 0, &te_list).is_none());
+    assert!(validate_preparsed_request_headers(raw_multi, &hs_multi, &te_list, Some(find_sp(raw_multi, b"/up")), 1, Some(find_sp(raw_multi, b"POST"))).unwrap().is_chunked);
+    // Invalid TE lists under allow_te_list: chunked not final, duplicate chunked, missing chunked, empty token.
+    for bad in [b"chunked, gzip".as_slice(), b"chunked, chunked", b"gzip", b"gzip, ", b", chunked"] {
+        let mut fr = FramingState::new(&te_list);
+        fr.header_pair(b"Host", b"a.example", 1);
+        fr.header_pair(b"Transfer-Encoding", bad, 1);
+        assert_eq!(fr.finish_framing(1, None), Err(SecureError::MalformedTransferEncoding));
+    }
+    // HTTP/1.0 framing edge cases: Transfer-Encoding is forbidden on HTTP/1.0 even with allow_te_list; missing Host is allowed.
+    for cfg in [&strict, &te_list] {
+        let mut fr = FramingState::new(cfg);
+        fr.header_pair(b"Transfer-Encoding", b"chunked", 0);
+        assert_eq!(fr.finish_framing(0, None), Err(SecureError::MalformedTransferEncoding));
+        let mut fr_list = FramingState::new(cfg);
+        fr_list.header_pair(b"Transfer-Encoding", b"gzip, chunked", 0);
+        assert_eq!(fr_list.finish_framing(0, None), Err(SecureError::MalformedTransferEncoding));
+    }
+    let raw10 = b"POST /up HTTP/1.0\r\nContent-Length: 4\r\n\r\n";
+    let hs10 = [hdr_pair(raw10, b"Content-Length", b"4")];
+    let m10 = validate_request_headers_strict(raw10, &hs10, &strict, Some(find_sp(raw10, b"/up")), 0, Some(find_sp(raw10, b"POST"))).unwrap();
+    assert_eq!((m10.content_length, m10.is_chunked, m10.host, m10.should_keep_alive_request(0)), (Some(4), false, None, false));
+}

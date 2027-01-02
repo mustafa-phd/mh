@@ -496,9 +496,10 @@ fn te_whitespace_expect_101_and_method_response_framing() {
         assert!(m1.has_expect_100_continue() && m2.has_expect_100_continue() && m3.has_expect_100_continue() && SecureOutcome::_from_meta(raw.len(), sp(0, 4), sp(5, 3), 1, 3, m1).has_expect_100_continue());
         parity(raw, 1, &cfg);
     }
-    for raw in [b"POST /up HTTP/1.1\r\nHost: a.com\r\nContent-Length: 5\r\nExpect: something-else\r\n\r\n".as_slice(), b"GET / HTTP/1.1\r\nHost: a.com\r\n\r\n"] {
-        assert!(!req(raw, &cfg, 1, false).unwrap().has_expect_100_continue() && !req(raw, &cfg, 1, true).unwrap().has_expect_100_continue() && !feed(raw, &cfg, 1, None).unwrap().has_expect_100_continue());
-    }
+    let bad_exp = b"POST /up HTTP/1.1\r\nHost: a.com\r\nContent-Length: 5\r\nExpect: something-else\r\n\r\n";
+    assert_eq!((req(bad_exp, &cfg, 1, false), req(bad_exp, &cfg, 1, true), feed(bad_exp, &cfg, 1, None)), (Err(SecureError::ExpectationFailed), Err(SecureError::ExpectationFailed), Err(SecureError::ExpectationFailed)));
+    let no_exp = b"GET / HTTP/1.1\r\nHost: a.com\r\n\r\n";
+    assert!(!req(no_exp, &cfg, 1, false).unwrap().has_expect_100_continue() && !req(no_exp, &cfg, 1, true).unwrap().has_expect_100_continue() && !feed(no_exp, &cfg, 1, None).unwrap().has_expect_100_continue());
     let m101 = resp(b"HTTP/1.1 101 Switching Protocols\r\nConnection: Upgrade\r\nUpgrade: websocket\r\n\r\n", &cfg, 1, Some(101), false).unwrap();
     let m200_cl = resp(b"HTTP/1.1 200 OK\r\nContent-Length: 10\r\n\r\n", &cfg, 1, Some(200), false).unwrap();
     let m200_eof = resp(b"HTTP/1.1 200 OK\r\n\r\n", &cfg, 1, Some(200), false).unwrap();
