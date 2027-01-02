@@ -1,7 +1,7 @@
 //! Integration tests for static LUTs, compact stack containers, single-pass RFC codecs,
 //! resumable framing, unified HTTP/1.1 encoding, strict RequestHead, and OutboundHeaderValidator.
 
-use crate::common::enc_with;
+use crate::common::{enc_with, find_sp, hdr_pair};
 use marbhttp_header_secure::auth::{parse_authorization, parse_challenges, AuthPayload, AuthScheme, Credentials};
 use marbhttp_header_secure::binary_http::{write_http1_request, BinaryHttpError, OutboundHeaderValidator, OutboundMode, RequestMethod};
 use marbhttp_header_secure::sfv::Item;
@@ -10,13 +10,6 @@ use marbhttp_header_secure::{
     _swar, validate_preparsed_request_headers, validate_preparsed_response_headers, validate_request_headers_strict, validate_response_headers, Header, HeaderIndex, KnownHeader, SecureConfig, SecureError, SliceSink,
     Span, TE_TOKEN_CHARS, TOKEN_MAP,
 };
-fn find_sp(raw: &[u8], needle: &[u8]) -> Span {
-    let off = raw.windows(needle.len()).position(|w| w == needle).unwrap() as u32;
-    Span { off, len: needle.len() as u32 }
-}
-fn hdr_pair(raw: &[u8], n: &[u8], v: &[u8]) -> Header {
-    Header { name: find_sp(raw, n), value: find_sp(raw, v) }
-}
 #[test]
 fn static_luts_and_swar_scanners() {
     assert_eq!((core::mem::size_of::<HeaderIndex>(), TOKEN_MAP, *_swar::HEX_LOWER, *_swar::HEX_UPPER), (80, TE_TOKEN_CHARS, *b"0123456789abcdef", *b"0123456789ABCDEF"));

@@ -9,7 +9,7 @@ pub use no_claim::NoClaimSink;
 #[cfg(all(feature = "std", feature = "proto-h2-h3", feature = "crypto", feature = "extensions"))]
 pub use vectored_writer::ScriptedVectoredWriter;
 
-use marbhttp_header_secure::{Header, SliceSink, Span};
+use marbhttp_header_secure::{ByteSink, Header, SliceSink, Span};
 
 pub const fn sp(off: u32, len: u32) -> Span {
     Span { off, len }
@@ -17,6 +17,15 @@ pub const fn sp(off: u32, len: u32) -> Span {
 
 pub const fn hdr(a: u32, b: u32, c: u32, d: u32) -> Header {
     Header { name: sp(a, b), value: sp(c, d) }
+}
+
+pub fn find_sp(raw: &[u8], needle: &[u8]) -> Span {
+    let off = raw.windows(needle.len()).position(|w| w == needle).unwrap() as u32;
+    Span { off, len: needle.len() as u32 }
+}
+
+pub fn hdr_pair(raw: &[u8], n: &[u8], v: &[u8]) -> Header {
+    Header { name: find_sp(raw, n), value: find_sp(raw, v) }
 }
 
 pub fn mk_pairs(pairs: &[(&[u8], &[u8])]) -> (Vec<u8>, Vec<Header>) {
@@ -38,6 +47,13 @@ pub fn with_sink<const N: usize, R>(f: impl FnOnce(&mut SliceSink<'_>) -> R) -> 
     (r, s.as_slice().to_vec())
 }
 
+pub fn enc_stack<const N: usize, E: core::fmt::Debug>(f: impl FnOnce(&mut SliceSink<'_>) -> Result<usize, E>) -> ([u8; N], usize) {
+    let mut buf = [0u8; N];
+    let mut sink = SliceSink::new(&mut buf);
+    let n = f(&mut sink).unwrap();
+    (buf, n)
+}
+
 pub fn enc_with<T, E: core::fmt::Debug>(cap: usize, f: impl FnOnce(&mut SliceSink<'_>) -> Result<T, E>) -> Vec<u8> {
     let mut buf = vec![0u8; cap];
     let mut sink = SliceSink::new(&mut buf);
@@ -45,10 +61,15 @@ pub fn enc_with<T, E: core::fmt::Debug>(cap: usize, f: impl FnOnce(&mut SliceSin
     sink.as_slice().to_vec()
 }
 
+pub fn assert_rollback<T: PartialEq + core::fmt::Debug, E: PartialEq + core::fmt::Debug>(buf: &mut [u8], prefix: &[u8], expected: E, f: impl FnOnce(&mut SliceSink<'_>) -> Result<T, E>) {
+    let mut sink = SliceSink::new(buf);
+    sink.try_extend_from_slice(prefix).unwrap();
+    assert_eq!((f(&mut sink), sink.as_slice()), (Err(expected), prefix));
+}
+
 pub fn assert_enc_err<T: PartialEq + core::fmt::Debug, E: PartialEq + core::fmt::Debug>(cap: usize, expected: E, f: impl FnOnce(&mut SliceSink<'_>) -> Result<T, E>) {
     let mut buf = vec![0u8; cap];
-    let mut sink = SliceSink::new(&mut buf);
-    assert_eq!((f(&mut sink), sink.as_slice().is_empty()), (Err(expected), true));
+    assert_rollback(&mut buf, b"", expected, f);
 }
 
 #[cfg(all(feature = "alloc", feature = "proto-h2-h3", feature = "crypto", feature = "extensions"))]
