@@ -300,7 +300,7 @@ impl<const N: usize> StackSpillBuf<N> {
     pub(crate) fn new() -> Self {
         Self::Inline { buf: [0u8; N], len: 0 }
     }
-    #[cfg(feature = "alloc")]
+    #[cfg(all(feature = "alloc", feature = "proto-h2-h3"))]
     #[inline(always)]
     pub(crate) fn is_inline(&self) -> bool {
         matches!(self, Self::Inline { .. })
@@ -322,7 +322,7 @@ impl<const N: usize> StackSpillBuf<N> {
             Self::Heap(v) => v,
         }
     }
-    #[cfg(feature = "alloc")]
+    #[cfg(all(feature = "alloc", feature = "proto-h2-h3"))]
     #[inline(always)]
     pub(crate) fn inline_slice_mut(&mut self) -> Option<(&mut [u8; N], usize)> {
         match self {
@@ -330,7 +330,7 @@ impl<const N: usize> StackSpillBuf<N> {
             Self::Heap(_) => None,
         }
     }
-    #[cfg(feature = "alloc")]
+    #[cfg(all(feature = "alloc", feature = "proto-h2-h3"))]
     #[inline(always)]
     pub(crate) fn inline_buf_and_len_mut(&mut self) -> Option<(&mut [u8; N], &mut u16)> {
         match self {
@@ -402,7 +402,7 @@ impl<const N: usize> StackSpillBuf<N> {
             }
         }
     }
-    #[cfg(feature = "alloc")]
+    #[cfg(all(feature = "alloc", feature = "proto-h2-h3"))]
     #[cold]
     #[inline(never)]
     fn set_ascii_lower_heap(&mut self, src: &[u8]) -> &[u8] {
@@ -420,7 +420,7 @@ impl<const N: usize> StackSpillBuf<N> {
             }
         }
     }
-    #[cfg(feature = "alloc")]
+    #[cfg(all(feature = "alloc", feature = "proto-h2-h3"))]
     #[inline]
     pub(crate) fn set_ascii_lower(&mut self, src: &[u8]) -> &[u8] {
         crate::ret_if!(src.len() > N || !self.is_inline(), self.set_ascii_lower_heap(src));

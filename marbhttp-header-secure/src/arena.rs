@@ -2,15 +2,19 @@
 
 use alloc::{boxed::Box, collections::VecDeque, vec, vec::Vec};
 
+#[cfg(feature = "proto-h2-h3")]
 use crate::{
     bail_if,
     binary_http::ValidationProvenance,
     codec::{copy_short_inline, copy_short_padded, pack_prov, split_prefixed_string, unpack_prov16, StringCodecError, DYNAMIC_ENTRY_OVERHEAD, FIELD_BLOCK_INLINE_BUF, FIELD_BLOCK_INLINE_HDRS, FIELD_BLOCK_INLINE_PAD},
     huffman, impl_default, Header, Span,
 };
+#[cfg(feature = "proto-h2-h3")]
 const CLEAN_SPAN_NONE: Span = Span { off: u32::MAX, len: u32::MAX };
 pub(crate) const INTMAP_EMPTY: u64 = u64::MAX;
+#[cfg(feature = "proto-h2-h3")]
 impl_default!(FieldBlock => Self::new());
+#[cfg(feature = "proto-h2-h3")]
 crate::doc_struct! {
     /// Mutable references to the inline storage of a [`FieldBlock`] when unspilled.
     #[derive(Debug)]
@@ -22,6 +26,7 @@ crate::doc_struct! {
         prov_packed: &'a mut u64 => "Packed 4x16 provenance bitmask for headers `0..16`.";
     }
 }
+#[cfg(feature = "proto-h2-h3")]
 crate::doc_struct! {
     /// Entry metadata stored inside [`DynamicArena`]'s power-of-2 ring buffer.
     #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -32,12 +37,14 @@ crate::doc_struct! {
         "Protocol-specific metadata (e.g., HPACK `static_idx: u8` or QPACK `ref_count: u32`)." => pub meta: M,
     }
 }
+#[cfg(feature = "proto-h2-h3")]
 #[derive(Debug)]
 struct InlineSlab {
     buf: [u8; FIELD_BLOCK_INLINE_BUF + FIELD_BLOCK_INLINE_PAD],
     headers: [Header; FIELD_BLOCK_INLINE_HDRS],
 }
 /// Decoded header block with lazily allocated scratch slab (512B buffer + 24 headers) and heap spill.
+#[cfg(feature = "proto-h2-h3")]
 #[derive(Debug)]
 pub struct FieldBlock {
     inline: Option<Box<InlineSlab>>,
@@ -54,7 +61,9 @@ pub struct FieldBlock {
     never_indexed_extra: Vec<u64>,
     last_clean_val: Span,
 }
+#[cfg(feature = "proto-h2-h3")]
 const _: () = assert!(core::mem::size_of::<FieldBlock>() <= 200);
+#[cfg(feature = "proto-h2-h3")]
 impl Clone for FieldBlock {
     fn clone(&self) -> Self {
         let (need_buf, need_hdr) = (self.heap_buf.is_empty() && self.inline_buf_len > 0, self.heap_headers.is_empty() && self.inline_hdr_len > 0);
@@ -83,6 +92,7 @@ impl Clone for FieldBlock {
         }
     }
 }
+#[cfg(feature = "proto-h2-h3")]
 impl FieldBlock {
     crate::pub_getters! {
         "Creates an empty [`FieldBlock`] with zero heap allocations." => const fn new() -> Self = Self {
@@ -465,12 +475,14 @@ impl FieldBlock {
         Ok((sp, end))
     }
 }
+#[cfg(feature = "proto-h2-h3")]
 impl<M: Copy + Default> ArenaEntry<M> {
     crate::pub_getters! {
         #[inline(always)] const size(self) -> usize => (self.name_len as usize) + (self.val_len as usize) + DYNAMIC_ENTRY_OVERHEAD, "Returns the RFC 7541/9204 entry size (`name_len + val_len + 32`).";
     }
 }
 /// Shared flat-arena FIFO ring buffer for HPACK and QPACK dynamic tables with 32-byte readable tail padding.
+#[cfg(feature = "proto-h2-h3")]
 #[derive(Clone, Debug)]
 pub struct DynamicArena<M: Copy + Default = u32> {
     buf: Vec<u8>,
@@ -483,6 +495,7 @@ pub struct DynamicArena<M: Copy + Default = u32> {
     inserted: u64,
     dropped: u64,
 }
+#[cfg(feature = "proto-h2-h3")]
 impl<M: Copy + Default> DynamicArena<M> {
     crate::pub_getters! {
         "Creates an empty [`DynamicArena`] with `capacity` bytes." =>
@@ -1484,6 +1497,7 @@ impl<K: IntrusiveKey> IntrusiveList<K> {
         *node_link = IntrusiveLink::EMPTY;
         self.unlink_links(link, store, link_of)
     }
+    #[cfg(feature = "pool")]
     #[doc = "Inserts `key` immediately after `after` (or at the head when `after` is `None`), updating neighbors and `key` via `link_of`."]
     #[inline]
     pub(crate) fn insert_after<S: ?Sized>(&mut self, after: Option<K>, key: K, store: &mut S, mut link_of: impl FnMut(&mut S, K) -> Option<&mut IntrusiveLink<K>>) {
@@ -1568,7 +1582,25 @@ impl<T> IndexedSlab<T> {
         }
     }
 }
+/// Allocates `f()` on the heap in a cold out-of-line function to keep hot callers' stack frames small.
+#[doc(hidden)]
+#[cold]
+#[inline(never)]
+pub fn alloc_boxed_cold<T>(f: impl FnOnce() -> T) -> Box<T> {
+    Box::new(f())
+}
+crate::pub_getters! {
+    #[inline(always)] #[doc(hidden)] "Returns a mutable reference to `*slot`, allocating `init()` on the heap in a cold helper if `None`." =>
+        fn get_or_alloc_boxed[T](slot: &mut Option<Box<T>>, init: impl FnOnce() -> T) -> &mut T = match slot { Some(v) => v, None => slot.insert(alloc_boxed_cold(init)) };
+}
+/// Allocates a boxed slice of `len` clones of `elem` in a cold out-of-line helper.
+#[doc(hidden)]
+#[cold]
+#[inline(never)]
+pub fn alloc_boxed_slice_cold<T: Clone>(elem: T, len: usize) -> Box<[T]> {
+    alloc::vec![elem; len].into_boxed_slice()
+}
+#[cfg(feature = "proto-h2-h3")]
 pub use crate::proto_shared::{
-    alloc_boxed_cold, alloc_boxed_slice_cold, get_or_alloc_boxed, normalize_stream_seed, slot_mul_from_seed, CursorBuf, Lru4, Lru4ArenaSlot, Lru4SectionArena, PendingRecheckAction, SchedState, SeededDirectDir,
-    SlabPriorityScheduler, StreamSelectAction, UrgencyBuckets,
+    normalize_stream_seed, slot_mul_from_seed, CursorBuf, Lru4, Lru4ArenaSlot, Lru4SectionArena, PendingRecheckAction, SchedState, SeededDirectDir, SlabPriorityScheduler, StreamSelectAction, UrgencyBuckets,
 };

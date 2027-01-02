@@ -50,6 +50,7 @@ mod sfv_zeroize_and_api_coverage;
 #[cfg(all(feature = "proto-h2-h3", feature = "crypto", feature = "extensions"))]
 #[path = "cases/shared_primitives.rs"]
 mod shared_primitives;
+#[cfg(feature = "proto-h2-h3")]
 #[path = "cases/suite.rs"]
 mod suite;
 #[cfg(all(feature = "proto-h2-h3", feature = "crypto", feature = "extensions"))]

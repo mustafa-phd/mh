@@ -44,10 +44,11 @@ quinn = [
     "dep:quinn",
     "dep:tokio",
     "dep:bytes",
+    "marbhttp-header-secure/pool",
 ]
 
 [dependencies]
-marbhttp-header-secure = { path = "../marbhttp-header-secure", version = "0.1", default-features = false, features = ["alloc"] }
+marbhttp-header-secure = { path = "../marbhttp-header-secure", version = "0.1", default-features = false, features = ["alloc", "proto-h2-h3"] }
 tokio-quiche = { version = "0.23", optional = true, default-features = false }
 quinn-proto = { version = "0.11", optional = true, default-features = false }
 quinn = { version = "0.11", optional = true, default-features = false, features = ["runtime-tokio", "rustls-ring"] }

@@ -28,9 +28,7 @@ use core::marker::PhantomData;
 use marbhttp_header_secure::_chunk::validate_chunk_ext;
 pub(crate) use marbhttp_header_secure::_swar::HEX_UPPER_STATIC;
 use marbhttp_header_secure::_swar::{skip_ows, word_has_mask, HEX_LOWER};
-use marbhttp_header_secure::{
-    bail_if, classify_known_header, doc_struct_enum, parse_content_length, trim_ows, Header as SpanHeader, KnownHeader, SecureOutcome, SecureResponseOutcome, Span, HEX_LUT, TE_TOKEN_CHARS_STATIC,
-};
+use marbhttp_header_secure::{bail_if, classify_known_header, doc_struct_enum, is_tchar_byte, parse_content_length, trim_ows, Header as SpanHeader, KnownHeader, SecureOutcome, SecureResponseOutcome, Span, HEX_LUT};
 
 pub use crate::body::{
     Body, BodyDataIter, BodyFrame, BodyFrames, Chain, Either, Empty, Full, Fuse, InspectErr, InspectFrame, IterBody, LengthLimitError, Limited, LimitedError, MapErr, MapFrame, MergeTrailers, RangeBody, RangeChunk,
@@ -1954,7 +1952,7 @@ fn find_col_slow<const CHECK_CTL: bool>(lim: &[u8], start: usize, eol: usize, ma
             let b = lim[i];
             if b == b':' {
                 return (i > 0).then_some(i);
-            } else if !TE_TOKEN_CHARS_STATIC[b as usize] || b == b'_' {
+            } else if !is_tchar_byte(b) || b == b'_' {
                 return None;
             }
             i += 1;
@@ -2339,7 +2337,7 @@ pub fn scan_trailer_line(buf: &[u8], pos: usize, strict_crlf: bool, max_line: us
 fn scan_simple_ext_end(s: &[u8], start: usize, lim: usize) -> Option<usize> {
     let slice = &s[..lim];
     let mut p = start;
-    while p < slice.len() && TE_TOKEN_CHARS_STATIC[slice[p] as usize] {
+    while p < slice.len() && is_tchar_byte(slice[p]) {
         p += 1;
     }
     if p == start {
@@ -2348,7 +2346,7 @@ fn scan_simple_ext_end(s: &[u8], start: usize, lim: usize) -> Option<usize> {
     if p < slice.len() && slice[p] == b'=' {
         p += 1;
         let vs = p;
-        while p < slice.len() && TE_TOKEN_CHARS_STATIC[slice[p] as usize] {
+        while p < slice.len() && is_tchar_byte(slice[p]) {
             p += 1;
         }
         if p == vs {

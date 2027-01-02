@@ -344,7 +344,7 @@ static B64URL_DEC: crate::Aligned64<[u8; 128]> = crate::Aligned64({
     t
 });
 #[inline]
-#[cfg(any(feature = "alloc", feature = "crypto"))]
+#[cfg(any(feature = "crypto", all(feature = "alloc", feature = "proto-h2-h3")))]
 pub(crate) fn encode_standard_into_sink(src: &[u8], out: &mut dyn crate::ByteSink) -> Result<usize, crate::SinkOverflow> {
     let b64_len = src.len().div_ceil(3).checked_mul(4).ok_or(crate::SinkOverflow)?;
     crate::ret_if!(b64_len == 0, Ok(0));

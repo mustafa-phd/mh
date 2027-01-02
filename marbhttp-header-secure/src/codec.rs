@@ -102,7 +102,7 @@ pub enum StringCodecError {
     IntegerOverflow => "Length prefix overflowed `u64` or `usize`.";
     TooLarge => "Decoded string exceeded the caller-supplied maximum byte length."; InvalidHuffman => "Huffman payload contained an invalid code, EOS symbol, or invalid padding."; } }
 pub_consts! { "RFC 7541 §4.1 / RFC 9204 §3.2.1 per-entry dynamic table overhead in bytes." => DYNAMIC_ENTRY_OVERHEAD: usize = 32; }
-#[cfg(feature = "alloc")]
+#[cfg(all(feature = "alloc", feature = "proto-h2-h3"))]
 pub_consts! {
 "Inline byte buffer capacity for [`FieldBlock`] (plus 32-byte padding = 544 bytes total)." => FIELD_BLOCK_INLINE_BUF: usize = 512;
 "Padding tail in [`FieldBlock`]'s inline buffer for branchless 16/32-byte padded copies." => FIELD_BLOCK_INLINE_PAD: usize = 32;
@@ -271,15 +271,15 @@ pub fn push_str_slice(buf: &mut [u8], pos: &mut usize, input: &[u8], (mask, h_bi
 }
 #[doc = "Stack-backed staging buffer implementing [`ByteSink`] that spills to a heap `Vec<u8>` only when exceeding `N` bytes."]
 #[doc(hidden)]
-#[cfg(feature = "alloc")]
+#[cfg(all(feature = "alloc", feature = "proto-h2-h3"))]
 pub struct StageBufN<const N: usize> {
     buf: crate::sink::StackSpillBuf<N>,
 }
 #[doc = "Default 256-byte stack-backed [`StageBufN`] staging buffer."]
 #[doc(hidden)]
-#[cfg(feature = "alloc")]
+#[cfg(all(feature = "alloc", feature = "proto-h2-h3"))]
 pub type StageBuf = StageBufN<256>;
-#[cfg(feature = "alloc")]
+#[cfg(all(feature = "alloc", feature = "proto-h2-h3"))]
 impl<const N: usize> StageBufN<N> {
     crate::pub_getters! {
         #[inline(always)] fn new(reserve: usize) -> Self =>
@@ -314,7 +314,7 @@ impl<const N: usize> StageBufN<N> {
         let _ = encode_string_prefixed(s, pb, h, p, use_huff, self);
     }
 }
-#[cfg(feature = "alloc")]
+#[cfg(all(feature = "alloc", feature = "proto-h2-h3"))]
 impl<const N: usize> ByteSink for StageBufN<N> {
     #[inline(always)]
     fn len(&self) -> usize {
@@ -578,6 +578,7 @@ pub fn copy_padded_32(dst: &mut [u8], src: &[u8], len: usize) {
 /// use marbhttp_header_secure::varint::{decode_varint_minimal, encode_varint}; let mut buf = [0u8; 8]; let n = encode_varint(15_293, &mut buf).unwrap();
 /// assert_eq!(decode_varint_minimal(&buf[..n]).unwrap(), (15_293, n));
 /// ```
+#[cfg(feature = "proto-h2-h3")]
 pub mod varint {
     use crate::{bail_if, doc_err_enum, pub_consts, ByteSink};
     pub_consts! {
@@ -655,6 +656,7 @@ pub mod varint {
 /// encode_raw_capsule_parts(CAPSULE_TYPE_DATAGRAM, b"", b"ping", &mut sink).unwrap(); let (ty, payload, used) = decode_raw_capsule(sink.as_slice(), 64).unwrap();
 /// assert_eq!((ty, payload, used), (CAPSULE_TYPE_DATAGRAM, b"ping".as_slice(), sink.as_slice().len()));
 /// ```
+#[cfg(feature = "proto-h2-h3")]
 pub mod capsule {
     use super::varint::{decode_varint, encode_varint, VarIntError};
     use crate::{bail_if, doc_err_enum, pub_consts, sink::write_atomic, ByteSink};

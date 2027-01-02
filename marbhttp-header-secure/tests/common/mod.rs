@@ -1,20 +1,24 @@
 #[cfg(all(feature = "proto-h2-h3", feature = "crypto", feature = "extensions"))]
 mod counting_sink;
+#[cfg(any(feature = "proto-h2-h3", feature = "extensions"))]
 mod no_claim;
 #[cfg(all(feature = "std", feature = "proto-h2-h3", feature = "crypto", feature = "extensions"))]
 mod vectored_writer;
 #[cfg(all(feature = "proto-h2-h3", feature = "crypto", feature = "extensions"))]
 pub use counting_sink::CountingSink;
+#[cfg(any(feature = "proto-h2-h3", feature = "extensions"))]
 pub use no_claim::NoClaimSink;
 #[cfg(all(feature = "std", feature = "proto-h2-h3", feature = "crypto", feature = "extensions"))]
 pub use vectored_writer::ScriptedVectoredWriter;
 
 use marbhttp_header_secure::{ByteSink, Header, SliceSink, Span};
 
+#[cfg(any(feature = "alloc", feature = "proto-h2-h3"))]
 pub const fn sp(off: u32, len: u32) -> Span {
     Span { off, len }
 }
 
+#[cfg(any(feature = "alloc", feature = "proto-h2-h3"))]
 pub const fn hdr(a: u32, b: u32, c: u32, d: u32) -> Header {
     Header { name: sp(a, b), value: sp(c, d) }
 }
@@ -28,6 +32,7 @@ pub fn hdr_pair(raw: &[u8], n: &[u8], v: &[u8]) -> Header {
     Header { name: find_sp(raw, n), value: find_sp(raw, v) }
 }
 
+#[cfg(any(feature = "alloc", feature = "proto-h2-h3"))]
 pub fn mk_pairs(pairs: &[(&[u8], &[u8])]) -> (Vec<u8>, Vec<Header>) {
     let (mut buf, mut hs) = (Vec::new(), Vec::with_capacity(pairs.len()));
     for &(n, v) in pairs {
@@ -81,6 +86,7 @@ pub fn mk_map(entries: &[(&[u8], &[u8])]) -> marbhttp_header_secure::HeaderMap {
     m
 }
 
+#[cfg(feature = "proto-h2-h3")]
 pub fn hash_of<T: core::hash::Hash>(v: &T) -> u64 {
     use core::hash::Hasher;
     let mut h = std::collections::hash_map::DefaultHasher::new();

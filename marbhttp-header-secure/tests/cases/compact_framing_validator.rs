@@ -179,11 +179,13 @@ mod alloc_tests {
     extern crate alloc;
     use crate::common::mk_pairs;
     use alloc::{format, vec::Vec};
+    #[cfg(feature = "proto-h2-h3")]
     use marbhttp_header_secure::binary_http::FieldBlock;
     use marbhttp_header_secure::{encode_http1_request_head_map, encode_http1_response_head_map, Entry, Header, HeaderMap, KnownHeader, RequestHead, SecureConfig, SecureError};
     #[test]
     fn compact_container_stack_sizes() {
         assert!(core::mem::size_of::<HeaderMap>() <= 200);
+        #[cfg(feature = "proto-h2-h3")]
         assert!(core::mem::size_of::<FieldBlock>() <= 200);
     }
     #[test]
@@ -304,6 +306,7 @@ mod alloc_tests {
         let sc_trl = MockScratch::from_pairs(&[(b"x-checksum", b"abc")]);
         assert!(validate_mock_trailers(&sc_trl, &cfg).is_ok());
     }
+    #[cfg(feature = "proto-h2-h3")]
     #[test]
     fn field_block_lazy_inline_clear_and_clone() {
         let mut fb = FieldBlock::new();

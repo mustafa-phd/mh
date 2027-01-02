@@ -70,7 +70,7 @@ pub mod origin;
 #[cfg(all(feature = "alloc", feature = "pool"))]
 pub mod pool;
 mod priority;
-#[cfg(feature = "alloc")]
+#[cfg(all(feature = "alloc", feature = "proto-h2-h3"))]
 #[doc(hidden)]
 pub mod proto_shared;
 #[cfg(feature = "proto-h2-h3")]
@@ -94,7 +94,9 @@ pub mod webtransport;
 #[cfg(feature = "alloc")]
 pub use altsvc::{AltSvcCache, AltSvcCacheConfig, CachedAltSvc, OriginKey, OriginKeyRef};
 pub use binary_http::RequestMethod;
-pub use codec::{capsule, prefixed_int, varint, IndexingMode};
+#[cfg(feature = "proto-h2-h3")]
+pub use codec::{capsule, varint};
+pub use codec::{prefixed_int, IndexingMode};
 #[cfg(feature = "proto-h2-h3")]
 pub use early_data::{EarlyData, EarlyDataDecision, EarlyDataError, EarlyDataPolicy, EarlyDataRequest, TooEarlyReason};
 #[cfg(feature = "alloc")]
@@ -430,7 +432,8 @@ macro_rules! pub_getters {
         $(#[doc = $doc] #[inline] $vis fn $name(&mut $this $(, $arg: $aty)*) $(-> $ret)? { $($body)* })+
     };
 }
-/// Defines a protocol-specific streaming `CapsuleReader` wrapper around [`crate::capsule::RawCapsuleReader`].
+/// Defines a protocol-specific streaming `CapsuleReader` wrapper around `crate::capsule::RawCapsuleReader`.
+#[cfg(feature = "proto-h2-h3")]
 #[doc(hidden)]
 #[macro_export]
 macro_rules! define_capsule_reader {
