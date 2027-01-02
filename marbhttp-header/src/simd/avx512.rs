@@ -15,29 +15,7 @@ pub(crate) mod avx512_only {
             _mm512_cmpeq_epi8_mask(_mm512_and_si512(lo, hi), $zero)
         }};
     }
-    macro_rules! def_avx512_ctl_fn {
-        (@emit $(#[$a:meta])* ; $($fn_item:tt)*) => {
-            /// # Safety
-            /// CPU must support AVX-512F/BW/VL+AVX2+BMI1+BMI2.
-            #[cfg_attr(
-                not(all(target_feature = "avx512f", target_feature = "avx512bw", target_feature = "avx512vl", target_feature = "avx2", target_feature = "bmi1", target_feature = "bmi2")),
-                target_feature(enable = "avx512f", enable = "avx512bw", enable = "avx512vl", enable = "avx2", enable = "bmi1", enable = "bmi2")
-            )]
-            $(#[$a])*
-            $($fn_item)*
-        };
-        (inline_dyn $($fn_item:tt)*) => {
-            def_avx512_ctl_fn!(
-                @emit
-                #[cfg_attr(not(all(target_feature = "avx512f", target_feature = "avx512bw", target_feature = "avx512vl", target_feature = "avx2", target_feature = "bmi1", target_feature = "bmi2")), inline(never))]
-                #[cfg_attr(all(target_feature = "avx512f", target_feature = "avx512bw", target_feature = "avx512vl", target_feature = "avx2", target_feature = "bmi1", target_feature = "bmi2"), inline)] ;
-                $($fn_item)*
-            );
-        };
-        (inline $($fn_item:tt)*) => { def_avx512_ctl_fn!(@emit #[inline] ; $($fn_item)*); };
-        (never $($fn_item:tt)*) => { def_avx512_ctl_fn!(@emit #[inline(never)] ; $($fn_item)*); };
-    }
-    def_avx512_ctl_fn!(inline pub(crate) unsafe fn parse_headers_avx512_ctl_core<'b, H: HeaderOut<'b>, const STOP_ON_EMPTY: bool, const HOOK: u8>(
+    def_avx512_uri_fn!(inline pub(crate) unsafe fn parse_headers_avx512_ctl_core<'b, H: HeaderOut<'b>, const STOP_ON_EMPTY: bool, const HOOK: u8>(
         buf: &'b [u8], hs: usize, hstart: *mut H, mut hcur: *mut H, hend: *mut H, mut sec_mask: u64, mut idx: Option<&mut marbhttp_header_secure::HeaderIndex>,
     ) -> Result<(usize, usize, u64), (usize, usize, u64)> {
         // SAFETY: Caller verified AVX-512F/BW/VL+AVX2+BMI1+BMI2 and valid slice/header output bounds.
@@ -126,11 +104,11 @@ pub(crate) mod avx512_only {
             Err((line_start, hcur.offset_from(hstart) as usize, sec_mask))
         }
     });
-    def_avx512_ctl_fn!(inline pub(crate) unsafe fn parse_headers_avx512_ctl_plain(b: &[u8], hs: usize, hstart: *mut Header, hend: *mut Header) -> Result<(usize, usize), (usize, usize)> {
+    def_avx512_uri_fn!(inline pub(crate) unsafe fn parse_headers_avx512_ctl_plain(b: &[u8], hs: usize, hstart: *mut Header, hend: *mut Header) -> Result<(usize, usize), (usize, usize)> {
         // SAFETY: AVX-512F/BW/VL+AVX2+BMI1+BMI2 verified by caller; `hstart..hend` is valid for writes.
         unsafe { parse_headers_avx512_ctl_core::<Header, true, CTL_HOOK_NONE>(b, hs, hstart, hstart, hend, 0, None).map(|(e, c, _)| (e, c)).map_err(|(ls, w, _)| (ls, w)) }
     });
-    def_avx512_ctl_fn!(inline_dyn pub(crate) unsafe fn parse_request_native_avx512_mode(b: &[u8], o: &mut RequestHead, headers: &mut [MaybeUninit<Header>], try_short: bool) -> Result<usize, Error> {
+    def_avx512_uri_fn!(inline_dyn pub(crate) unsafe fn parse_request_native_avx512_mode(b: &[u8], o: &mut RequestHead, headers: &mut [MaybeUninit<Header>], try_short: bool) -> Result<usize, Error> {
         // SAFETY: AVX-512F/BW/VL+AVX2+BMI1+BMI2 verified by caller; `parse_req_native_body!` checks `32 <= total <= MAX_TOTAL`.
         unsafe {
             parse_req_native_body!(
@@ -140,13 +118,13 @@ pub(crate) mod avx512_only {
             )
         }
     });
-    def_native_mode_pair!(req def_avx512_ctl_fn, inline_dyn, inline_dyn, pub(crate) parse_request_native_avx512, parse_request_native_avx512_batch, parse_request_native_avx512_mode, Result<usize, Error>);
-    def_avx512_ctl_fn!(inline unsafe fn parse_response_native_avx512_long(b: &[u8], o: &mut ResponseHead, headers: &mut [MaybeUninit<Header>]) -> Result<usize, Error> {
+    def_native_mode_pair!(req def_avx512_uri_fn, inline_dyn, inline_dyn, pub(crate) parse_request_native_avx512, parse_request_native_avx512_batch, parse_request_native_avx512_mode, Result<usize, Error>);
+    def_avx512_uri_fn!(inline unsafe fn parse_response_native_avx512_long(b: &[u8], o: &mut ResponseHead, headers: &mut [MaybeUninit<Header>]) -> Result<usize, Error> {
         // SAFETY: AVX-512F/BW/VL+AVX2+BMI1+BMI2 verified by caller; `32 <= total <= MAX_TOTAL`.
         unsafe { parse_resp_native_long_body!(b, o, headers, |hs, hstart, hend| parse_headers_avx512_ctl_plain(b, hs, hstart, hend)) }
     });
-    def_native_mode_pair!(resp def_avx512_ctl_fn, inline_dyn, inline_dyn, parse_response_native_avx512, parse_response_native_avx512_batch, parse_response_native_avx512_long);
-    def_avx512_ctl_fn!(inline_dyn pub(crate) unsafe fn parse_request_secure_native_avx512_mode(pre: &[u8], headers: &mut [MaybeUninit<Header>], count: &mut usize, try_short: bool) -> (u64, u64) {
+    def_native_mode_pair!(resp def_avx512_uri_fn, inline_dyn, inline_dyn, parse_response_native_avx512, parse_response_native_avx512_batch, parse_response_native_avx512_long);
+    def_avx512_uri_fn!(inline_dyn pub(crate) unsafe fn parse_request_secure_native_avx512_mode(pre: &[u8], headers: &mut [MaybeUninit<Header>], count: &mut usize, try_short: bool) -> (u64, u64) {
         // SAFETY: AVX-512F/BW/VL+AVX2+BMI1+BMI2 verified by caller; `parse_req_secure_native_body!` checks `32 <= total <= MAX_SECURE_NATIVE_TOTAL`.
         unsafe {
             parse_req_secure_native_body!(pre, headers, try_short, |mlen, pe, ver, hs, hstart| {
@@ -160,10 +138,10 @@ pub(crate) mod avx512_only {
                         (_mm512_mask_cmpgt_epi8_mask(kh, _mm512_set1_epi8(33), _mm512_add_epi8(v0, _mm512_set1_epi8(1))).trailing_zeros() as usize, (v0, kh))
                     },
                     |st, host_len| {
-                        let (raw_bad, is_dot) = host_char_masks_512(st.0, st.1);
+                        let (raw_bad, is_dot) = host_char_masks_512!(st.0, st.1);
                         let len_mask = if host_len == 32 { u32::MAX } else { (1u32 << host_len) - 1 };
                         let (bad_mask, dot_mask) = (((raw_bad >> 6) as u32) & len_mask, ((is_dot >> 6) as u32) & len_mask);
-                        (host_valid_simple_masks(ptr, hs + 6, host_len, bad_mask, dot_mask), bad_mask, dot_mask)
+                        (host_valid_simple_masks(pre, hs + 6, host_len, bad_mask, dot_mask), bad_mask, dot_mask)
                     }
                 );
                 let res = parse_headers_avx512_ctl_core::<Header, true, CTL_HOOK_SEC_REQ>(pre, scan_hs, hstart, hcur, hstart.add(cap), init_sec, None);
@@ -171,11 +149,11 @@ pub(crate) mod avx512_only {
             })
         }
     });
-    def_native_mode_pair!(req_sec def_avx512_ctl_fn, inline_dyn, inline_dyn, pub(crate) parse_request_secure_native_avx512, parse_request_secure_native_avx512_batch, parse_request_secure_native_avx512_mode);
-    def_native_mode_pair!(resp_sec def_avx512_ctl_fn, inline_dyn, inline_dyn, parse_response_secure_native_avx512, parse_response_secure_native_avx512_batch, parse_headers_avx512_ctl_core);
-    def_x86_compat_pair!(@compat_hdrs def_avx512_ctl_fn, inline_dyn, inline_dyn, fn parse_headers_compat_native_avx512, fn parse_headers_avx512_compat, parse_headers_avx512_ctl_core);
-    def_x86_compat_pair!(@compat_native def_avx512_ctl_fn, pub(crate), fn parse_request_compat_native_avx512_inner, fn parse_response_compat_native_avx512_inner, parse_headers_compat_native_avx512);
-    def_avx512_ctl_fn!(inline_dyn pub(crate) unsafe fn parse_lazy_head_avx512_core(head: &[u8]) -> Result<(crate::lazy::LazyHead, usize), Error> {
+    def_native_mode_pair!(req_sec def_avx512_uri_fn, inline_dyn, inline_dyn, pub(crate) parse_request_secure_native_avx512, parse_request_secure_native_avx512_batch, parse_request_secure_native_avx512_mode);
+    def_native_mode_pair!(resp_sec def_avx512_uri_fn, inline_dyn, inline_dyn, parse_response_secure_native_avx512, parse_response_secure_native_avx512_batch, parse_headers_avx512_ctl_core);
+    def_x86_compat_pair!(@compat_hdrs def_avx512_uri_fn, inline_dyn, inline_dyn, fn parse_headers_compat_native_avx512, fn parse_headers_avx512_compat, parse_headers_avx512_ctl_core);
+    def_x86_compat_pair!(@compat_native def_avx512_uri_fn, pub(crate), fn parse_request_compat_native_avx512_inner, fn parse_response_compat_native_avx512_inner, parse_headers_compat_native_avx512);
+    def_avx512_uri_fn!(inline_dyn pub(crate) unsafe fn parse_lazy_head_avx512_core(head: &[u8]) -> Result<(crate::lazy::LazyHead, usize), Error> {
         let (tot, ptr) = (head.len(), head.as_ptr());
         // SAFETY: Caller verified AVX-512F/BW/VL+AVX2+BMI1+BMI2 and `head.len() >= 36`.
         unsafe {
@@ -202,12 +180,12 @@ pub(crate) mod avx512_only {
             Err(Error::Incomplete)
         }
     });
-    def_x86_compat_pair!(def_avx512_ctl_fn, parse_request_avx512_compat, parse_response_avx512_compat, parse_headers_avx512_compat);
-    def_resume_pair!(x64 def_avx512_ctl_fn, 16, parse_request_resume_fresh_avx512_inner, parse_headers_resume_ctl_avx512_inner, |b, p, hs, he| parse_headers_avx512_ctl_plain(b, p, hs, he));
+    def_x86_compat_pair!(def_avx512_uri_fn, parse_request_avx512_compat, parse_response_avx512_compat, parse_headers_avx512_compat);
+    def_resume_pair!(x64 def_avx512_uri_fn, 16, parse_request_resume_fresh_avx512_inner, parse_headers_resume_ctl_avx512_inner, |b, p, hs, he| parse_headers_avx512_ctl_plain(b, p, hs, he));
     def_x86_batch_tier_fns!(
         with_lazy parse_requests_batch_avx512, parse_responses_batch_avx512, parse_requests_secure_batch_avx512, parse_responses_secure_batch_avx512, parse_lazy_heads_batch_avx512,
         parse_request_native_avx512_batch, parse_response_native_avx512_batch, parse_request_secure_native_avx512_batch, parse_response_secure_native_avx512_batch,
-        parse_lazy_head_avx512_core, def_avx512_ctl_fn
+        parse_lazy_head_avx512_core, def_avx512_uri_fn
     );
 }
 #[cfg(target_arch = "x86_64")]

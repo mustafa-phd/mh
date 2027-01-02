@@ -6,20 +6,7 @@ use marbhttp_header::span::{
 };
 use marbhttp_header::{parse_headers, Status, EMPTY_HEADER};
 
-#[cfg(feature = "simd-tier-override")]
-const TIERS: &[u8] = &[0, 1, 3, 7];
-#[cfg(not(feature = "simd-tier-override"))]
-const TIERS: &[u8] = &[0xFF];
-
-fn with_tiers(mut f: impl FnMut(u8)) {
-    for &mask in TIERS {
-        #[cfg(feature = "simd-tier-override")]
-        let prev = marbhttp_header::__set_simd_tier_cap(mask);
-        f(mask);
-        #[cfg(feature = "simd-tier-override")]
-        marbhttp_header::__set_simd_tier_cap(prev);
-    }
-}
+use crate::tiers::for_each_tier as with_tiers;
 
 fn assert_req_fully_init<const N: usize>(r: &RequestN<N>, buf: &[u8], expected_hdrs: usize) {
     assert_eq!(r.count, expected_hdrs);

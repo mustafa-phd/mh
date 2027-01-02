@@ -367,10 +367,6 @@ def_neon_fn!(inline pub(crate) unsafe fn parse_headers_compat_native_neon<'b>(bu
         })
     }
 });
-def_neon_fn!(inline pub(crate) unsafe fn parse_headers_neon_ctl_plain(b: &[u8], pos: usize, hstart: *mut Header, hend: *mut Header) -> Result<(usize, usize), (usize, usize)> {
-    // SAFETY: NEON is enabled; caller verified `hstart..hend` valid for writes.
-    unsafe { parse_headers_neon_ctl_core::<Header, false, false>(b, pos, hstart, hend).map(|(e, n, _)| (e, n)).map_err(|(ls, w, _)| (ls, w)) }
-});
 def_resume_pair!(
     def_neon_fn,
     16,
@@ -378,7 +374,7 @@ def_resume_pair!(
     parse_request_resume_fresh_neon_inner,
     parse_headers_resume_ctl_neon_inner,
     |b| parse_request_line_neon::<false>(b).ok().map(|(ms, ps, ver, hs, _, _)| (ms, ps, ver, hs)),
-    |b, p, hs, he| parse_headers_neon_ctl_plain(b, p, hs, he)
+    |b, p, hs, he| parse_headers_neon_ctl_core::<Header, false, false>(b, p, hs, he).map(|(e, n, _)| (e, n)).map_err(|(ls, w, _)| (ls, w))
 );
 def_neon_fn!(never pub(crate) unsafe fn parse_lazy_heads_batch_neon(buf: &[u8], out: &mut [crate::lazy::LazyHead], mut offsets: Option<&mut [usize]>) -> Result<(usize, usize), Error> {
     // SAFETY: NEON is enabled on this function.
@@ -391,4 +387,4 @@ def_tier_batch_quad!(
     parse_request_neon, parse_response_neon, parse_request_neon_fused, parse_response_neon_fused
 );
 #[cfg(any())]
-pub use {parse_headers_resume_ctl_neon_inner, parse_request_resume_fresh_neon_inner};
+pub use {parse_headers_neon_ctl_plain, parse_headers_resume_ctl_neon_inner, parse_request_resume_fresh_neon_inner};

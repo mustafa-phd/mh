@@ -11,46 +11,8 @@ use marbhttp_header::span::{
 };
 use marbhttp_header::uri::{parse_target_bytes, HostKind, TargetForm};
 
-#[cfg(feature = "simd-tier-override")]
-mod tier_guard {
-    use std::sync::{Mutex, MutexGuard};
-
-    static LOCK: Mutex<()> = Mutex::new(());
-
-    pub struct TierCapGuard {
-        _lock: MutexGuard<'static, ()>,
-    }
-
-    impl TierCapGuard {
-        pub fn set(mask: u8) -> Self {
-            let lock = LOCK.lock().unwrap_or_else(|e| e.into_inner());
-            marbhttp_header::__set_simd_tier_cap(mask);
-            Self { _lock: lock }
-        }
-    }
-
-    impl Drop for TierCapGuard {
-        fn drop(&mut self) {
-            marbhttp_header::__set_simd_tier_cap(0xFF);
-        }
-    }
-}
-
-#[cfg(feature = "simd-tier-override")]
-const TIER_MASKS: [u8; 4] = [0x00, 0x01, 0x03, 0xFF];
-
 fn run_for_all_tiers(mut f: impl FnMut()) {
-    #[cfg(feature = "simd-tier-override")]
-    {
-        for mask in TIER_MASKS {
-            let _g = tier_guard::TierCapGuard::set(mask);
-            f();
-        }
-    }
-    #[cfg(not(feature = "simd-tier-override"))]
-    {
-        f();
-    }
+    crate::tiers::for_each_tier(|_| f());
 }
 
 fn collect_headers<'a>(buf: &'a [u8], hdrs: &[Header]) -> Vec<(&'a [u8], &'a [u8])> {

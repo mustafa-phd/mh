@@ -675,44 +675,10 @@ mod std_coverage {
 
     #[test]
     fn body_writer_chunked_vectored_short_writes_and_eintr() {
-        struct ShortVectoredWriter {
-            out: Vec<u8>,
-            step: usize,
-        }
-        impl Write for ShortVectoredWriter {
-            fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
-                self.step += 1;
-                if self.step.is_multiple_of(3) {
-                    return Err(std::io::Error::from(std::io::ErrorKind::Interrupted));
-                }
-                let take = buf.len().min(7);
-                self.out.extend_from_slice(&buf[..take]);
-                Ok(take)
-            }
-            fn write_vectored(&mut self, bufs: &[std::io::IoSlice<'_>]) -> std::io::Result<usize> {
-                self.step += 1;
-                if self.step.is_multiple_of(3) {
-                    return Err(std::io::Error::from(std::io::ErrorKind::Interrupted));
-                }
-                let mut rem = 11usize;
-                let mut written = 0usize;
-                for b in bufs {
-                    if rem == 0 {
-                        break;
-                    }
-                    let take = b.len().min(rem);
-                    self.out.extend_from_slice(&b[..take]);
-                    written += take;
-                    rem -= take;
-                }
-                Ok(written)
-            }
-            fn flush(&mut self) -> std::io::Result<()> {
-                Ok(())
-            }
-        }
+        let mut sw = crate::common::io::ShortWriter::new(11);
+        sw.interrupt_every = 3;
         let payload = vec![b'x'; 600];
-        let mut bw = marbhttp_body::io::BodyWriter::new(ShortVectoredWriter { out: Vec::new(), step: 0 }, marbhttp_body::BodyEncoder::new(marbhttp_body::Framing::Chunked));
+        let mut bw = marbhttp_body::io::BodyWriter::new(sw, marbhttp_body::BodyEncoder::new(marbhttp_body::Framing::Chunked));
         bw.write_all(&payload).unwrap();
         let inner = bw.finish().unwrap();
         let mut expected = Vec::new();

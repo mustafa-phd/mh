@@ -192,9 +192,7 @@ impl<'b> HeaderOut<'b> for Header {
     #[inline(always)]
     unsafe fn write_at(dst: *mut Self, _: *const u8, ns: usize, ne: usize, vs: usize, ve: usize) {
         // SAFETY: caller guarantees `dst` is valid for writes.
-        unsafe {
-            write_header_at(dst, ns, ne, vs, ve);
-        }
+        unsafe { write_header_at(dst, ns, ne, vs, ve) }
     }
 }
 #[cfg(any(target_arch = "x86", target_arch = "x86_64", target_arch = "aarch64"))]
@@ -204,9 +202,7 @@ impl<'b> HeaderOut<'b> for crate::Header<'b> {
     #[inline(always)]
     unsafe fn write_at(dst: *mut Self, ptr: *const u8, ns: usize, ne: usize, vs: usize, ve: usize) {
         // SAFETY: caller guarantees `dst` is valid for writes and `ptr..` covers valid ASCII name `[ns..ne]` and value `[vs..ve]` for `'b`.
-        unsafe {
-            dst.write(crate::Header { name: core::str::from_utf8_unchecked(core::slice::from_raw_parts(ptr.add(ns), ne - ns)), value: core::slice::from_raw_parts(ptr.add(vs), ve - vs) });
-        }
+        unsafe { dst.write(crate::Header { name: core::str::from_utf8_unchecked(core::slice::from_raw_parts(ptr.add(ns), ne - ns)), value: core::slice::from_raw_parts(ptr.add(vs), ve - vs) }) }
     }
 }
 /// Runs a `Span`-based header parser in place inside a `crate::Header` slice and expands spans backwards.
@@ -379,13 +375,6 @@ cfg_tier!(avx2 macro_rules! avx2_blank_hit32 {
         _mm256_and_si256(_mm256_cmpeq_epi8(_mm256_loadu_si256($ptr.add($o - 1).cast()), $lf), _mm256_cmpgt_epi8($v14, _mm256_loadu_si256($ptr.add($o).cast())))
     };
 });
-cfg_not_static_avx512! {
-    macro_rules! parse_byte_ranges_x86_body {
-        ($max:literal, $load:ident, $input:expr, $out:expr) => {
-            parse_byte_ranges_loop::<$max>($input, $out, |bptr, base, rem| $load(bptr, base, rem))
-        };
-    }
-}
 
 #[forbid(unsafe_code)]
 mod safe_plan {
@@ -653,8 +642,7 @@ mod safe_plan {
                     Ok(end)
                 }
                 Err(e) => {
-                    let clear = written.max(prev).min(headers.len());
-                    crate::span::clear_headers_tail_uninit(&mut headers[..clear]);
+                    clear_tail_uninit_if(headers, 0, written.max(prev).min(headers.len()));
                     reset(o);
                     Err(e)
                 }
@@ -929,17 +917,13 @@ mod lazy_scan;
 #[cfg(target_arch = "aarch64")]
 mod neon;
 
-pub(crate) use avx2::*;
 #[cfg(target_arch = "x86_64")]
 pub(crate) use avx512::*;
-pub(crate) use dispatch::*;
-pub(crate) use lazy_scan::*;
 #[cfg(target_arch = "aarch64")]
 pub(crate) use neon::*;
-pub(crate) use safe_plan::*;
 #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
 pub(crate) use sse::*;
-pub(crate) use uri_range::*;
+pub(crate) use {avx2::*, dispatch::*, lazy_scan::*, safe_plan::*, uri_range::*};
 
 // Symbol-citation anchors for verification/antt/*.antt and verification/rattle/*.rt
 // (the unconditional `pub(crate) use <submod>::*;` globs above already expose all items to `simd` and `kani_proofs`).
@@ -958,7 +942,7 @@ pub use uri_range::{
     scan_uri_pq_avx512, scan_uri_pq_fast,
 };
 #[cfg(any())]
-pub use {ascii_str_unchecked, load16_sse2, HOST_LO_T, PCHAR_LO_T, TCHAR_A, TCHAR_A_NO_US, TCHAR_B};
+pub use {ascii_str_unchecked, load16_sse2, parse_byte_ranges_x86_body, HOST_LO_T, PCHAR_LO_T, TCHAR_A, TCHAR_A_NO_US, TCHAR_B};
 
 #[cfg(kani)]
 #[path = "kani_proofs.rs"]

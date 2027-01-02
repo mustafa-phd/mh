@@ -22,6 +22,35 @@ impl Write for CountingWriter {
     }
 }
 
+#[derive(Default)]
+pub struct CountingVectoredWriter {
+    pub buf: Vec<u8>,
+    pub write_calls: usize,
+    pub vectored_calls: usize,
+    pub total_slices: usize,
+}
+
+impl Write for CountingVectoredWriter {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        self.write_calls += 1;
+        self.buf.extend_from_slice(buf);
+        Ok(buf.len())
+    }
+    fn write_vectored(&mut self, bufs: &[IoSlice<'_>]) -> io::Result<usize> {
+        self.vectored_calls += 1;
+        self.total_slices += bufs.len();
+        let mut n = 0;
+        for b in bufs {
+            self.buf.extend_from_slice(b);
+            n += b.len();
+        }
+        Ok(n)
+    }
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
 #[derive(Debug)]
 pub struct FailReader {
     kind: ErrorKind,
@@ -186,8 +215,10 @@ pub fn mk_br_cursor<T: AsRef<[u8]>, const N: usize>(data: T, f: Framing, cfg: Bo
 
 #[test]
 fn common_io_helpers_smoke() {
-    let (mut cw, mut fw, mut sw) = (CountingWriter::default(), FailOnceWriter::new(ErrorKind::BrokenPipe, "once"), ShortWriter::new(2));
+    let (mut cw, mut cvw, mut fw, mut sw) = (CountingWriter::default(), CountingVectoredWriter::default(), FailOnceWriter::new(ErrorKind::BrokenPipe, "once"), ShortWriter::new(2));
     assert_eq!(cw.write(b"ab").unwrap(), 2);
+    assert_eq!(cvw.write_vectored(&[IoSlice::new(b"a"), IoSlice::new(b"b")]).unwrap(), 2);
+    assert!(cvw.vectored_calls == 1 && cvw.total_slices == 2 && cvw.buf == b"ab");
     assert_eq!(fw.write(b"x").unwrap_err().kind(), ErrorKind::BrokenPipe);
     assert!(fw.write(b"x").unwrap() == 1 && fw.out == b"x");
     sw.interrupt_once = true;
