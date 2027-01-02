@@ -920,7 +920,7 @@ def rust_file_has_symbol(rs_path, sym_leaf):
                 return True
     return False
 
-# Temporary symbol-rename aliases for symbols compacted in PR #1039 / PR #1045 pending
+# Temporary symbol-rename aliases for symbols compacted in PR #1039 / PR #1045 / PR #1058 pending
 # citation cleanup in verification/rattle/.
 # Both old and new names resolve cleanly against the real replacement symbol.
 migrated_symbol_aliases = {
@@ -928,6 +928,7 @@ migrated_symbol_aliases = {
     ("marbhttp-header-secure/src/known_header.rs", "KNOWN_NAME_SPANS"): "KNOWN_NAME_OFFSETS",
     ("marbhttp-body/src/zstd.rs", "parse_fse_table_with_raw"): "parse_fse_table_into",
     ("marbhttp-h3/src/conn_state.rs", "WT_FC_DATA"): "wt_fc_err",
+    ("marbhttp-h3/src/quinn_async.rs", "ingest_capsules"): "ingest_masque_capsules",
 }
 
 if os.path.isdir("verification"):
@@ -1561,17 +1562,17 @@ if os.path.isdir(rattle_root):
         if os.path.isfile(specs_file):
             with open(specs_file, "r", encoding="utf-8") as sfh:
                 rattle_antt_specs += sum(1 for ln in sfh if antt_spec_re.match(ln))
-    if rattle_antt_specs < 1940:
+    if rattle_antt_specs < 2400:
         errors.append(
-            f"rattle-antt-specs-regression: rattle_antt_specs={rattle_antt_specs} < PR #1049 post-pruning baseline 1940"
+            f"rattle-antt-specs-regression: rattle_antt_specs={rattle_antt_specs} < PR #1053 baseline 2400"
         )
-    if rattle_total_kernels < 2000:
+    if rattle_total_kernels < 2200:
         errors.append(
-            f"rattle-total-kernels-regression: rattle_total_kernels={rattle_total_kernels} < PR #1049 post-pruning baseline 2000"
+            f"rattle-total-kernels-regression: rattle_total_kernels={rattle_total_kernels} < PR #1053 baseline 2200"
         )
-    if citations_checked < 2950:
+    if citations_checked < 3700:
         errors.append(
-            f"rattle-citations-regression: citations_checked={citations_checked} < PR #1049 post-pruning baseline 2950"
+            f"rattle-citations-regression: citations_checked={citations_checked} < PR #1053 baseline 3700"
         )
     stage2_script = os.path.join(rattle_root, "verify_stage2.py")
     if os.path.isfile(stage2_script):
@@ -1599,17 +1600,17 @@ if os.path.isdir(rattle_root):
             rattle_unique_kernels = int(stage2_match.group(1))
             rattle_mut_slice_kernels = int(stage2_match.group(2))
             rattle_dedup_exec_loc = int(stage2_match.group(3))
-            if rattle_unique_kernels < 1700:
+            if rattle_unique_kernels < 1740:
                 errors.append(
-                    f"rattle-unique-kernels-regression: unique_kernels={rattle_unique_kernels} < PR #1049 baseline 1700"
+                    f"rattle-unique-kernels-regression: unique_kernels={rattle_unique_kernels} < PR #1053 baseline 1740"
                 )
             if rattle_mut_slice_kernels < 50:
                 errors.append(
-                    f"rattle-mut-slice-regression: mut_slice={rattle_mut_slice_kernels} < PR #1049 baseline 50"
+                    f"rattle-mut-slice-regression: mut_slice={rattle_mut_slice_kernels} < PR #1053 baseline 50"
                 )
-            if rattle_dedup_exec_loc < 50000:
+            if rattle_dedup_exec_loc < 50500:
                 errors.append(
-                    f"rattle-dedup-exec-regression: dedup_exec={rattle_dedup_exec_loc} < PR #1049 baseline 50000"
+                    f"rattle-dedup-exec-regression: dedup_exec={rattle_dedup_exec_loc} < PR #1053 baseline 50500"
                 )
 
 if strict_provenance_mode in ("1", "zero") and unapproved_ptr_casts:
