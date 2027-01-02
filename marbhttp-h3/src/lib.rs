@@ -577,7 +577,22 @@ pub mod frame {
         #[doc = "Encodes this frame header directly into `dst`, returning the number of bytes written or [`H3Error::BufferTooSmall`]."]
         #[inline(always)]
         pub fn encode_into_slice(self, dst: &mut [u8]) -> Result<usize, H3Error> {
-            self.encode(&mut marbhttp_header_secure::SliceSink::new(dst))
+            if matches!(self.frame_type, H3FrameType::Data | H3FrameType::Headers) && self.length <= MAX_VARINT_4B {
+                let (ty, len) = (matches!(self.frame_type, H3FrameType::Headers) as u8, self.length);
+                if len <= MAX_VARINT_1B {
+                    *dst.first_chunk_mut::<2>().ok_or(H3Error::BufferTooSmall)? = [ty, len as u8];
+                    return Ok(2);
+                } else if len <= MAX_VARINT_2B {
+                    let b = ((len as u16) | 0x4000).to_be_bytes();
+                    *dst.first_chunk_mut::<3>().ok_or(H3Error::BufferTooSmall)? = [ty, b[0], b[1]];
+                    return Ok(3);
+                } else {
+                    let b = ((len as u32) | 0x8000_0000).to_be_bytes();
+                    *dst.first_chunk_mut::<5>().ok_or(H3Error::BufferTooSmall)? = [ty, b[0], b[1], b[2], b[3]];
+                    return Ok(5);
+                }
+            }
+            Self::encode_slow(self.frame_type, self.length, &mut marbhttp_header_secure::SliceSink::new(dst))
         }
         #[doc = "Encodes this frame header into `out`, returning the number of bytes written."]
         #[inline(always)]

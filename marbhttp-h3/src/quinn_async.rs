@@ -40,7 +40,7 @@ use std::collections::HashMap;
 use std::sync::{Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
-use tokio::sync::{futures::OwnedNotified, mpsc, watch, Mutex as AsyncMutex, Notify, Semaphore};
+use tokio::sync::{mpsc, watch, Mutex as AsyncMutex, Notify, Semaphore};
 const FRAME_HEADER_OVERHEAD: usize = 16;
 const READ_CHUNK_SIZE: usize = 16 * 1024;
 const INCREMENTAL_CHUNK_SIZE: usize = 16 * 1024;
@@ -204,7 +204,7 @@ macro_rules! quinn_fwd {
                 let this = self.get_mut();
                 let (shared, sid, send) = (Arc::clone(&this.shared), this.session_id, Arc::clone(&this.send));
                 let mut write_err = false;
-                let res = wt_poll_write(&shared, sid, &send, &mut this.fc_wait, cx, buf, || write_err = true);
+                let res = wt_poll_write(&shared, sid, &send, this.fc_wait.get_mut().unwrap_or_else(|e| e.into_inner()), cx, buf, || write_err = true);
                 if write_err { this.$rel(); }
                 res
             }
@@ -412,17 +412,39 @@ impl Drop for WtFcReserveGuard<'_> {
         }
     }
 }
+type WtFcWaitFuture = Pin<Box<dyn Future<Output = ()> + Send + 'static>>;
+fn new_wt_fc_wait(shared: &QuinnH3Shared) -> WtFcWaitFuture {
+    let notify = Arc::clone(&shared.wt_peer_fc_notify);
+    let quic = shared.quic.clone();
+    Box::pin(async move {
+        let notified = notify.notified_owned();
+        tokio::pin!(notified);
+        notified.as_mut().enable();
+        tokio::select! {
+            () = notified => {}
+            _ = quic.closed() => {}
+        }
+    })
+}
 fn wt_poll_write(
-    shared: &QuinnH3Shared, session_id: u64, send: &Mutex<quinn::SendStream>, fc_wait: &mut Option<Pin<Box<OwnedNotified>>>, cx: &mut Context<'_>, data: &[u8], on_write_err: impl FnOnce(),
+    shared: &QuinnH3Shared, session_id: u64, send: &Mutex<quinn::SendStream>, fc_wait: &mut Option<WtFcWaitFuture>, cx: &mut Context<'_>, data: &[u8], on_write_err: impl FnOnce(),
 ) -> Poll<std::io::Result<usize>> {
     if data.is_empty() {
         return Poll::Ready(Ok(0));
     }
     let (reserved, tracked) = loop {
+        if shared.conn_closed.load(Ordering::Acquire) || shared.quic.close_reason().is_some() {
+            *fc_wait = None;
+            shared.mark_closed_and_wake();
+            on_write_err();
+            return Poll::Ready(Err(std::io::Error::new(std::io::ErrorKind::BrokenPipe, H3Error::ConnectionClosed)));
+        }
         let state = {
             let mut h3 = shared.lock_h3();
             if !h3.is_webtransport_session(session_id) {
                 *fc_wait = None;
+                drop(h3);
+                on_write_err();
                 return Poll::Ready(Err(std::io::Error::new(std::io::ErrorKind::BrokenPipe, H3Error::RequestRejected)));
             }
             match h3.wt_peer_available_fc(session_id, WtFcMetric::Data) {
@@ -442,13 +464,15 @@ fn wt_poll_write(
             }
             Err(lim) => {
                 shared.maybe_queue_wt_blocked(session_id, WtFcMetric::Data, lim);
-                let waiter = fc_wait.get_or_insert_with(|| Box::pin(Arc::clone(&shared.wt_peer_fc_notify).notified_owned()));
+                let waiter = fc_wait.get_or_insert_with(|| new_wt_fc_wait(shared));
                 if waiter.as_mut().poll(cx).is_ready() {
                     *fc_wait = None;
                     continue;
                 }
-                if shared.quic.close_reason().is_some() {
+                if shared.conn_closed.load(Ordering::Acquire) || shared.quic.close_reason().is_some() {
                     *fc_wait = None;
+                    shared.mark_closed_and_wake();
+                    on_write_err();
                     return Poll::Ready(Err(std::io::Error::new(std::io::ErrorKind::BrokenPipe, H3Error::ConnectionClosed)));
                 }
                 let recheck_ready = {
@@ -628,12 +652,12 @@ impl QuinnH3WebTransportUniStream {
     quinn_fwd!(@priv_mut release_state(s) = release_wt_uni(&s.shared, s.stream_id, s.session_id, true, &mut s.released););
 }
 quinn_fwd!(@wt_struct "Locally opened outbound WebTransport unidirectional stream associated with a validated session."
-    => QuinnH3WebTransportUniSendStream, release_state { send: Arc<Mutex<quinn::SendStream>>, fc_wait: Option<Pin<Box<OwnedNotified>>>, released: bool, });
+    => QuinnH3WebTransportUniSendStream, release_state { send: Arc<Mutex<quinn::SendStream>>, fc_wait: Mutex<Option<WtFcWaitFuture>>, released: bool, });
 quinn_fwd!(@wt_send QuinnH3WebTransportUniSendStream, release_state);
 impl QuinnH3WebTransportUniSendStream {
     quinn_fwd! {
         @priv_fn new(shared: Arc<QuinnH3Shared>, stream_id: u64, session_id: u64, send: quinn::SendStream) -> Self
-            = { let send = Arc::new(Mutex::new(send)); shared.register_wt_child(stream_id, Some(&send), None); Self { shared, stream_id, session_id, send, fc_wait: None, released: false } };
+            = { let send = Arc::new(Mutex::new(send)); shared.register_wt_child(stream_id, Some(&send), None); Self { shared, stream_id, session_id, send, fc_wait: Mutex::new(None), released: false } };
     }
     quinn_fwd!(@priv_mut release_state(s) = release_wt_uni(&s.shared, s.stream_id, s.session_id, false, &mut s.released););
 }
@@ -658,7 +682,7 @@ quinn_fwd! {
     };
 }
 quinn_fwd!(@wt_struct "Send half of a split [`QuinnH3WebTransportBidiStream`]."
-    => QuinnH3WebTransportBidiSendStream, release_send { send: Arc<Mutex<quinn::SendStream>>, fc_wait: Option<Pin<Box<OwnedNotified>>>, flags: Arc<AtomicU8>, });
+    => QuinnH3WebTransportBidiSendStream, release_send { send: Arc<Mutex<quinn::SendStream>>, fc_wait: Mutex<Option<WtFcWaitFuture>>, flags: Arc<AtomicU8>, });
 quinn_fwd!(@wt_send QuinnH3WebTransportBidiSendStream, release_send);
 impl QuinnH3WebTransportBidiSendStream {
     quinn_fwd!(@priv_mut release_send(s) = finish_wt_bidi_half(&s.shared, s.stream_id, s.session_id, &s.flags, true););
@@ -681,7 +705,7 @@ impl QuinnH3WebTransportBidiStream {
             let (flags, send, recv) = (Arc::new(AtomicU8::new(if recv_done { STREAM_FLAG_RECV_DONE } else { 0 })), Arc::new(Mutex::new(send)), Arc::new(Mutex::new(recv)));
             shared.register_wt_child(stream_id, Some(&send), Some(&recv));
             Self {
-                send: QuinnH3WebTransportBidiSendStream { shared: Arc::clone(&shared), stream_id, session_id, send, fc_wait: None, flags: Arc::clone(&flags) },
+                send: QuinnH3WebTransportBidiSendStream { shared: Arc::clone(&shared), stream_id, session_id, send, fc_wait: Mutex::new(None), flags: Arc::clone(&flags) },
                 recv: QuinnH3WebTransportBidiRecvStream { shared, stream_id, session_id, recv, buf, flags },
             }
         };
@@ -1153,6 +1177,13 @@ impl QuinnH3Shared {
         maybe_queue_wt_fc(s, session_id: u64, metric: WtFcMetric, val: Option<u64>) = if let Some(v) = val { s.queue_wt_fc(session_id, false, false, metric, v); };
         maybe_queue_wt_blocked(s, session_id: u64, metric: WtFcMetric, limit: Option<u64>) = if let Some(l) = limit { s.queue_wt_fc(session_id, true, false, metric, l); };
         requeue_wt_fc(s, session_id: u64, is_blocked: bool, metric: WtFcMetric, val: u64) = if s.lock_h3().is_webtransport_session(session_id) { s.queue_wt_fc(session_id, is_blocked, true, metric, val); };
+        mark_closed_and_wake(s) = {
+            if !s.conn_closed.swap(true, Ordering::AcqRel) {
+                s.close_all_wt_queues(); s.peer_settings_notify.notify_waiters(); s.active_request_notify.notify_waiters();
+            } else {
+                s.notify_all_wt();
+            }
+        };
         close_with_h3_code(s, code: H3ErrorCode, reason: &[u8]) = {
             s.conn_closed.store(true, Ordering::Release);
             s.quic.close(Self::varint(code.as_u64()), reason);
@@ -1913,6 +1944,7 @@ impl QuinnH3Connection {
                     let c = conn.clone();
                     tokio::spawn(async move { c.classify_and_dispatch_bidi(send, recv).await; drop(permit); });
                 }
+                conn.shared.mark_closed_and_wake();
             });
         };
         dispatch_h3_bidi(s, h3_stream: QuinnH3BidiStream) = if let Err(mpsc::error::TrySendError::Full(mut r) | mpsc::error::TrySendError::Closed(mut r)) = s.shared.h3_bidi_tx.try_send(h3_stream) {
@@ -1932,7 +1964,11 @@ impl QuinnH3Connection {
                     return Ok(());
                 }
                 struct UniDriverReset<'a>(&'a QuinnH3Shared);
-                quinn_fwd!(@drop UniDriverReset<'_>, g => { g.0.uni_driver_started.store(false, Ordering::Release); g.0.uni_driver_done.notify_waiters(); };);
+                quinn_fwd!(@drop UniDriverReset<'_>, g => {
+                    g.0.uni_driver_started.store(false, Ordering::Release);
+                    if g.0.quic.close_reason().is_some() { g.0.mark_closed_and_wake(); }
+                    g.0.uni_driver_done.notify_waiters();
+                };);
                 let _reset = UniDriverReset(&s.shared);
                 let (sem, (err_tx, mut err_rx)) = (Arc::new(Semaphore::new(MAX_CONCURRENT_UNI_CLASSIFIERS)), mpsc::channel::<QuinnH3Error>(4));
                 loop {
@@ -1941,7 +1977,10 @@ impl QuinnH3Connection {
                         Some(err) = err_rx.recv() => return Err(err),
                         accepted = s.shared.quic.accept_uni() => match accepted {
                             Ok(recv) => recv,
-                            Err(err) => return if let Ok(ce) = err_rx.try_recv() { Err(ce) } else if is_clean_close(&err) { Ok(()) } else { Err(QuinnH3Error::Connection(err)) },
+                            Err(err) => {
+                                s.shared.mark_closed_and_wake();
+                                return if let Ok(ce) = err_rx.try_recv() { Err(ce) } else if is_clean_close(&err) { Ok(()) } else { Err(QuinnH3Error::Connection(err)) };
+                            }
                         }
                     };
                     let Ok(permit) = Arc::clone(&sem).acquire_owned().await else { return Ok(()) };
@@ -2203,8 +2242,18 @@ impl QuinnH3Connection {
                 if let Some(r) = recv { abort_bidi_pair(send, r, code) } else { let _ = send.reset(QuinnH3Shared::varint(code.as_u64())); }
                 return Err(err);
             }
-            let mut guard = WtOutboundSetupGuard { shared: &s.shared, send, recv, stream_id, session_id, is_uni, metric, armed: true };
-            guard.send.write_all(&hdr_buf[..hdr_len]).await?; guard.armed = false; Ok(stream_id)
+            let mut guard = WtOutboundSetupGuard { shared: &s.shared, send, recv, stream_id, session_id, is_uni, metric, armed: true, hdr_written: false };
+            let mut off = 0usize;
+            while off < hdr_len {
+                let n = guard.send.write(&hdr_buf[off..hdr_len]).await?;
+                if n == 0 {
+                    return Err(QuinnH3Error::H3(H3Error::Incomplete));
+                }
+                guard.hdr_written = true;
+                off += n;
+            }
+            guard.armed = false;
+            Ok(stream_id)
         };
     }
     quinn_fwd! {
@@ -2245,7 +2294,11 @@ impl QuinnH3Connection {
                     return Ok(());
                 }
                 struct DgramDemuxReset<'a>(&'a QuinnH3Shared);
-                quinn_fwd!(@drop DgramDemuxReset<'_>, g => { g.0.dgram_demux_started.store(false, Ordering::Release); g.0.dgram_demux_done.notify_waiters(); };);
+                quinn_fwd!(@drop DgramDemuxReset<'_>, g => {
+                    g.0.dgram_demux_started.store(false, Ordering::Release);
+                    if g.0.quic.close_reason().is_some() { g.0.mark_closed_and_wake(); }
+                    g.0.dgram_demux_done.notify_waiters();
+                };);
                 let (_reset, mut early) = (DgramDemuxReset(&s.shared), VecDeque::<Bytes>::new());
                 loop {
                     let notified = s.shared.peer_settings_notify.notified(); tokio::pin!(notified); notified.as_mut().enable();
@@ -2254,20 +2307,22 @@ impl QuinnH3Connection {
                         () = notified => {}
                         res = s.shared.quic.read_datagram() => match res {
                             Ok(raw) => if raw.len() <= s.shared.max_frame_payload_size && early.len() < MAX_EARLY_DATAGRAMS { early.push_back(raw); },
-                            Err(err) if is_clean_close(&err) => return Ok(()), Err(err) => return Err(QuinnH3Error::Connection(err)),
+                            Err(err) => { s.shared.mark_closed_and_wake(); return if is_clean_close(&err) { Ok(()) } else { Err(QuinnH3Error::Connection(err)) }; }
                         },
-                        err = s.shared.quic.closed() => return if is_clean_close(&err) { Ok(()) } else { Err(QuinnH3Error::Connection(err)) },
+                        err = s.shared.quic.closed() => { s.shared.mark_closed_and_wake(); return if is_clean_close(&err) { Ok(()) } else { Err(QuinnH3Error::Connection(err)) }; }
                     }
                 }
                 if !s.shared.lock_h3().h3_datagram_enabled() {
                     bail_if!(!early.is_empty(), s.shared.propagate_conn_error(H3Error::SettingsError));
                     let err = s.shared.quic.closed().await;
+                    s.shared.mark_closed_and_wake();
                     return if is_clean_close(&err) { Ok(()) } else { Err(QuinnH3Error::Connection(err)) };
                 }
                 while let Some(raw) = early.pop_front() { s.dispatch_raw_datagram(raw)?; }
                 loop {
                     match s.shared.quic.read_datagram().await {
-                        Ok(raw) => s.dispatch_raw_datagram(raw)?, Err(err) if is_clean_close(&err) => return Ok(()), Err(err) => return Err(QuinnH3Error::Connection(err)),
+                        Ok(raw) => s.dispatch_raw_datagram(raw)?,
+                        Err(err) => { s.shared.mark_closed_and_wake(); return if is_clean_close(&err) { Ok(()) } else { Err(QuinnH3Error::Connection(err)) }; }
                     }
                 }
             };
@@ -3192,11 +3247,14 @@ struct WtOutboundSetupGuard<'a> {
     is_uni: bool,
     metric: WtFcMetric,
     armed: bool,
+    hdr_written: bool,
 }
 quinn_fwd!(@drop WtOutboundSetupGuard<'_>, s => if s.armed {
     {
         let mut h3 = s.shared.lock_h3();
-        h3.rollback_wt_peer_fc(s.session_id, s.metric, 1);
+        if !s.hdr_written {
+            h3.rollback_wt_peer_fc(s.session_id, s.metric, 1);
+        }
         if s.is_uni { h3.release_uni_stream_state(s.stream_id); } else { h3.release_wt_bidi_stream(s.stream_id); }
     }
     let code = H3ErrorCode::RequestCancelled;
@@ -3205,7 +3263,9 @@ quinn_fwd!(@drop WtOutboundSetupGuard<'_>, s => if s.armed {
     } else {
         let _ = s.send.reset(QuinnH3Shared::varint(code.as_u64()));
     }
-    s.shared.wt_peer_fc_notify.notify_waiters();
+    if !s.hdr_written {
+        s.shared.wt_peer_fc_notify.notify_waiters();
+    }
 };);
 quinn_fwd! {
     @priv_afn
