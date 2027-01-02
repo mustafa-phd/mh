@@ -18,12 +18,12 @@ pub(crate) unsafe fn parse_http1_ver_crlf(ptr: *const u8, pe: usize, total: usiz
     }
 }
 /// # Safety
-/// CPU must support AVX2+BMI1+BMI2; all raw pointers, offsets, and output ranges must be valid and in bounds for the accessed lengths.
+/// CPU must support AVX2+BMI1+BMI2; all raw pointers, offsets, and output ranges must be valid and in bounds for the accessed lengths, with `total >= 32`.
 #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
-#[target_feature(enable = "avx2")]
-#[inline]
+#[cfg_attr(not(all(target_feature = "avx2", target_feature = "bmi1", target_feature = "bmi2")), target_feature(enable = "avx2", enable = "bmi1", enable = "bmi2"), inline)]
+#[cfg_attr(all(target_feature = "avx2", target_feature = "bmi1", target_feature = "bmi2"), inline(always))]
 pub(crate) unsafe fn scan_path_stop_avx2(ptr: *const u8, mut pos: usize, total: usize) -> Option<usize> {
-    // SAFETY: Caller guarantees AVX2 is enabled and `ptr` is valid for `total` bytes.
+    // SAFETY: Caller guarantees AVX2 is enabled and `ptr` is valid for `total >= 32` bytes.
     unsafe {
         let (v_off, v_lim) = (_mm256_set1_epi8(0x5f), _mm256_set1_epi8(-35i8));
         while pos + 32 <= total {
@@ -33,7 +33,8 @@ pub(crate) unsafe fn scan_path_stop_avx2(ptr: *const u8, mut pos: usize, total: 
             }
             pos += 32;
         }
-        None
+        let sm = if pos < total { (_mm256_movemask_epi8(_mm256_cmpgt_epi8(_mm256_add_epi8(_mm256_loadu_si256(ptr.add(total - 32).cast()), v_off), v_lim)) as u32) >> ((32 - (total - pos)) as u32) } else { 0 };
+        (sm != 0).then(|| pos + sm.trailing_zeros() as usize)
     }
 }
 #[cfg(target_arch = "x86_64")]
@@ -47,11 +48,11 @@ macro_rules! parse_req_native_body {
     ($b:expr, $o:expr, $headers:expr, $batch:expr, | $ptr:ident, $total:ident, $mlen:ident, $pe:ident, $ver:ident, $hs:ident, $prev:ident, $hstart:ident | $med_body:expr, $tail_body:expr) => {{
         let ($total, cap) = ($b.len(), $headers.len());
         if !(32..=MAX_TOTAL).contains(&$total) {
-            return parse_request_native_fallback($b, $o, $headers);
+            return call_head($o, |h| parse_request_native_fallback($b, h, $headers));
         }
         let $ptr = $b.as_ptr();
         let Some(($mlen, $pe, $ver)) = parse_req_line_native_core::<false>($ptr, $total) else {
-            return parse_request_native_fallback($b, $o, $headers);
+            return call_head($o, |h| parse_request_native_fallback($b, h, $headers));
         };
         let ($hs, $prev, $hstart) = ($pe + 11, $o.count.min(cap), $headers.as_mut_ptr().cast::<Header>());
         if let Some(cnt) = try_parse_req_short_native($ptr, $total, $hs, cap, $hstart) {
@@ -548,8 +549,8 @@ pub(crate) mod x86_64_ctl {
     /// Single-mask CTL-first AVX2 header loop with inline 32B header-name validation.
     /// # Safety
     /// CPU must support AVX2+BMI1+BMI2.
-    #[cfg_attr(not(all(target_feature = "avx2", target_feature = "bmi1", target_feature = "bmi2")), target_feature(enable = "avx2", enable = "bmi1", enable = "bmi2"))]
-    #[inline]
+    #[cfg_attr(not(all(target_feature = "avx2", target_feature = "bmi1", target_feature = "bmi2")), target_feature(enable = "avx2", enable = "bmi1", enable = "bmi2"), inline)]
+    #[cfg_attr(all(target_feature = "avx2", target_feature = "bmi1", target_feature = "bmi2"), inline(always))]
     pub unsafe fn parse_headers_avx2_ctl_core<'b, H: HeaderOut<'b>, const STOP_ON_EMPTY: bool, const HOOK: u8>(
         buf: &'b [u8], hs: usize, hstart: *mut H, mut hcur: *mut H, hend: *mut H, mut sec_mask: u64, mut idx: Option<&mut marbhttp_header_secure::HeaderIndex>,
     ) -> Result<(usize, usize, u64), (usize, usize, u64)> {
@@ -748,8 +749,7 @@ def_avx2_fn!(inline pub(crate) unsafe fn parse_req_line_native_core<const SECURE
                 q += 32;
             }
         } else {
-            let pstop2 = path_stop_mask(core::ptr::read_unaligned(ptr.add(ps + 8) as *const u64).to_le());
-            if pstop2 != 0 { ps + 8 + ((pstop2.trailing_zeros() as usize) >> 3) } else { scan_path_stop_avx2(ptr, ps + 16, total)? }
+            scan_path_stop_avx2(ptr, ps + 8, total)?
         };
         Some((mlen, pe, parse_http1_ver_crlf(ptr, pe, total)?))
     }
@@ -834,12 +834,12 @@ pub(crate) mod avx2_only {
     def_avx2_fn!(inline_always pub(crate) unsafe fn try_parse_req_1hdr_avx2<'b, H: HeaderOut<'b>, const SECURE: bool>(ptr: *const u8, total: usize, hs: usize, hstart: *mut H) -> bool {
         // SAFETY: Caller verified AVX2+BMI1+BMI2, `32 <= total <= MAX_TOTAL`, `11 <= total - hs <= 32`, and `hstart` is valid for 1 write.
         unsafe {
-            let (hw, host_len, plan) = (read_unaligned_ptr::<u64>(ptr, hs).to_le(), total - hs - 10, avx2_native_req_plan(total, hs));
+            let (hw, host_len) = (read_unaligned_ptr::<u64>(ptr, hs).to_le(), total - hs - 10);
             let ok = if SECURE {
                 if !is_host_colon_sp(hw) || read_unaligned_ptr::<u32>(ptr, total - 4).to_le() != u32::from_le_bytes(*b"\r\n\r\n") {
                     return false;
                 }
-                let (bad_mask, dot_mask) = match plan {
+                let (bad_mask, dot_mask) = match avx2_native_req_plan(total, hs) {
                     Avx2NativeReqPlan::OneHdrSmall { load_off, rshift } => {
                         let (b, d) = host_char_masks_128(_mm_loadu_si128(ptr.add(load_off).cast()));
                         (b >> rshift, d >> rshift)
@@ -853,11 +853,14 @@ pub(crate) mod avx2_only {
                 let buf = core::slice::from_raw_parts(ptr, total);
                 host_valid_simple_masks(buf, hs + 6, host_len, bad_mask, dot_mask) || host_valid_from_masks(buf, hs + 6, host_len, bad_mask, dot_mask)
             } else {
-                let tail8 = read_unaligned_ptr::<u64>(ptr, total - 8).to_le();
-                if (host_colon_sp_diff(hw) | ((tail8 >> 32) ^ u64::from(u32::from_le_bytes(*b"\r\n\r\n")))) != 0 || ((hw >> 48) as u8) == b' ' || ((tail8 >> 24) as u8) == b' ' {
+                if host_colon_sp_diff(hw) != 0 || ((hw >> 48) as u8) == b' ' {
                     return false;
                 }
-                match plan {
+                let tail8 = read_unaligned_ptr::<u64>(ptr, total - 8).to_le();
+                if (tail8 >> 32) as u32 != u32::from_le_bytes(*b"\r\n\r\n") || ((tail8 >> 24) as u8) == b' ' {
+                    return false;
+                }
+                match avx2_native_req_plan(total, hs) {
                     Avx2NativeReqPlan::OneHdrSmall { load_off, rshift } => {
                         ((_mm_movemask_epi8(_mm_cmpgt_epi8(_mm_set1_epi8(33), _mm_add_epi8(_mm_loadu_si128(ptr.add(load_off).cast()), _mm_set1_epi8(1)))) as u32) >> rshift) == 0
                     }
@@ -876,8 +879,14 @@ pub(crate) mod avx2_only {
     def_avx2_fn!(inline_always unsafe fn parse_single_hdr_tail_avx2<'b, H: HeaderOut<'b>>(ptr: *const u8, total: usize, ls: usize, eol: usize, dst: *mut H) -> Option<usize> {
         // SAFETY: Caller verified AVX2+BMI1+BMI2, `32 <= total`, `ls < eol <= total`, and `dst` is valid for 1 write.
         unsafe {
-            let (off, sh) = hdr_tail_window_32(total, ls);
-            let n = (alnum_dash_mask_256(_mm256_loadu_si256(ptr.add(off).cast())) >> sh).trailing_zeros() as usize;
+            let m = if ls + 16 <= total {
+                let (lo, hi) = (_mm_load_si128(ALNUM_DASH_LO.as_ptr().cast()), _mm_load_si128(ALNUM_DASH_HI.as_ptr().cast()));
+                _mm_movemask_epi8(_mm_cmpeq_epi8(nibble_and_128!(lo, hi, _mm_set1_epi8(0x0f), _mm_loadu_si128(ptr.add(ls).cast())), _mm_setzero_si128())) as u32
+            } else { 0 };
+            let n = if m != 0 { m } else {
+                let (off, sh) = hdr_tail_window_32(total, ls);
+                alnum_dash_mask_256(_mm256_loadu_si256(ptr.add(off).cast())) >> sh
+            }.trailing_zeros() as usize;
             let cp = ls + n;
             if n.wrapping_sub(1) < 31 && cp + 2 < eol && read_unaligned_ptr::<u16>(ptr, cp).to_le() == u16::from_le_bytes(*b": ") && *ptr.add(cp + 2) != b' ' {
                 H::write_at(dst, ptr, ls, cp, cp + 2, eol);
@@ -1044,7 +1053,7 @@ pub(crate) mod avx2_only {
     });
     cfg_not_static_avx512! {
         def_native_mode_pair!(resp_sec def_avx2_fn, never, inline, parse_response_secure_native_avx2, parse_response_secure_native_avx2_batch, parse_headers_avx2_ctl_core);
-        def_avx2_fn!(inline pub unsafe fn parse_request_native_med(b: &[u8], o: &mut RequestHead, headers: &mut [MaybeUninit<Header>], mlen: usize, pe: usize, ver: u8) -> Result<usize, Error> {
+        def_avx2_fn!(always_only pub unsafe fn parse_request_native_med(b: &[u8], o: &mut RequestHead, headers: &mut [MaybeUninit<Header>], mlen: usize, pe: usize, ver: u8) -> Result<usize, Error> {
             // SAFETY: AVX2+BMI1+BMI2 verified by caller; `32 <= b.len() <= MAX_TOTAL`; `68 <= b.len() - (pe + 11) <= 96`; `headers.len() >= 3`.
             unsafe {
                 let prev = o.count.min(headers.len());
