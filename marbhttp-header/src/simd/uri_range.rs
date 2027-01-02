@@ -1060,7 +1060,6 @@ macro_rules! scan_abs_http_16_body {
         vdot: $vdot:expr, vpct: $vpct:expr, vq: $vq:expr,
         host_lo: $host_lo:expr, pchar_lo: $pchar_lo:expr,
         ipv6: |$iptr:ident, $iauth:ident, $ilen:ident| $scan_ipv6:expr,
-        long_host: |$lptr:ident, $lauth:ident, $llen:ident| $scan_long_host:expr,
         pq_long: |$ptail:ident, $poff:ident| $scan_pq_long:expr
     ) => {{
         use marbhttp_header_secure::uri::HostKind;
@@ -1087,8 +1086,12 @@ macro_rules! scan_abs_http_16_body {
                 }
             };
             if nh == 0 && avail != rem_auth {
-                let ($lptr, $lauth, $llen) = (ptr, auth_start, len);
-                $scan_long_host
+                (|| {
+                    scan_abs_long_host_loop!(16, ptr, auth_start, len, 0usize, 0usize, false, |off, rem| {
+                        let (d, av, sh) = if rem >= 16 { (load16(ptr.add(auth_start + off)), 16usize, 0usize) } else { (load16(ptr.add(len - 16)), rem, 16 - rem) };
+                        (bad16(d, host_lo_t) >> sh, eq16(d, vdot) >> sh, av)
+                    })
+                })()?
             } else {
                 classify_abs_short_host::<true>(ptr, auth_start, nh, dm, avail)?
             }
@@ -1136,12 +1139,6 @@ cfg_not_static_avx512! {
                     let col = (_mm_movemask_epi8(_mm_cmpeq_epi8(d, _mm_set1_epi8(b':' as i8))) as u32) >> sh;
                     finish_abs_ipv6_u64(u64::from(rb), u64::from(bad), u64::from(col))?
                 },
-                long_host: |ptr, auth_start, len| (|| {
-                    scan_abs_long_host_loop!(16, ptr, auth_start, len, 0usize, 0usize, false, |off, rem| {
-                        let (d, av, sh) = if rem >= 16 { (_mm_loadu_si128(ptr.add(auth_start + off).cast()), 16usize, 0usize) } else { (_mm_loadu_si128(ptr.add(len - 16).cast()), rem, 16 - rem) };
-                        ((_mm_movemask_epi8(nibble_lut_bad_128(host_lo_t, hi_t, m0f, z, d)) as u32) >> sh, (_mm_movemask_epi8(_mm_cmpeq_epi8(d, vdot)) as u32) >> sh, av)
-                    })
-                })()?,
                 pq_long: |tail, off| scan_uri_pq_sse42(tail, off)
             )
         }
@@ -1226,12 +1223,6 @@ def_neon_fn!(inline pub unsafe fn scan_abs_http_neon(ps: &[u8], base_off: u32) -
             vdot: vdot, vpct: vpct, vq: vq,
             host_lo: host_lo_t, pchar_lo: vld1q_u8(PCHAR_LO_T.as_ptr()),
             ipv6: |ptr, auth_start, len| scan_abs_ipv6_neon(ptr, auth_start, len)?,
-            long_host: |ptr, auth_start, len| (|| {
-                scan_abs_long_host_loop!(16, ptr, auth_start, len, 0usize, 0usize, false, |off, rem| {
-                    let (d, avail, sh) = if rem >= 16 { (vld1q_u8(ptr.add(auth_start + off)), 16usize, 0usize) } else { (vld1q_u8(ptr.add(len - 16)), rem, 16 - rem) };
-                    ((neon_mask_nonzero(nibble_lut_bad_neon(host_lo_t, hi_t, m0f, zero, d)) as u32) >> sh, (neon_mask_nonzero(vceqq_u8(d, vdot)) as u32) >> sh, avail)
-                })
-            })()?,
             pq_long: |tail, off| scan_uri_pq_neon(tail, off)
         )
     }
