@@ -10284,3 +10284,528 @@ fn diff_oracle_h3_webtransport_bidi_and_capsule_rfc9297() {
         assert_eq!((dec_sid, dec_n), (session_id, hn));
     }
 }
+
+#[test]
+fn diff_wave125_proxy_status_list_scan_vs_marbhttp() {
+    use marbhttp_header_secure::proxy_status::parse_proxy_status;
+    use rattle::web_security_cache_contracts as rt;
+
+    let cases: &[(&[u8], bool, usize)] = &[
+        (b"ExampleCDN; error=dns_timeout; received-status=504", true, 1),
+        (b"revproxy1.example.net, ExampleCDN; details=\"upstream reset\"", true, 2),
+        (b"edge1; next-hop=\"192.0.2.1\", edge2; error=connection_refused", true, 2),
+        (b"", false, 0),
+        (b"ExampleCDN; error=dns_timeout\r\nX-Inject: 1", false, 0),
+    ];
+    for &(wire, expected_ok, expected_entries) in cases {
+        let rt_res = rt::proxy_status_list_scan_loop(wire);
+        let rs_res = parse_proxy_status(wire);
+        assert_eq!(rt_res.is_some(), expected_ok, "rattle wire={:?}", String::from_utf8_lossy(wire));
+        assert_eq!(rs_res.is_ok(), expected_ok, "rust wire={:?}", String::from_utf8_lossy(wire));
+        if let (Some((rt_cnt, _)), Ok(rs_entries)) = (rt_res, rs_res) {
+            assert_eq!(rt_cnt, expected_entries);
+            assert_eq!(rs_entries.len(), expected_entries);
+        }
+    }
+}
+
+#[test]
+fn diff_wave125_proxy_status_error_and_status_vs_marbhttp() {
+    use marbhttp_header_secure::proxy_status::ProxyErrorType;
+    use rattle::web_security_cache_contracts as rt;
+
+    let cases: &[(&[u8], &[u8], Option<u16>)] =
+        &[(b"504", b"dns_timeout", Some(504)), (b"502", b"connection_refused", Some(502)), (b"200", b"http_protocol_error", Some(200)), (b"099", b"dns_timeout", None), (b"50", b"dns_timeout", None), (b"504", b"", None)];
+    for &(status_b, err_tok, expected) in cases {
+        let rt_res = rt::proxy_status_error_and_status_scan(status_b, err_tok);
+        assert_eq!(rt_res, expected, "status={:?} err={:?}", status_b, err_tok);
+        if expected.is_some() {
+            assert!(ProxyErrorType::from_token(err_tok).is_some(), "known ProxyErrorType token");
+        }
+    }
+}
+
+#[test]
+fn diff_wave125_ohttp_key_configs_list_vs_marbhttp() {
+    use marbhttp_header_secure::ohttp::parse_key_configs;
+    use rattle::http3_quic_contracts as rt;
+
+    let single_kc: [u8; 45] = [
+        0x01, 0x00, 0x20, 0x31, 0xe1, 0xf0, 0x5a, 0x74, 0x01, 0x02, 0x11, 0x52, 0x20, 0xe9, 0xaf, 0x91, 0x8f, 0x73, 0x86, 0x74, 0xae, 0xc9, 0x5f, 0x54, 0xdb, 0x6e, 0x04, 0xeb, 0x70, 0x5a, 0xae, 0x8e, 0x79, 0x81, 0x55,
+        0x00, 0x08, 0x00, 0x01, 0x00, 0x01, 0x00, 0x01, 0x00, 0x03,
+    ];
+    let mut list_wire = Vec::new();
+    list_wire.extend_from_slice(&(single_kc.len() as u16).to_be_bytes());
+    list_wire.extend_from_slice(&single_kc);
+    list_wire.extend_from_slice(&(single_kc.len() as u16).to_be_bytes());
+    list_wire.extend_from_slice(&single_kc);
+
+    let rt_ok = rt::ohttp_key_configs_list_walk_slice(&list_wire, 8);
+    let rs_items: Result<Vec<_>, _> = parse_key_configs(&list_wire).collect();
+    let rs_items = rs_items.expect("valid OHTTP key config list");
+    assert_eq!(rt_ok, Some((2, 4, list_wire.len())));
+    assert_eq!(rs_items.len(), 2);
+
+    // Truncated list rejected by both.
+    let trunc = &list_wire[..list_wire.len() - 3];
+    assert!(rt::ohttp_key_configs_list_walk_slice(trunc, 8).is_none());
+    let rs_trunc: Result<Vec<_>, _> = parse_key_configs(trunc).collect();
+    assert!(rs_trunc.is_err());
+}
+
+#[test]
+fn diff_wave125_ohttp_encapsulated_req_vs_marbhttp() {
+    use marbhttp_header_secure::ohttp::parse_encapsulated_request;
+    use rattle::http3_quic_contracts as rt;
+
+    // RFC 9458: key_id(1) + kem_id(2, 0x0020=X25519->32B enc) + kdf_id(2, 0x0001) + aead_id(2, 0x0001) + enc(32) + ct(>=16)
+    let mut req = Vec::new();
+    req.push(0x01);
+    req.extend_from_slice(&0x0020u16.to_be_bytes());
+    req.extend_from_slice(&0x0001u16.to_be_bytes());
+    req.extend_from_slice(&0x0001u16.to_be_bytes());
+    req.extend_from_slice(&[0x33u8; 32]);
+    req.extend_from_slice(&[0x77u8; 20]);
+
+    let mut framed = Vec::new();
+    framed.extend_from_slice(&(req.len() as u16).to_be_bytes());
+    framed.extend_from_slice(&req);
+
+    let rt_ok = rt::ohttp_encapsulated_req_frame_walk(&framed, 4);
+    let rs_ok = parse_encapsulated_request(&req);
+    assert_eq!(rt_ok, Some((1, 20, framed.len())));
+    let parsed = rs_ok.expect("valid OHTTP encapsulated request");
+    assert_eq!((parsed.key_id, parsed.kem_id, parsed.enc.len(), parsed.ciphertext.len()), (1, 0x0020, 32, 20));
+
+    // Too-short payload rejected by both.
+    let short_req = &req[..10];
+    let mut short_framed = Vec::new();
+    short_framed.extend_from_slice(&(short_req.len() as u16).to_be_bytes());
+    short_framed.extend_from_slice(short_req);
+    assert!(rt::ohttp_encapsulated_req_frame_walk(&short_framed, 4).is_none());
+    assert!(parse_encapsulated_request(short_req).is_err());
+}
+
+#[test]
+fn diff_wave125_ohttp_encapsulated_res_vs_marbhttp() {
+    use marbhttp_header_secure::ohttp::{parse_encapsulated_response, HpkeAeadId};
+    use rattle::http3_quic_contracts as rt;
+
+    for &(aead_id, aead, nonce_len) in &[(0x0001u16, HpkeAeadId::Aes128Gcm, 16usize), (0x0002, HpkeAeadId::Aes256Gcm, 32), (0x0003, HpkeAeadId::ChaCha20Poly1305, 32)] {
+        let mut resp = vec![0xabu8; nonce_len + 24];
+        let mut framed = Vec::new();
+        framed.extend_from_slice(&(resp.len() as u16).to_be_bytes());
+        framed.extend_from_slice(&resp);
+
+        let rt_res = rt::ohttp_encapsulated_res_frame_walk(&framed, aead_id, 4);
+        let rs_res = parse_encapsulated_response(&resp, aead).expect("valid OHTTP encapsulated response");
+        assert_eq!(rt_res, Some((1, 24, framed.len())));
+        assert_eq!((rs_res.response_nonce.len(), rs_res.ciphertext.len()), (nonce_len, 24));
+
+        // Truncated below nonce + tag rejected by both.
+        resp.truncate(nonce_len);
+        let mut bad_framed = Vec::new();
+        bad_framed.extend_from_slice(&(resp.len() as u16).to_be_bytes());
+        bad_framed.extend_from_slice(&resp);
+        assert!(rt::ohttp_encapsulated_res_frame_walk(&bad_framed, aead_id, 4).is_none());
+        assert!(parse_encapsulated_response(&resp, aead).is_err());
+    }
+}
+
+#[test]
+fn diff_wave125_masque_ip_prefix_route_vs_marbhttp() {
+    use marbhttp_h3::masque::ConnectIpSession;
+    use rattle::http3_quic_contracts as rt;
+
+    // Valid (ip_ver, prefix_len) pairs: v4/24, v6/64, v4/32, v6/128.
+    let valid_entries = [4u8, 24, 6, 64, 4, 32, 6, 128];
+    assert_eq!(rt::masque_ip_prefix_route_walk(&valid_entries, 8), Some((2, 2)));
+    // Invalid prefix lengths (>32 for v4, >128 for v6) rejected by both Rattle and ConnectIpSession.
+    assert!(rt::masque_ip_prefix_route_walk(&[4, 33], 8).is_none());
+    assert!(rt::masque_ip_prefix_route_walk(&[6, 129], 8).is_none());
+    let mut sess = ConnectIpSession::new();
+    assert!(sess.assign_address(AssignedAddress { request_id: 1, addr: IpAddr::V4(Ipv4Addr::new(192, 0, 2, 1)), prefix_len: 33 }).is_err());
+    assert!(sess.assign_address(AssignedAddress { request_id: 2, addr: IpAddr::V6(Ipv6Addr::LOCALHOST), prefix_len: 129 }).is_err());
+    assert!(sess.assign_address(AssignedAddress { request_id: 3, addr: IpAddr::V4(Ipv4Addr::new(192, 0, 2, 0)), prefix_len: 24 }).is_ok());
+    assert!(sess.assign_address(AssignedAddress { request_id: 4, addr: IpAddr::V6(Ipv6Addr::new(0x2001, 0x0db8, 0, 0, 0, 0, 0, 0)), prefix_len: 64 }).is_ok());
+}
+
+#[test]
+fn diff_wave125_quic_version_info_decode_vs_marbhttp() {
+    use marbhttp_h3::quic::{decode_version_information, QUIC_VERSION_1, QUIC_VERSION_2};
+    use rattle::h3_transport_quic_contracts as rt;
+
+    let mut wire = Vec::new();
+    wire.extend_from_slice(&QUIC_VERSION_1.to_be_bytes());
+    wire.extend_from_slice(&QUIC_VERSION_2.to_be_bytes());
+    wire.extend_from_slice(&0x0a0a_0a0au32.to_be_bytes()); // GREASE
+
+    let rt_res = rt::quic_version_info_decode_walk(&wire);
+    let rs_res = decode_version_information(&wire).expect("valid RFC 9368 VersionInformation");
+    assert_eq!(rt_res, Some((QUIC_VERSION_1, 2, 1)));
+    assert_eq!(rs_res.chosen_version, QUIC_VERSION_1);
+    assert_eq!(rs_res.other_version_count(), 2);
+
+    // Zero chosen version or non-multiple-of-4 length rejected by both.
+    for bad in [&b""[..], &[0, 0, 0, 0][..], &[0, 0, 0, 1, 0, 0][..]] {
+        assert!(rt::quic_version_info_decode_walk(bad).is_none());
+        assert!(decode_version_information(bad).is_err());
+    }
+}
+
+#[test]
+fn diff_wave125_quic_select_compatible_version_vs_marbhttp() {
+    use marbhttp_h3::quic::{decode_version_information, select_compatible_version, QUIC_VERSION_1, QUIC_VERSION_2};
+    use rattle::h3_transport_quic_contracts as rt;
+
+    let mut wire = Vec::new();
+    wire.extend_from_slice(&QUIC_VERSION_1.to_be_bytes());
+    wire.extend_from_slice(&QUIC_VERSION_2.to_be_bytes());
+    wire.extend_from_slice(&QUIC_VERSION_1.to_be_bytes());
+    let vi = decode_version_information(&wire).expect("decode vi");
+
+    let rt_sel = rt::quic_select_compatible_version_walk(QUIC_VERSION_1, QUIC_VERSION_1, &[QUIC_VERSION_2, QUIC_VERSION_1], &[QUIC_VERSION_2, QUIC_VERSION_1]);
+    let rs_sel = select_compatible_version(QUIC_VERSION_1, &vi, &[QUIC_VERSION_2, QUIC_VERSION_1]);
+    assert_eq!(rt_sel, Some(QUIC_VERSION_2));
+    assert_eq!(rs_sel, Ok(QUIC_VERSION_2));
+
+    // Disjoint server set yields None / Err in both.
+    assert!(rt::quic_select_compatible_version_walk(QUIC_VERSION_1, QUIC_VERSION_1, &[QUIC_VERSION_2], &[0x0000_0003]).is_none());
+    assert!(select_compatible_version(QUIC_VERSION_1, &vi, &[0x0000_0003]).is_err());
+}
+
+#[test]
+fn diff_wave125_quic_validate_server_downgrade_vs_marbhttp() {
+    use marbhttp_h3::quic::{decode_version_information, validate_server_version_information, QUIC_VERSION_1, QUIC_VERSION_2};
+    use rattle::h3_transport_quic_contracts as rt;
+
+    let mut srv_wire = Vec::new();
+    srv_wire.extend_from_slice(&QUIC_VERSION_2.to_be_bytes());
+    srv_wire.extend_from_slice(&QUIC_VERSION_2.to_be_bytes());
+    srv_wire.extend_from_slice(&QUIC_VERSION_1.to_be_bytes());
+    let srv_vi = decode_version_information(&srv_wire).expect("decode server vi");
+
+    // Valid: negotiated == v2, client offered [v2, v1], server supports [v2, v1].
+    assert!(rt::quic_validate_server_version_downgrade_walk(QUIC_VERSION_2, QUIC_VERSION_2, &[QUIC_VERSION_2, QUIC_VERSION_1], &[QUIC_VERSION_2, QUIC_VERSION_1]));
+    assert!(validate_server_version_information(QUIC_VERSION_2, &[QUIC_VERSION_2, QUIC_VERSION_1], &srv_vi).is_ok());
+
+    // Downgrade attack: negotiated == v1, but client preferred v2 which server also supports.
+    let mut down_wire = Vec::new();
+    down_wire.extend_from_slice(&QUIC_VERSION_1.to_be_bytes());
+    down_wire.extend_from_slice(&QUIC_VERSION_2.to_be_bytes());
+    down_wire.extend_from_slice(&QUIC_VERSION_1.to_be_bytes());
+    let down_vi = decode_version_information(&down_wire).expect("decode downgrade vi");
+    assert!(!rt::quic_validate_server_version_downgrade_walk(QUIC_VERSION_1, QUIC_VERSION_1, &[QUIC_VERSION_2, QUIC_VERSION_1], &[QUIC_VERSION_2, QUIC_VERSION_1]));
+    assert!(validate_server_version_information(QUIC_VERSION_1, &[QUIC_VERSION_2, QUIC_VERSION_1], &down_vi).is_err());
+}
+
+#[test]
+fn diff_wave125_rfc9842_dcb_header_verify_vs_marbhttp() {
+    use marbhttp_body::codec::{parse_dcb_header, DCB_MAGIC};
+    use rattle::body_decompression_contracts as rt;
+
+    let hash = [0x42u8; 32];
+    let mut wire = Vec::new();
+    wire.extend_from_slice(&DCB_MAGIC);
+    wire.extend_from_slice(&hash);
+    wire.extend_from_slice(b"payload");
+
+    assert_eq!(rt::rfc9842_dcb_header_verify_loop(&wire, &hash, 64, 16_384, 65_536), Some(36));
+    assert_eq!(parse_dcb_header(&wire), Some(hash));
+
+    // Wrong magic or short buffer rejected by both.
+    let mut bad_magic = wire.clone();
+    bad_magic[0] ^= 0xff;
+    assert!(rt::rfc9842_dcb_header_verify_loop(&bad_magic, &hash, 64, 16_384, 65_536).is_none());
+    assert!(parse_dcb_header(&bad_magic).is_none());
+    assert!(rt::rfc9842_dcb_header_verify_loop(&wire[..35], &hash, 64, 16_384, 65_536).is_none());
+    assert!(parse_dcb_header(&wire[..35]).is_none());
+}
+
+#[test]
+fn diff_wave125_rfc9842_dcz_header_verify_vs_marbhttp() {
+    use marbhttp_body::codec::{parse_dcz_header, DCZ_MAGIC};
+    use rattle::body_decompression_contracts as rt;
+
+    let hash = [0x99u8; 32];
+    let mut wire = Vec::new();
+    wire.extend_from_slice(&DCZ_MAGIC);
+    wire.extend_from_slice(&hash);
+    wire.extend_from_slice(b"zstd");
+
+    assert_eq!(rt::rfc9842_dcz_header_verify_loop(&wire, &hash, 64, 16_384, 65_536), Some(40));
+    assert_eq!(parse_dcz_header(&wire), Some(hash));
+
+    let mut bad_magic = wire.clone();
+    bad_magic[3] ^= 0x01;
+    assert!(rt::rfc9842_dcz_header_verify_loop(&bad_magic, &hash, 64, 16_384, 65_536).is_none());
+    assert!(parse_dcz_header(&bad_magic).is_none());
+    assert!(rt::rfc9842_dcz_header_verify_loop(&wire[..39], &hash, 64, 16_384, 65_536).is_none());
+    assert!(parse_dcz_header(&wire[..39]).is_none());
+}
+
+#[test]
+fn diff_wave125_content_encoding_layers_vs_marbhttp() {
+    use marbhttp_body::codec::ContentEncodingDecoder;
+    use rattle::body_decompression_contracts as rt;
+
+    let cases: &[(&[u8], usize, bool, usize)] = &[(b"gzip", 2, true, 1), (b"gzip, deflate", 2, true, 2), (b"gzip, deflate, br", 2, false, 0), (b"gzip, deflate, br", 3, true, 3), (b"", 2, false, 0)];
+    for &(hdr, max_layers, exp_ok, exp_layers) in cases {
+        let rt_res = rt::content_encoding_header_layers_scan(hdr, max_layers);
+        let rs_res = ContentEncodingDecoder::from_header_with_max_depth(hdr, max_layers);
+        assert_eq!(rt_res.is_some(), exp_ok, "rattle hdr={:?} max={max_layers}", String::from_utf8_lossy(hdr));
+        if exp_ok {
+            assert_eq!(rt_res, Some(exp_layers));
+            assert!(rs_res.is_ok(), "rust hdr={:?} max={max_layers}", String::from_utf8_lossy(hdr));
+        } else if !hdr.is_empty() {
+            assert!(rs_res.is_err(), "rust overflow hdr={:?} max={max_layers}", String::from_utf8_lossy(hdr));
+        }
+    }
+}
+
+#[test]
+fn diff_wave125_clear_site_data_scan_vs_marbhttp() {
+    use marbhttp_header_secure::browser_sec::ClearSiteData;
+    use rattle::header_secure_auth_sig_contracts as rt;
+
+    let cases: &[(&[u8], bool, usize)] = &[(b"\"cache\"", true, 1), (b"\"cache\", \"cookies\"", true, 2), (b"\"*\"", true, 1), (b"\"storage\", \"executionContexts\"", true, 2), (b"", false, 0), (b"cache", false, 0)];
+    for &(hdr, exp_ok, exp_items) in cases {
+        let rt_res = rt::clear_site_data_header_scan_loop(hdr);
+        let rs_res = ClearSiteData::parse(hdr);
+        assert_eq!(rt_res.is_some(), exp_ok, "rattle hdr={:?}", String::from_utf8_lossy(hdr));
+        assert_eq!(rs_res.is_ok(), exp_ok, "rust hdr={:?}", String::from_utf8_lossy(hdr));
+        if let Some((_, items)) = rt_res {
+            assert_eq!(items, exp_items);
+        }
+    }
+}
+
+#[test]
+fn diff_wave125_rfc9530_digest_dict_strict_vs_marbhttp() {
+    use rattle::digest_timeout_streaming_contracts as rt;
+
+    let cases: &[(&[u8], bool, bool)] = &[
+        (b"sha-256=:X48E9qOokqqrvdts8nOJRJN3OWDUoyWxBf7kbu9DBPE=:", true, true),
+        (b"sha-512=:WZDPaVn/7XgHaAy8pmojAkGWoRx2UFChF41A2svX+TaPm+AbwAgBWnrIiYllu7BNNyealdVLvRwEmTHWXvJwew==:", true, true),
+        (b"md5=:1B2M2Y8AsgTpgAmY7PhCfg==:", true, false),
+        (b"md5=:1B2M2Y8AsgTpgAmY7PhCfg==:", false, true),
+        (b"", true, false),
+    ];
+    for &(hdr, strict, exp_ok) in cases {
+        let rt_res = rt::rfc9530_digest_dict_strict_scan_loop(hdr, strict, 8);
+        let rs_res = if strict { ContentDigest::parse_strict(hdr) } else { ContentDigest::parse(hdr) };
+        assert_eq!(rt_res.is_some(), exp_ok, "rattle strict={strict} hdr={:?}", String::from_utf8_lossy(hdr));
+        assert_eq!(rs_res.is_ok(), exp_ok, "rust strict={strict} hdr={:?}", String::from_utf8_lossy(hdr));
+    }
+}
+
+#[test]
+fn diff_wave125_rfc9530_want_digest_dict_vs_marbhttp() {
+    use marbhttp_header_secure::digest::WantContentDigest;
+    use rattle::digest_timeout_streaming_contracts as rt;
+
+    type WantDigestCase = (&'static [u8], Option<(usize, u8)>);
+    let cases: &[WantDigestCase] = &[(b"sha-256=10", Some((1, 10))), (b"sha-512=3, sha-256=10", Some((2, 10))), (b"sha-256=0, sha-512=5", Some((2, 5))), (b"sha-256=11", None), (b"", None)];
+    for &(hdr, exp) in cases {
+        let rt_res = rt::rfc9530_want_digest_dict_scan_loop(hdr, 8);
+        let rs_res = WantContentDigest::parse(hdr);
+        assert_eq!(rt_res, exp, "rattle hdr={:?}", String::from_utf8_lossy(hdr));
+        assert_eq!(rs_res.is_ok(), exp.is_some(), "rust hdr={:?}", String::from_utf8_lossy(hdr));
+        if let (Some((cnt, max_p)), Ok(wd)) = (exp, rs_res) {
+            let prefs: Vec<_> = wd.iter().collect();
+            assert_eq!(prefs.len(), cnt);
+            assert_eq!(prefs.iter().map(|p| p.weight).max().unwrap_or(0), max_p);
+        }
+    }
+}
+
+#[test]
+fn diff_wave125_chunked_hex_size_strict_vs_marbhttp() {
+    use marbhttp_body::parse_chunk_size_line;
+    use rattle::chunked_body_contracts as rt;
+
+    let cfg = BodyConfig::new();
+    let cases: &[(&[u8], Option<u64>)] = &[(b"0\r\n", Some(0)), (b"5\r\n", Some(5)), (b"1a2B\r\n", Some(0x1a2b)), (b"ff;ext=1\r\n", Some(0xff)), (b"\r\n", None), (b"xyz\r\n", None), (b"100000000\r\n", None)];
+    for &(line, exp_sz) in cases {
+        let rt_res = rt::chunked_hex_size_strict_parse_loop(line, 0x00ff_ffff);
+        let rs_res = parse_chunk_size_line(line, 0, &cfg);
+        assert_eq!(rt_res.map(|(sz, _, _)| sz), exp_sz, "rattle line={:?}", String::from_utf8_lossy(line));
+        match exp_sz {
+            Some(sz) => assert_eq!(rs_res.expect("rust valid chunk size").0, sz),
+            None => {
+                if line != b"100000000\r\n" {
+                    assert!(rs_res.is_err(), "rust invalid chunk line={:?}", String::from_utf8_lossy(line));
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn diff_wave125_hpack_huffman_eos_padding_vs_marbhttp() {
+    use rattle::header_compression_contracts as rt;
+
+    // Valid EOS padding: all trailing pad bits are 1; invalid: any trailing pad bit is 0 or pad_bits > 7.
+    assert!(rt::hpack_huffman_eos_padding_scan(b"", 0));
+    assert!(!rt::hpack_huffman_eos_padding_scan(b"", 1));
+    assert!(!rt::hpack_huffman_eos_padding_scan(b"\xff", 8));
+    for pad in 0u8..=7 {
+        let mask = if pad == 0 { 0u8 } else { (1u8 << pad) - 1 };
+        let good = [0x80u8 | mask];
+        assert!(rt::hpack_huffman_eos_padding_scan(&good, pad), "good pad={pad}");
+        if pad > 0 {
+            let bad = [0x80u8];
+            assert!(!rt::hpack_huffman_eos_padding_scan(&bad, pad), "bad pad={pad}");
+        }
+    }
+    // Live marbhttp_header_secure::huffman rejects non-1 EOS padding (RFC 7541 §5.2).
+    let mut out = Vec::new();
+    assert!(huffman_decode(&[0xf1, 0xe3, 0xc2, 0xe5, 0xf2, 0x3a, 0x6b, 0xa0, 0xab, 0x90, 0xf4, 0xff], &mut out, 64).is_ok());
+    out.clear();
+    assert!(huffman_decode(&[0xf1, 0xe3, 0xc2, 0xe5, 0xf2, 0x3a, 0x6b, 0xa0, 0xab, 0x90, 0xf4, 0xfe], &mut out, 64).is_err());
+}
+
+#[test]
+fn diff_wave125_hpack_dynamic_table_evict_vs_marbhttp() {
+    use rattle::header_compression_contracts as rt;
+
+    // Evict entries [40, 40, 40] from cur_size=120 down to target_size=60 -> evicts 2 entries, rem=40.
+    assert_eq!(rt::hpack_dynamic_table_evict_loop(&[40, 40, 40], 120, 60), (2, 40));
+    assert_eq!(rt::hpack_dynamic_table_evict_loop(&[40, 40, 40], 120, 0), (3, 0));
+    assert_eq!(rt::hpack_dynamic_table_evict_loop(&[40, 40, 40], 120, 120), (0, 120));
+
+    // Verify live HPACK encoder/decoder roundtrip after dynamic table shrink to 0 (full eviction).
+    let mut enc = HpackEncoder::new(256);
+    let mut dec = HpackDecoder::new(256);
+    let mut block1 = Vec::new();
+    enc.encode_into(&[(b"x-evict-a".as_slice(), b"12345678".as_slice()), (b"x-evict-b".as_slice(), b"abcdefgh".as_slice())], &mut block1);
+    let mut scratch = HeaderBlockScratch::new();
+    dec.decode_into(&block1, &mut scratch, 16_384).expect("decode before shrink");
+    assert_eq!(scratch.headers().len(), 2);
+
+    enc.set_max_table_size(0);
+    let mut block2 = Vec::new();
+    enc.encode_into(&[(b"x-evict-c".as_slice(), b"after".as_slice())], &mut block2);
+    dec.decode_into(&block2, &mut scratch, 16_384).expect("decode after shrink");
+    assert_eq!(scratch.headers().len(), 1);
+}
+
+#[test]
+fn diff_wave125_header_field_value_trim_vs_marbhttp() {
+    use rattle::header_contracts as rt;
+
+    type FieldTrimCase = (&'static [u8], Option<(usize, usize)>);
+    let cases: &[FieldTrimCase] = &[(b"hello", Some((0, 5))), (b"  hello\t ", Some((2, 7))), (b"   ", Some((0, 0))), (b"bad\r\nval", None), (b"bad\x00val", None), (b"bad\x7fval", None)];
+    for &(val, exp) in cases {
+        let rt_res = rt::header_field_value_trim_and_validate_loop(val);
+        assert_eq!(rt_res, exp, "rattle val={:?}", val);
+        let mut map = HeaderMap::new();
+        let rs_ok = map.insert(b"X-Test", val).is_ok();
+        assert_eq!(rs_ok, exp.is_some(), "rust HeaderMap::insert val={:?}", val);
+    }
+}
+
+#[test]
+fn diff_wave125_header_token_list_split_vs_marbhttp() {
+    use marbhttp_header_secure::te_chunked;
+    use rattle::header_contracts as rt;
+
+    let cases: &[(&[u8], Option<usize>)] = &[(b"gzip, chunked", Some(2)), (b"chunked", Some(1)), (b"deflate, gzip, chunked", Some(3)), (b"bad@tok, chunked", None), (b"a, b, c, d, e", None)];
+    for &(hdr, exp_cnt) in cases {
+        let rt_res = rt::header_token_list_strict_split_loop(hdr, 4);
+        assert_eq!(rt_res.map(|(c, _)| c), exp_cnt, "rattle hdr={:?}", String::from_utf8_lossy(hdr));
+        if exp_cnt.is_some() && hdr.ends_with(b"chunked") {
+            assert!(te_chunked(hdr, true), "rust te_chunked must accept {:?}", String::from_utf8_lossy(hdr));
+        } else if hdr.contains(&b'@') {
+            assert!(!te_chunked(hdr, true), "rust te_chunked must reject invalid token");
+        }
+    }
+}
+
+#[test]
+fn diff_wave125_h1_conditional_etag_vs_marbhttp() {
+    use marbhttp_header_secure::cond::EntityTag;
+    use rattle::http1_framing_contracts as rt;
+
+    type EtagCase = (&'static [u8], bool, Option<(usize, usize)>);
+    let cases: &[EtagCase] =
+        &[(b"*", true, Some((1, 0))), (b"\"abc\"", false, Some((1, 0))), (b"W/\"abc\"", true, Some((1, 1))), (b"W/\"abc\"", false, None), (b"\"a\", W/\"b\", \"c\"", true, Some((3, 1))), (b"unquoted", true, None)];
+    for &(hdr, allow_weak, exp) in cases {
+        let rt_res = rt::h1_conditional_etag_and_if_match_fsm_loop(hdr, allow_weak, 16);
+        assert_eq!(rt_res, exp, "rattle hdr={:?} allow_weak={allow_weak}", String::from_utf8_lossy(hdr));
+    }
+    assert!(EntityTag::parse(b"\"abc\"").is_ok_and(|t| !t.weak));
+    assert!(EntityTag::parse(b"W/\"abc\"").is_ok_and(|t| t.weak));
+    assert!(EntityTag::parse(b"unquoted").is_err());
+}
+
+#[test]
+fn diff_wave125_h2_settings_window_overflow_vs_marbhttp() {
+    use marbhttp_h2::frame::{encode_frame, Frame};
+    use rattle::http2_contracts as rt;
+
+    // Increasing initial window size from 65535 to 131070 adds +65535 cleanly.
+    assert_eq!(rt::h2_settings_window_overflow_guard_loop(&[65_535, 10_000], 65_535, 131_070), Some((75_535, 131_070)));
+    // Overflow past 2^31 - 1 MUST be rejected.
+    assert!(rt::h2_settings_window_overflow_guard_loop(&[2_147_483_600], 65_535, 65_635).is_none());
+
+    // Verify live H2Connection enforces SETTINGS_INITIAL_WINDOW_SIZE bounds (id=0x0004, val=0x8000_0000).
+    let mut conn = H2Connection::new(H2Config::new());
+    let mut frame_buf = Vec::new();
+    let bad_settings_payload = [0x00u8, 0x04, 0x80, 0x00, 0x00, 0x00];
+    assert!(encode_frame(&Frame::Settings { ack: false, payload: &bad_settings_payload }, &mut frame_buf).is_err());
+    let raw_bad_settings = [0u8, 0, 6, 4, 0, 0, 0, 0, 0, 0x00, 0x04, 0x80, 0x00, 0x00, 0x00];
+    assert!(conn.feed_frame(&raw_bad_settings).is_err(), "H2Connection must reject initial window size > 2^31-1");
+}
+
+#[test]
+fn diff_wave125_h3_uni_stream_registry_vs_marbhttp() {
+    use rattle::http2_h3_wave92_contracts as rt;
+
+    // Single control(0x00), qpack-enc(0x02), qpack-dec(0x03), plus GREASE(0x21, 0x40) -> mask=7, grease=2.
+    assert_eq!(rt::h3_unidirectional_stream_registry_loop(&[0x00, 0x02, 0x03, 0x21, 0x40]), Some((7, 2)));
+    // Duplicate control stream (0x00, 0x00) MUST be rejected (RFC 9114 §6.2.1 H3_STREAM_CREATION_ERROR).
+    assert!(rt::h3_unidirectional_stream_registry_loop(&[0x00, 0x00]).is_none());
+    assert!(rt::h3_unidirectional_stream_registry_loop(&[0x02, 0x02]).is_none());
+    assert!(rt::h3_unidirectional_stream_registry_loop(&[0x03, 0x03]).is_none());
+
+    let mut conn = H3Connection::new_client_established(H3Config::default());
+    assert!(conn.open_uni_stream(3, &[0x00]).is_ok());
+    assert!(conn.open_uni_stream(7, &[0x00]).is_err(), "duplicate H3 control stream must fail");
+    assert!(conn.open_uni_stream(11, &[0x02]).is_ok());
+    assert!(conn.open_uni_stream(15, &[0x02]).is_err(), "duplicate QPACK encoder stream must fail");
+}
+
+#[test]
+fn diff_wave125_anti_smuggling_te_cl_and_crlf_vs_marbhttp() {
+    use rattle::anti_smuggling_contracts as asm;
+    use rattle::simd_header_contracts as simd;
+
+    // 1. Transfer-Encoding chain parity (RFC 9112 §6.3).
+    assert_eq!(asm::h1_transfer_encoding_chain_validate_loop(b"gzip, chunked", 8), Some((2, 1)));
+    assert!(asm::h1_transfer_encoding_chain_validate_loop(b"chunked, gzip", 8).is_none());
+    assert!(asm::h1_transfer_encoding_chain_validate_loop(b"chunked, chunked", 8).is_none());
+
+    // 2. Content-Length comma-separated list reconciliation parity.
+    assert_eq!(asm::h1_content_length_list_reconcile_loop(b"42, 42", 1_048_576), Some((42, 2)));
+    assert!(asm::h1_content_length_list_reconcile_loop(b"42, 43", 1_048_576).is_none());
+
+    // 3. SWAR8 CRLF line framer vs live parse_request_secure_default.
+    let good_req = b"GET /ok HTTP/1.1\r\nHost: example.com\r\nX-Long-Header: 0123456789abcdef\r\n\r\n";
+    let bare_lf_req = b"GET /bad HTTP/1.1\nHost: example.com\r\n\r\n";
+    let mut req = Request::default();
+    assert_eq!(simd::simd_swar8_crlf_line_framer_loop(good_req, 64), Some((3, good_req.len())));
+    assert!(matches!(parse_request_secure_default(good_req, &mut req), Ok(SecureStatus::Complete(out)) if out.consumed == good_req.len()));
+    assert!(simd::simd_swar8_crlf_line_framer_loop(bare_lf_req, 64).is_none());
+    assert!(parse_request_secure_default(bare_lf_req, &mut req).is_err());
+
+    // Seeded PRNG fuzzing across CL reconciliation & CRLF framing.
+    let mut rng = Rng::new(0x125a_u64.wrapping_add(0x5eed_cafe));
+    for _ in 0..64 {
+        let a = (rng.next_u64() % 1000) as usize;
+        let b = (rng.next_u64() % 1000) as usize;
+        let s = format!("{a}, {b}");
+        let rt_ok = asm::h1_content_length_list_reconcile_loop(s.as_bytes(), 1_048_576).is_some();
+        assert_eq!(rt_ok, a == b);
+    }
+}

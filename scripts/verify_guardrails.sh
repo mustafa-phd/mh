@@ -1174,6 +1174,43 @@ if os.path.isfile(fetch_script_path) and os.path.isfile(rfc_conf_path):
             errors.append(f"corpora-sync-drift: expected in rfc_conformance.rs but missing from fetch_official_corpora.sh: {only_consumed}")
         corpora_synced_count = len(fetched_suites & consumed_suites)
 
+# 8c. Root TECH_AND_STANDARDS.md inventory guardrail (existence, <=220 char lines, valid backticked repo paths)
+tech_standards_path = "TECH_AND_STANDARDS.md"
+tech_standards_refs_verified = 0
+tech_standards_long_lines = 0
+if not os.path.isfile(tech_standards_path) or os.path.getsize(tech_standards_path) == 0:
+    errors.append("tech-standards-missing: root TECH_AND_STANDARDS.md is missing or empty")
+else:
+    tech_repo_path_re = re.compile(
+        r'`((?:(?:marbhttp-[a-z0-9-]+|bench|scripts|verification|ref|fuzz|\.githooks|\.github)/[^`\s]+|Cargo\.toml|Cargo\.lock|README\.md|TECH_AND_STANDARDS\.md|rustfmt\.toml))(?:\s[^`]*)?`'
+    )
+    with open(tech_standards_path, "r", encoding="utf-8") as fh:
+        tech_lines = fh.read().splitlines()
+    for lineno, line in enumerate(tech_lines, 1):
+        if len(line) > 220:
+            tech_standards_long_lines += 1
+            errors.append(f"tech-standards-line-too-long: {tech_standards_path}:{lineno}: line length {len(line)} > 220")
+        for m in tech_repo_path_re.finditer(line):
+            raw_ref = m.group(1)
+            if "*" in raw_ref:
+                continue
+            bm = re.match(r'^([^{]*)\{([^}]+)\}(.*)$', raw_ref)
+            if bm:
+                pre, mid, suf = bm.group(1), bm.group(2), bm.group(3)
+                for part in (p.strip() for p in mid.split(",")):
+                    if not part or "*" in part:
+                        continue
+                    expanded = pre + part + suf
+                    tech_standards_refs_verified += 1
+                    if not os.path.exists(expanded):
+                        errors.append(
+                            f"tech-standards-dead-ref: {tech_standards_path}:{lineno}: missing path `{expanded}` (from `{raw_ref}`)"
+                        )
+            else:
+                tech_standards_refs_verified += 1
+                if not os.path.exists(raw_ref):
+                    errors.append(f"tech-standards-dead-ref: {tech_standards_path}:{lineno}: missing path `{raw_ref}`")
+
 # 9. aarch64 cfg(target_arch = "aarch64") syntax & safety invariant sweep across marbhttp-header/src/
 aarch64_cfg_blocks_checked = 0
 aarch64_neon_fns_checked = 0
@@ -1658,6 +1695,8 @@ static_payload = {
         "standards_refs_verified": standards_refs_verified,
         "standards_symbols_verified": standards_symbols_verified,
         "standards_test_targets_verified": standards_test_targets_verified,
+        "tech_standards_refs_verified": tech_standards_refs_verified,
+        "tech_standards_long_lines": tech_standards_long_lines,
         "corpora_synced_count": corpora_synced_count,
         "aarch64_cfg_blocks_checked": aarch64_cfg_blocks_checked,
         "aarch64_neon_fns_checked": aarch64_neon_fns_checked,
@@ -1695,6 +1734,7 @@ out_stream.write(
     f"{rattle_total_kernels} kernels / {rattle_total_slice_loop} slice+loop / {rattle_total_fn_loc} fn LOC across {len(rattle_domain_coverage)} domains, "
     f"{citations_checked} Rust symbol citations verified), {kani_harnesses_audited} Kani harnesses audited, "
     f"{standards_docs_checked} standards docs checked ({standards_refs_verified} path refs, {standards_symbols_verified} Rust symbols, {standards_test_targets_verified} test targets verified), "
+    f"TECH_AND_STANDARDS.md ({tech_standards_refs_verified} path refs verified, {tech_standards_long_lines} lines >220 chars), "
     f"{corpora_synced_count} official corpora synchronized, "
     f"{aarch64_cfg_blocks_checked} aarch64 cfg blocks & {aarch64_neon_fns_checked} NEON fns verified; "
     f"0 forbidden attributes, 0 inline #[cfg(test)], 0 hot-path/unaudited panic ops, "

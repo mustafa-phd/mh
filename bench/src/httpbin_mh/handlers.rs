@@ -106,6 +106,58 @@ const ALLOW_GET: &str = "GET, HEAD, OPTIONS";
 const ALLOW_AUTH: &str = "DELETE, GET, HEAD, OPTIONS, PATCH, POST, PUT, TRACE";
 const ALLOW_BODY_ECHO: &str = "DELETE, GET, HEAD, OPTIONS, PATCH, POST, PUT, QUERY, TRACE";
 
+/// Fixed-capacity stack string for zero-allocation formatting of bounded HTTP headers and paths.
+struct StackStr<const N: usize> {
+    buf: [u8; N],
+    len: usize,
+}
+
+impl<const N: usize> StackStr<N> {
+    #[inline]
+    const fn new() -> Self {
+        Self { buf: [0u8; N], len: 0 }
+    }
+
+    #[inline]
+    fn as_str(&self) -> &str {
+        std::str::from_utf8(&self.buf[..self.len]).unwrap_or("")
+    }
+
+    #[inline]
+    fn as_bytes(&self) -> &[u8] {
+        &self.buf[..self.len]
+    }
+}
+
+impl<const N: usize> std::fmt::Write for StackStr<N> {
+    #[inline]
+    fn write_str(&mut self, s: &str) -> std::fmt::Result {
+        let bytes = s.as_bytes();
+        if self.len + bytes.len() > N {
+            return Err(std::fmt::Error);
+        }
+        self.buf[self.len..self.len + bytes.len()].copy_from_slice(bytes);
+        self.len += bytes.len();
+        Ok(())
+    }
+}
+
+#[inline]
+fn slice_utf8(raw: &[u8], r: (usize, usize)) -> &str {
+    std::str::from_utf8(&raw[r.0..r.1]).unwrap_or("")
+}
+
+#[derive(Clone, Copy)]
+enum ParamRoute {
+    Delay((usize, usize)),
+    Base64((usize, usize)),
+    Etag((usize, usize)),
+    BasicAuth((usize, usize), (usize, usize), bool),
+    DigestAuth((usize, usize)),
+    CookiesSet((usize, usize), (usize, usize)),
+    Links((usize, usize)),
+}
+
 /// Zero-copy request context storing byte ranges into `ConnState::read_buf`
 /// so handlers can mutably borrow `ConnState` without borrow conflicts or heap allocations.
 struct ReqCtx<'a> {
@@ -280,46 +332,83 @@ pub fn dispatch(state: &mut ConnState, outcome: &SecureOutcome, peer_ip: &str, k
         }
     }
 
-    // Remaining parameterized routes
-    let path_owned = ctx.path(&state.read_buf).to_owned();
-    let path = path_owned.as_str();
-    if let Some(rest) = path.strip_prefix("/delay/") {
-        if !rest.is_empty() && !rest.contains('/') {
-            return handle_body_echo_route(state, &ctx, |st, c| handle_delay(st, c, rest));
+    // Remaining parameterized routes — match on byte ranges into `state.read_buf` with zero heap allocation
+    let path_start = ctx.raw_target.0;
+    let path_end = ctx.path_end;
+    let route = {
+        let path = ctx.path(&state.read_buf);
+        if let Some(rest) = path.strip_prefix("/delay/") {
+            if !rest.is_empty() && !rest.contains('/') {
+                Some(ParamRoute::Delay((path_start + "/delay/".len(), path_end)))
+            } else {
+                None
+            }
+        } else if let Some(rest) = path.strip_prefix("/base64/") {
+            if !rest.is_empty() && !rest.contains('/') {
+                Some(ParamRoute::Base64((path_start + "/base64/".len(), path_end)))
+            } else {
+                None
+            }
+        } else if let Some(etag) = path.strip_prefix("/etag/") {
+            if !etag.is_empty() && !etag.contains('/') {
+                Some(ParamRoute::Etag((path_start + "/etag/".len(), path_end)))
+            } else {
+                None
+            }
+        } else if let Some(rest) = path.strip_prefix("/basic-auth/") {
+            if let Some((u, p)) = rest.split_once('/')
+                && !p.contains('/')
+            {
+                let u_start = path_start + "/basic-auth/".len();
+                let u_end = u_start + u.len();
+                Some(ParamRoute::BasicAuth((u_start, u_end), (u_end + 1, path_end), false))
+            } else {
+                None
+            }
+        } else if let Some(rest) = path.strip_prefix("/hidden-basic-auth/") {
+            if let Some((u, p)) = rest.split_once('/')
+                && !p.contains('/')
+            {
+                let u_start = path_start + "/hidden-basic-auth/".len();
+                let u_end = u_start + u.len();
+                Some(ParamRoute::BasicAuth((u_start, u_end), (u_end + 1, path_end), true))
+            } else {
+                None
+            }
+        } else if let Some(rest) = path.strip_prefix("/digest-auth/") {
+            let seg_count = rest.split('/').count();
+            if (3..=5).contains(&seg_count) {
+                Some(ParamRoute::DigestAuth((path_start + "/digest-auth/".len(), path_end)))
+            } else {
+                None
+            }
+        } else if let Some(rest) = path.strip_prefix("/cookies/set/") {
+            if let Some((name, val)) = rest.split_once('/')
+                && !val.contains('/')
+            {
+                let n_start = path_start + "/cookies/set/".len();
+                let n_end = n_start + name.len();
+                Some(ParamRoute::CookiesSet((n_start, n_end), (n_end + 1, path_end)))
+            } else {
+                None
+            }
+        } else if path.starts_with("/links/") {
+            Some(ParamRoute::Links((path_start + "/links/".len(), path_end)))
+        } else {
+            None
         }
-    } else if let Some(rest) = path.strip_prefix("/base64/") {
-        if !rest.is_empty() && !rest.contains('/') {
-            return handle_get_only(state, &ctx, |st, c| handle_base64(st, c, rest));
-        }
-    } else if let Some(etag) = path.strip_prefix("/etag/") {
-        if !etag.is_empty() && !etag.contains('/') {
-            return handle_get_only(state, &ctx, |st, c| handle_etag(st, c, etag));
-        }
-    } else if let Some(rest) = path.strip_prefix("/basic-auth/") {
-        if let Some((u, p)) = rest.split_once('/')
-            && !p.contains('/')
-        {
-            return handle_auth_route(state, &ctx, |st, c| handle_basic_auth(st, c, u, p, false));
-        }
-    } else if let Some(rest) = path.strip_prefix("/hidden-basic-auth/") {
-        if let Some((u, p)) = rest.split_once('/')
-            && !p.contains('/')
-        {
-            return handle_auth_route(state, &ctx, |st, c| handle_basic_auth(st, c, u, p, true));
-        }
-    } else if let Some(rest) = path.strip_prefix("/digest-auth/") {
-        let seg_count = rest.split('/').count();
-        if (3..=5).contains(&seg_count) {
-            return handle_auth_route(state, &ctx, |st, c| handle_digest_auth(st, c, rest));
-        }
-    } else if let Some(rest) = path.strip_prefix("/cookies/set/") {
-        if let Some((name, val)) = rest.split_once('/')
-            && !val.contains('/')
-        {
-            return handle_get_only(state, &ctx, |st, c| handle_cookies_set_path(st, c, name, val));
-        }
-    } else if let Some(rest) = path.strip_prefix("/links/") {
-        return handle_get_only(state, &ctx, |st, c| handle_links(st, c, rest));
+    };
+
+    if let Some(r) = route {
+        return match r {
+            ParamRoute::Delay(rest) => handle_body_echo_route(state, &ctx, |st, c| handle_delay(st, c, rest)),
+            ParamRoute::Base64(rest) => handle_get_only(state, &ctx, |st, c| handle_base64(st, c, rest)),
+            ParamRoute::Etag(etag) => handle_get_only(state, &ctx, |st, c| handle_etag(st, c, etag)),
+            ParamRoute::BasicAuth(u, p, hidden) => handle_auth_route(state, &ctx, |st, c| handle_basic_auth(st, c, u, p, hidden)),
+            ParamRoute::DigestAuth(rest) => handle_auth_route(state, &ctx, |st, c| handle_digest_auth(st, c, rest)),
+            ParamRoute::CookiesSet(name, val) => handle_get_only(state, &ctx, |st, c| handle_cookies_set_path(st, c, name, val)),
+            ParamRoute::Links(rest) => handle_get_only(state, &ctx, |st, c| handle_links(st, c, rest)),
+        };
     }
 
     send_not_found(state, &ctx)
@@ -873,9 +962,13 @@ fn handle_drip(state: &mut ConnState, ctx: &ReqCtx<'_>) -> DispatchAction {
     DispatchAction::Drip(DripPlan { initial_delay, pause: Duration::from_secs_f64(pause), remaining: numbytes, chunked, keep_alive: ctx.keep_alive })
 }
 
-fn handle_delay(state: &mut ConnState, ctx: &ReqCtx<'_>, raw_delay: &str) -> DispatchAction {
-    let decoded = percent_decode(raw_delay, false);
-    let parsed = match parse_seconds(&decoded) {
+fn handle_delay(state: &mut ConnState, ctx: &ReqCtx<'_>, raw_delay_range: (usize, usize)) -> DispatchAction {
+    let parsed = {
+        let raw_delay = slice_utf8(&state.read_buf, raw_delay_range);
+        let decoded = percent_decode_cow(raw_delay, false);
+        parse_seconds(&decoded)
+    };
+    let parsed = match parsed {
         Ok(v) => v,
         Err(e) => return send_error_json(state, ctx, 400, &format!("invalid duration: {e}")),
     };
@@ -885,7 +978,8 @@ fn handle_delay(state: &mut ConnState, ctx: &ReqCtx<'_>, raw_delay: &str) -> Dis
     }
     let delay = whole_milliseconds(parsed.min(MAX_DELAY_SECS));
     write_body_echo_json(state, ctx, false, false);
-    let st = format!("initial_delay;dur={:.2};desc=\"initial delay\"", delay * 1000.0);
+    let mut st = StackStr::<64>::new();
+    let _ = std::fmt::write(&mut st, format_args!("initial_delay;dur={:.2};desc=\"initial delay\"", delay * 1000.0));
     let action = send_json_buf(state, ctx, 200, &[("Server-Timing", st.as_str())]);
     if delay > 0.0 {
         let keep_alive = matches!(action, DispatchAction::Respond { keep_alive: true });
@@ -895,18 +989,24 @@ fn handle_delay(state: &mut ConnState, ctx: &ReqCtx<'_>, raw_delay: &str) -> Dis
     }
 }
 
-fn handle_base64(state: &mut ConnState, ctx: &ReqCtx<'_>, encoded: &str) -> DispatchAction {
-    let unescaped = percent_decode(encoded, false);
-    match decode_base64_urlsafe(unescaped.as_bytes()).and_then(|b| String::from_utf8(b).ok()) {
+fn handle_base64(state: &mut ConnState, ctx: &ReqCtx<'_>, encoded_range: (usize, usize)) -> DispatchAction {
+    let decoded = {
+        let encoded = slice_utf8(&state.read_buf, encoded_range);
+        let unescaped = percent_decode_cow(encoded, false);
+        decode_base64_urlsafe(unescaped.as_bytes()).and_then(|b| String::from_utf8(b).ok())
+    };
+    match decoded {
         Some(decoded) => send_simple(state, ctx, 200, "text/plain; charset=utf-8", decoded.as_bytes(), &[]),
         None => send_simple(state, ctx, 200, "text/plain; charset=utf-8", b"Incorrect Base64 data try: SFRUUEJJTiBpcyBhd2Vzb21l", &[]),
     }
 }
 
 fn handle_range(state: &mut ConnState, ctx: &ReqCtx<'_>, numbytes: usize) -> DispatchAction {
-    let etag = format!("range{numbytes}");
+    let mut etag = StackStr::<32>::new();
+    let _ = std::fmt::write(&mut etag, format_args!("range{numbytes}"));
     if numbytes == 0 || numbytes > MAX_RANDOM_BYTES {
-        let msg = format!("number of bytes must be in the range (0, {MAX_RANDOM_BYTES}]");
+        let mut msg = StackStr::<64>::new();
+        let _ = std::fmt::write(&mut msg, format_args!("number of bytes must be in the range (0, {MAX_RANDOM_BYTES}]"));
         return send_simple(state, ctx, 404, "text/html; charset=utf-8", msg.as_bytes(), &[("ETag", etag.as_str()), ("Accept-Ranges", "bytes")]);
     }
 
@@ -914,7 +1014,8 @@ fn handle_range(state: &mut ConnState, ctx: &ReqCtx<'_>, numbytes: usize) -> Dis
     let (first, last) = parse_httpbin_range(range_hdr, numbytes as i64);
 
     if first > last || first < 0 || first >= numbytes as i64 || last < 0 || last >= numbytes as i64 {
-        let cr = format!("bytes */{numbytes}");
+        let mut cr = StackStr::<48>::new();
+        let _ = std::fmt::write(&mut cr, format_args!("bytes */{numbytes}"));
         return send_simple(state, ctx, 416, "text/html; charset=utf-8", b"", &[("ETag", etag.as_str()), ("Accept-Ranges", "bytes"), ("Content-Range", cr.as_str())]);
     }
 
@@ -922,7 +1023,8 @@ fn handle_range(state: &mut ConnState, ctx: &ReqCtx<'_>, numbytes: usize) -> Dis
     let end = last as usize;
     let len = end - start + 1;
     let status = if start == 0 && end == numbytes - 1 { 200u16 } else { 206u16 };
-    let cr = format!("bytes {start}-{end}/{numbytes}");
+    let mut cr = StackStr::<64>::new();
+    let _ = std::fmt::write(&mut cr, format_args!("bytes {start}-{end}/{numbytes}"));
     write_response_head(state, ctx, status, "application/octet-stream", Some(len), &[("ETag", etag.as_str()), ("Accept-Ranges", "bytes"), ("Content-Range", cr.as_str())]);
     if !ctx.is_head {
         const ALPHABET: &[u8; 26] = b"abcdefghijklmnopqrstuvwxyz";
@@ -962,20 +1064,24 @@ fn parse_httpbin_range(range_header: &str, upper_bound: i64) -> (i64, i64) {
     }
 }
 
-fn handle_links(state: &mut ConnState, ctx: &ReqCtx<'_>, rest: &str) -> DispatchAction {
-    let (n_str, off_opt) = match rest.split_once('/') {
-        Some((a, b)) if !b.contains('/') => (a, Some(b)),
-        None => (rest, None),
-        _ => return send_not_found(state, ctx),
+fn handle_links(state: &mut ConnState, ctx: &ReqCtx<'_>, rest_range: (usize, usize)) -> DispatchAction {
+    let parsed = {
+        let rest = slice_utf8(&state.read_buf, rest_range);
+        match rest.split_once('/') {
+            Some((a, b)) if !b.contains('/') => a.parse::<usize>().ok().map(|n| (n, Some(b.parse::<usize>().ok()))),
+            None => rest.parse::<usize>().ok().map(|n| (n, None)),
+            _ => None,
+        }
     };
-    let Ok(n_raw) = n_str.parse::<usize>() else {
+    let Some((n_raw, off_opt)) = parsed else {
         return send_not_found(state, ctx);
     };
-    let Some(off_str) = off_opt else {
-        let loc = format!("/links/{n_raw}/0");
-        return send_redirect_html(state, ctx, 302, &loc, &[]);
+    let Some(off_parsed) = off_opt else {
+        let mut loc = StackStr::<48>::new();
+        let _ = std::fmt::write(&mut loc, format_args!("/links/{n_raw}/0"));
+        return send_redirect_html(state, ctx, 302, loc.as_str(), &[]);
     };
-    let Ok(offset) = off_str.parse::<usize>() else {
+    let Some(offset) = off_parsed else {
         return send_not_found(state, ctx);
     };
     let n = n_raw.clamp(1, MAX_LINKS);
@@ -1049,7 +1155,8 @@ fn handle_status(state: &mut ConnState, ctx: &ReqCtx<'_>, chosen: Option<u16>) -
             state.json_buf.extend_from_slice(b"\n}\n");
             return send_json_buf(state, ctx, chosen, extra);
         } else {
-            let text = format!("{chosen} {desc}\n");
+            let mut text = StackStr::<64>::new();
+            let _ = std::fmt::write(&mut text, format_args!("{chosen} {desc}\n"));
             return send_simple(state, ctx, chosen, "text/plain", text.as_bytes(), extra);
         }
     }
@@ -1126,31 +1233,41 @@ fn handle_cache(state: &mut ConnState, ctx: &ReqCtx<'_>) -> DispatchAction {
 }
 
 fn handle_cache_value(state: &mut ConnState, ctx: &ReqCtx<'_>, value: u64) -> DispatchAction {
-    let cc = format!("public, max-age={value}");
+    let mut cc = StackStr::<48>::new();
+    let _ = std::fmt::write(&mut cc, format_args!("public, max-age={value}"));
     write_get_json(state, ctx);
     send_json_buf(state, ctx, 200, &[("Cache-Control", cc.as_str())])
 }
 
-fn handle_etag(state: &mut ConnState, ctx: &ReqCtx<'_>, raw_etag: &str) -> DispatchAction {
-    let etag = percent_decode(raw_etag, false);
-    if contains_header_ctl(&etag) {
+fn handle_etag(state: &mut ConnState, ctx: &ReqCtx<'_>, raw_etag_range: (usize, usize)) -> DispatchAction {
+    let mut etag_stack = StackStr::<256>::new();
+    let mut etag_heap: Option<String> = None;
+    let (has_ctl, inm_matched, im_matched) = {
+        let raw_etag = slice_utf8(&state.read_buf, raw_etag_range);
+        let etag = percent_decode_cow(raw_etag, false);
+        let ctl = contains_header_ctl(&etag);
+        let inm = state.req.get_header(&state.read_buf, b"If-None-Match").and_then(|b| std::str::from_utf8(b).ok()).map(|v| etag_list_matches(v, &etag));
+        let im = state.req.get_header(&state.read_buf, b"If-Match").and_then(|b| std::str::from_utf8(b).ok()).map(|v| etag_list_matches(v, &etag));
+        if std::fmt::Write::write_str(&mut etag_stack, &etag).is_err() {
+            etag_heap = Some(etag.into_owned());
+        }
+        (ctl, inm, im)
+    };
+    if has_ctl {
         return send_error_json(state, ctx, 400, "invalid etag: control characters are not allowed");
     }
-    let inm = state.req.get_header(&state.read_buf, b"If-None-Match").and_then(|b| std::str::from_utf8(b).ok()).map(str::to_owned);
-    let im = state.req.get_header(&state.read_buf, b"If-Match").and_then(|b| std::str::from_utf8(b).ok()).map(str::to_owned);
+    let etag_str = etag_heap.as_deref().unwrap_or(etag_stack.as_str());
 
-    if let Some(ref val) = inm {
-        if etag_list_matches(val, &etag) {
-            return send_no_body(state, ctx, 304, &[("ETag", etag.as_str())]);
+    if let Some(matched) = inm_matched {
+        if matched {
+            return send_no_body(state, ctx, 304, &[("ETag", etag_str)]);
         }
-    } else if let Some(ref val) = im
-        && !etag_list_matches(val, &etag)
-    {
+    } else if im_matched == Some(false) {
         return send_static(state, ctx, 412, "text/html; charset=utf-8", b"", &[]);
     }
 
     write_get_json(state, ctx);
-    send_json_buf(state, ctx, 200, &[("ETag", etag.as_str())])
+    send_json_buf(state, ctx, 200, &[("ETag", etag_str)])
 }
 
 fn etag_list_matches(header: &str, etag: &str) -> bool {
@@ -1234,24 +1351,27 @@ fn handle_response_headers(state: &mut ConnState, ctx: &ReqCtx<'_>) -> DispatchA
     let ct = custom_ct.as_deref().unwrap_or("application/json");
     let escape = !is_inert_media_type(ct);
 
-    // 5. Fixed-point JSON echo matching core.py lines 1021-1040
-    let mut content_len_guess = 60usize;
-    for _ in 0..4 {
-        let mut map: Vec<(String, Vec<String>)> = Vec::new();
-        for (k, v) in &extra_headers {
-            let ek = if escape { escape_html(k) } else { k.clone() };
-            let ev = if escape { escape_html(v) } else { v.clone() };
-            if let Some((_, vals)) = map.iter_mut().find(|(mk, _)| mk == &ek) {
-                vals.push(ev);
-            } else {
-                map.push((ek, vec![ev]));
-            }
+    // 5. Fixed-point JSON echo matching core.py lines 1021-1040 (build & sort map once; update Content-Length in place)
+    let mut map: Vec<(String, Vec<String>)> = Vec::with_capacity(extra_headers.len() + 2);
+    for (k, v) in &extra_headers {
+        let ek = if escape { escape_html(k) } else { k.clone() };
+        let ev = if escape { escape_html(v) } else { v.clone() };
+        if let Some((_, vals)) = map.iter_mut().find(|(mk, _)| mk == &ek) {
+            vals.push(ev);
+        } else {
+            map.push((ek, vec![ev]));
         }
-        let ct_val = if escape { escape_html(ct) } else { ct.to_owned() };
-        upsert_kv_exact(&mut map, "Content-Type", &ct_val);
-        upsert_kv_exact(&mut map, "Content-Length", &content_len_guess.to_string());
-        map.sort_by(|a, b| a.0.cmp(&b.0));
+    }
+    let ct_val = if escape { escape_html(ct) } else { ct.to_owned() };
+    upsert_kv_exact(&mut map, "Content-Type", &ct_val);
+    let mut content_len_guess = 60usize;
+    let mut cl_str = StackStr::<24>::new();
+    let _ = std::fmt::write(&mut cl_str, format_args!("{content_len_guess}"));
+    upsert_kv_exact(&mut map, "Content-Length", cl_str.as_str());
+    map.sort_by(|a, b| a.0.cmp(&b.0));
+    let cl_idx = map.iter().position(|(k, _)| k == "Content-Length");
 
+    for _ in 0..4 {
         state.json_buf.clear();
         write_kv_map(&mut state.json_buf, &map, 0);
         state.json_buf.push(b'\n');
@@ -1259,6 +1379,10 @@ fn handle_response_headers(state: &mut ConnState, ctx: &ReqCtx<'_>) -> DispatchA
             break;
         }
         content_len_guess = state.json_buf.len();
+        if let Some(idx) = cl_idx {
+            map[idx].1[0].clear();
+            let _ = std::fmt::write(&mut map[idx].1[0], format_args!("{content_len_guess}"));
+        }
     }
 
     let extra_refs: Vec<(&str, &str)> = extra_headers.iter().map(|(k, v)| (k.as_str(), v.as_str())).collect();
@@ -1282,24 +1406,31 @@ fn upsert_kv_exact(map: &mut Vec<(String, Vec<String>)>, key: &str, val: &str) {
 
 // ---------- Auth Handlers (Basic, Hidden Basic, Bearer, Digest via marbhttp_header_secure::auth) ----------
 
-fn handle_basic_auth(state: &mut ConnState, ctx: &ReqCtx<'_>, raw_user: &str, raw_passwd: &str, hidden: bool) -> DispatchAction {
-    let user = percent_decode(raw_user, false);
-    let passwd = percent_decode(raw_passwd, false);
-    let authed = state.req.get_header(&state.read_buf, b"Authorization").is_some_and(|auth_val| {
-        if let Ok(Credentials::Basic(b64)) = parse_authorization(auth_val) {
-            let mut dec = [0u8; 512];
-            if let Ok(pair) = decode_basic_into(b64, &mut dec) {
-                return pair.user_id == user.as_bytes() && pair.password == passwd.as_bytes();
+fn handle_basic_auth(state: &mut ConnState, ctx: &ReqCtx<'_>, raw_user_range: (usize, usize), raw_passwd_range: (usize, usize), hidden: bool) -> DispatchAction {
+    let authed = {
+        let raw_user = slice_utf8(&state.read_buf, raw_user_range);
+        let raw_passwd = slice_utf8(&state.read_buf, raw_passwd_range);
+        let user = percent_decode_cow(raw_user, false);
+        let passwd = percent_decode_cow(raw_passwd, false);
+        let ok = state.req.get_header(&state.read_buf, b"Authorization").is_some_and(|auth_val| {
+            if let Ok(Credentials::Basic(b64)) = parse_authorization(auth_val) {
+                let mut dec = [0u8; 512];
+                if let Ok(pair) = decode_basic_into(b64, &mut dec) {
+                    return pair.user_id == user.as_bytes() && pair.password == passwd.as_bytes();
+                }
             }
+            false
+        });
+        if ok {
+            state.json_buf.clear();
+            state.json_buf.extend_from_slice(b"{\n  \"authenticated\": true,\n  \"user\": ");
+            write_json_str(&mut state.json_buf, &user);
+            state.json_buf.extend_from_slice(b"\n}\n");
         }
-        false
-    });
+        ok
+    };
 
     if authed {
-        state.json_buf.clear();
-        state.json_buf.extend_from_slice(b"{\n  \"authenticated\": true,\n  \"user\": ");
-        write_json_str(&mut state.json_buf, &user);
-        state.json_buf.extend_from_slice(b"\n}\n");
         send_json_buf(state, ctx, 200, &[])
     } else if hidden {
         send_simple(state, ctx, 404, "text/html; charset=utf-8", b"", &[])
@@ -1309,45 +1440,63 @@ fn handle_basic_auth(state: &mut ConnState, ctx: &ReqCtx<'_>, raw_user: &str, ra
 }
 
 fn handle_bearer(state: &mut ConnState, ctx: &ReqCtx<'_>) -> DispatchAction {
-    let token = state.req.get_header(&state.read_buf, b"Authorization").and_then(|auth_val| {
-        let s = decode_latin1(auth_val);
-        s.strip_prefix("Bearer ").map(str::to_owned)
-    });
-
-    match token {
-        Some(tok) => {
-            state.json_buf.clear();
-            state.json_buf.extend_from_slice(b"{\n  \"authenticated\": true,\n  \"token\": ");
-            write_json_str(&mut state.json_buf, &tok);
-            state.json_buf.extend_from_slice(b"\n}\n");
-            send_json_buf(state, ctx, 200, &[])
-        }
-        None => send_simple(state, ctx, 401, "text/html; charset=utf-8", b"", &[("WWW-Authenticate", "Bearer")]),
+    if let Some(tok_bytes) = state.req.get_header(&state.read_buf, b"Authorization").and_then(|v| v.strip_prefix(b"Bearer ")) {
+        state.json_buf.clear();
+        state.json_buf.extend_from_slice(b"{\n  \"authenticated\": true,\n  \"token\": ");
+        write_json_latin1_bytes(&mut state.json_buf, tok_bytes);
+        state.json_buf.extend_from_slice(b"\n}\n");
+        send_json_buf(state, ctx, 200, &[])
+    } else {
+        send_simple(state, ctx, 401, "text/html; charset=utf-8", b"", &[("WWW-Authenticate", "Bearer")])
     }
 }
 
-fn handle_digest_auth(state: &mut ConnState, ctx: &ReqCtx<'_>, rest: &str) -> DispatchAction {
-    let segs: Vec<&str> = rest.split('/').collect();
-    if !(3..=5).contains(&segs.len()) {
+fn handle_digest_auth(state: &mut ConnState, ctx: &ReqCtx<'_>, rest_range: (usize, usize)) -> DispatchAction {
+    let mut stale_stack = StackStr::<32>::new();
+    let mut stale_heap: Option<String> = None;
+    let parsed_path = {
+        let rest = slice_utf8(&state.read_buf, rest_range);
+        let mut segs = [""; 5];
+        let mut seg_len = 0usize;
+        for s in rest.split('/') {
+            if seg_len >= 5 {
+                seg_len = 6;
+                break;
+            }
+            segs[seg_len] = s;
+            seg_len += 1;
+        }
+        if !(3..=5).contains(&seg_len) {
+            None
+        } else {
+            let qop_mode: Option<&'static str> = match segs[0] {
+                "none" => Some(""),
+                "auth" => Some("auth"),
+                "auth-int" => Some("auth-int"),
+                _ => None,
+            };
+            let user = percent_decode(segs[1], false);
+            let passwd = percent_decode(segs[2], false);
+            let algorithm: &'static str = if seg_len >= 4 {
+                match segs[3] {
+                    "SHA-256" => "SHA-256",
+                    "SHA-512" => "SHA-512",
+                    _ => "MD5",
+                }
+            } else {
+                "MD5"
+            };
+            let stale_raw = if seg_len == 5 { segs[4] } else { "never" };
+            if std::fmt::Write::write_str(&mut stale_stack, stale_raw).is_err() {
+                stale_heap = Some(stale_raw.to_owned());
+            }
+            Some((qop_mode, user, passwd, algorithm))
+        }
+    };
+    let Some((qop_mode, user, passwd, algorithm)) = parsed_path else {
         return send_not_found(state, ctx);
-    }
-    let qop_raw = segs[0];
-    let user = percent_decode(segs[1], false);
-    let passwd = percent_decode(segs[2], false);
-    let alg_raw = if segs.len() >= 4 { segs[3] } else { "MD5" };
-    let stale_after = if segs.len() == 5 { segs[4] } else { "never" };
-
-    let algorithm = match alg_raw {
-        "MD5" | "SHA-256" | "SHA-512" => alg_raw,
-        _ => "MD5",
     };
-    let qop_mode: Option<&str> = if qop_raw == "none" {
-        Some("")
-    } else if qop_raw == "auth" || qop_raw == "auth-int" {
-        Some(qop_raw)
-    } else {
-        None
-    };
+    let stale_after = stale_heap.as_deref().unwrap_or(stale_stack.as_str());
 
     let require_cookie = query_param_first(ctx.query(&state.read_buf), "require-cookie").is_some_and(|v| matches!(v.to_ascii_lowercase().as_str(), "1" | "t" | "true"));
     let secure = is_secure_request(state);
@@ -1728,15 +1877,24 @@ fn handle_cookies_set_query(state: &mut ConnState, ctx: &ReqCtx<'_>) -> Dispatch
     handle_cookies_mutate(state, ctx, false)
 }
 
-fn handle_cookies_set_path(state: &mut ConnState, ctx: &ReqCtx<'_>, name: &str, val: &str) -> DispatchAction {
-    let k = percent_decode(name, false);
-    if !is_valid_cookie_name(&k) {
-        return send_error_json(state, ctx, 400, &format!("invalid cookie name \"{k}\""));
+fn handle_cookies_set_path(state: &mut ConnState, ctx: &ReqCtx<'_>, name_range: (usize, usize), val_range: (usize, usize)) -> DispatchAction {
+    let secure = is_secure_request(state);
+    let formatted = {
+        let name = slice_utf8(&state.read_buf, name_range);
+        let val = slice_utf8(&state.read_buf, val_range);
+        let k = percent_decode_cow(name, false);
+        if !is_valid_cookie_name(&k) {
+            Err(format!("invalid cookie name \"{k}\""))
+        } else {
+            let v = percent_decode_cow(val, false);
+            let attrs = CookieAttrs { domain: None, path: Some("/".to_owned()), secure, httponly: false, samesite: None };
+            Ok(format_set_cookie(&k, &v, &attrs, false))
+        }
+    };
+    match formatted {
+        Ok(sc) => send_redirect_html(state, ctx, 302, "/cookies", &[("Set-Cookie", sc.as_str())]),
+        Err(err) => send_error_json(state, ctx, 400, &err),
     }
-    let v = percent_decode(val, false);
-    let attrs = CookieAttrs { domain: None, path: Some("/".to_owned()), secure: is_secure_request(state), httponly: false, samesite: None };
-    let sc = format_set_cookie(&k, &v, &attrs, false);
-    send_redirect_html(state, ctx, 302, "/cookies", &[("Set-Cookie", sc.as_str())])
 }
 
 fn handle_cookies_delete(state: &mut ConnState, ctx: &ReqCtx<'_>) -> DispatchAction {
@@ -1761,23 +1919,23 @@ fn handle_redirect(state: &mut ConnState, ctx: &ReqCtx<'_>, n: usize, kind: Redi
         RedirectKind::Relative => false,
         RedirectKind::Default => query_param_first(ctx.query(&state.read_buf), "absolute").is_some_and(|v| v.eq_ignore_ascii_case("true")),
     };
+    if !use_absolute {
+        let mut loc_buf = StackStr::<48>::new();
+        let loc = if n <= 1 {
+            "/get"
+        } else {
+            let _ = std::fmt::write(&mut loc_buf, format_args!("/relative-redirect/{}", n - 1));
+            loc_buf.as_str()
+        };
+        return match kind {
+            RedirectKind::Relative => send_simple(state, ctx, 302, "text/html; charset=utf-8", b"", &[("Location", loc)]),
+            RedirectKind::Default | RedirectKind::Absolute => send_redirect_html(state, ctx, 302, loc, &[]),
+        };
+    }
     let host = ctx.host(&state.read_buf);
     let scheme = resolve_scheme(&state.req, &state.read_buf[..ctx.head_len]);
-    let loc = if n <= 1 {
-        if use_absolute {
-            format!("{scheme}://{host}/get")
-        } else {
-            "/get".to_owned()
-        }
-    } else if use_absolute {
-        format!("{scheme}://{host}/absolute-redirect/{}", n - 1)
-    } else {
-        format!("/relative-redirect/{}", n - 1)
-    };
-    match kind {
-        RedirectKind::Relative => send_simple(state, ctx, 302, "text/html; charset=utf-8", b"", &[("Location", loc.as_str())]),
-        RedirectKind::Default | RedirectKind::Absolute => send_redirect_html(state, ctx, 302, &loc, &[]),
-    }
+    let loc = if n <= 1 { format!("{scheme}://{host}/get") } else { format!("{scheme}://{host}/absolute-redirect/{}", n - 1) };
+    send_redirect_html(state, ctx, 302, &loc, &[])
 }
 
 fn redirect_to_arg(state: &ConnState, ctx: &ReqCtx<'_>, name: &str) -> String {
@@ -2110,10 +2268,6 @@ fn write_url_json(out: &mut Vec<u8>, req: &RequestN<64>, raw: &[u8], ctx: &ReqCt
         write_json_str_inner(out, &query_iri);
     }
     out.push(b'"');
-}
-
-fn decode_latin1(bytes: &[u8]) -> String {
-    bytes.iter().map(|&b| b as char).collect()
 }
 
 /// Collects request headers with Werkzeug/Flask title-casing, O(H) open-addressed deduplication
