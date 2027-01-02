@@ -115,7 +115,7 @@ def_neon_fn!(inline pub(crate) unsafe fn neon_scan_value_with_consts(buf: &[u8],
             }
         }
     }
-    swar_value_scan(buf, sp)
+    crate::scalar::swar_value_scan_inner::<false>(buf, sp)
 });
 def_neon_fn!(inline pub(crate) unsafe fn parse_headers_neon_ctl_core<'b, H: HeaderOut<'b>, const FUSED: bool, const IS_RESP: bool>(
     buf: &'b [u8], hs: usize, hstart: *mut H, hend: *mut H,
@@ -361,34 +361,35 @@ def_neon_fn!(never pub(crate) unsafe fn checked_lookup_neon(sl: &[u8], hs: usize
     }
     Ok(found)
 });
-def_neon_fn!(inline pub(crate) unsafe fn parse_headers_compat_native_neon<'b>(buf: &'b [u8], pos: usize, hstart: *mut crate::Header<'b>, hend: *mut crate::Header<'b>) -> Option<(usize, usize)> {
-    // SAFETY: NEON is enabled; caller verified `hstart..hend` valid for writes.
-    unsafe { parse_headers_neon_ctl_core::<crate::Header<'b>, false, false>(buf, pos, hstart, hend).ok().map(|(e, c, _)| (e, c)) }
+def_neon_fn!(inline pub(crate) unsafe fn parse_headers_compat_native_neon<'b>(buf: &'b [u8], pos: usize, headers: &mut [MaybeUninit<crate::Header<'b>>]) -> Result<(usize, usize), Error> {
+    let hstart = headers.as_mut_ptr().cast::<crate::Header<'b>>();
+    // SAFETY: NEON is enabled; `hstart..hstart.add(headers.len())` is valid for writes.
+    unsafe {
+        let hend = hstart.add(headers.len());
+        match parse_headers_neon_ctl_core::<crate::Header<'b>, false, false>(buf, pos, hstart, hend) {
+            Ok((e, c, _)) => Ok((e, c)),
+            Err((ls, w, _)) => parse_headers_compat_swar_tail(buf, ls, w, hstart, hend).map_err(|(e, written)| {
+                if written > 0 {
+                    restore_compat_count(headers, written);
+                }
+                e
+            }),
+        }
+    }
 });
 def_neon_fn!(inline pub(crate) unsafe fn parse_headers_neon_ctl_plain(b: &[u8], pos: usize, hstart: *mut Header, hend: *mut Header) -> Result<(usize, usize), (usize, usize)> {
     // SAFETY: NEON is enabled; caller verified `hstart..hend` valid for writes.
     unsafe { parse_headers_neon_ctl_core::<Header, false, false>(b, pos, hstart, hend).map(|(e, n, _)| (e, n)).map_err(|(ls, w, _)| (ls, w)) }
 });
-def_neon_fn!(inline pub(crate) unsafe fn parse_request_resume_fresh_neon_inner(b: &[u8], o: &mut RequestHead, headers: &mut [Header], c: &mut ParseCursor) -> Option<Result<usize, Error>> {
-    let (total, cap) = (b.len(), headers.len());
-    if !(16..=MAX_TOTAL).contains(&total) {
-        return None;
-    }
-    // SAFETY: NEON is enabled; `16 <= total <= MAX_TOTAL`.
-    unsafe {
-        let (ms, ps, ver, hs, _, _) = parse_request_line_neon::<false>(b).ok()?;
-        let (prev, hstart) = (o.count.min(cap), headers.as_mut_ptr());
-        finish_request_resume_fresh(o, headers, (ms, ps, ver), prev, c, parse_headers_neon_ctl_plain(b, hs, hstart, hstart.add(cap)))
-    }
-});
-def_neon_fn!(inline pub(crate) unsafe fn parse_headers_resume_ctl_neon_inner(b: &[u8], headers: &mut [Header], c: &mut ParseCursor) -> Option<usize> {
-    let (total, pos, cnt) = (b.len(), c.offset as usize, c.count as usize);
-    if !(16..=MAX_TOTAL).contains(&total) || pos == 0 || pos >= total || cnt > headers.len() || c.phase != 0 {
-        return None;
-    }
-    // SAFETY: NEON is enabled; `16 <= total <= MAX_TOTAL`, `pos < total`, `cnt <= headers.len()`.
-    unsafe { finish_headers_resume_ctl(c, cnt, parse_headers_neon_ctl_plain(b, pos, headers.as_mut_ptr().add(cnt), headers.as_mut_ptr().add(headers.len()))) }
-});
+def_resume_pair!(
+    def_neon_fn,
+    16,
+    16,
+    parse_request_resume_fresh_neon_inner,
+    parse_headers_resume_ctl_neon_inner,
+    |b| parse_request_line_neon::<false>(b).ok().map(|(ms, ps, ver, hs, _, _)| (ms, ps, ver, hs)),
+    |b, p, hs, he| parse_headers_neon_ctl_plain(b, p, hs, he)
+);
 def_neon_fn!(never pub(crate) unsafe fn parse_lazy_heads_batch_neon(buf: &[u8], out: &mut [crate::lazy::LazyHead], mut offsets: Option<&mut [usize]>) -> Result<(usize, usize), Error> {
     // SAFETY: NEON is enabled on this function.
     unsafe { batch_parse_loop!(buf, out, offsets, |_sl, head, slot| (if head.len() >= 18 { parse_lazy_head_neon_core(head) } else { parse_lazy_head_fallback_direct(head) }).map(|(h, n)| { *slot = h; n })) }
@@ -405,3 +406,5 @@ def_tier_batch_quad!(
     parse_request_neon_fused,
     parse_response_neon_fused
 );
+#[cfg(any())]
+pub use {parse_headers_resume_ctl_neon_inner, parse_request_resume_fresh_neon_inner};

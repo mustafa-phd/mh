@@ -7,9 +7,7 @@ use crate::ensure;
 use crate::span::{Error, Header, ParseCursor, Span};
 use core::mem::MaybeUninit;
 use marbhttp_header_secure::{_swar::word_has_mask, trim_ows as trim_ows_slice, HeadMeta};
-
 pub(crate) const MAX_TOTAL: usize = 1_048_576;
-
 macro_rules! def_get_le {
     ($($g:ident, $r:ident : $ty:ty, $n:literal);* $(,)?) => {
         $(
@@ -25,9 +23,7 @@ macro_rules! def_get_le {
     };
 }
 def_get_le!(get_le_u16, read_le_u16: u16, 2; get_le_u32, read_le_u32: u32, 4; get_le_u64, read_le_u64: u64, 8);
-
 // --- Bit-packing & parse result codecs ---
-
 pub(crate) const FUSED_ERR_BIT: u64 = 1u64 << 63;
 pub(crate) const FUSED_SEC_MASK_BIT: u64 = 1u64 << 62;
 pub(crate) const FUSED_FALLBACK_ERR: u64 = FUSED_ERR_BIT | 3;
@@ -35,7 +31,6 @@ pub(crate) const FUSED_END_MASK: u64 = 0x1f_ffff;
 pub(crate) const FUSED_US_SHIFT: u32 = 21;
 pub(crate) const FUSED_US_MASK: u64 = 0x7_ffff;
 pub(crate) const FUSED_CRLF_SHIFT: u32 = 41;
-
 #[inline(always)]
 pub(crate) const fn pack_fused(end: usize, us_idx: usize, path_ok: bool, meta: HeadMeta) -> u64 {
     (end as u64) | ((us_idx as u64) << FUSED_US_SHIFT) | ((path_ok as u64) << 40) | ((meta.strict_crlf as u64) << FUSED_CRLF_SHIFT) | (((meta.known_method as u64) & 0xf) << 42)
@@ -56,7 +51,6 @@ pub(crate) const fn unpack_fused_err(v: u64) -> Error {
 pub(crate) const fn unpack_fused(v: u64) -> (usize, usize, bool, HeadMeta) {
     ((v & FUSED_END_MASK) as usize, ((v >> FUSED_US_SHIFT) & FUSED_US_MASK) as usize, ((v >> 40) & 1) != 0, HeadMeta::new(((v >> 42) & 0xf) as u8, ((v >> FUSED_CRLF_SHIFT) & 1) != 0, 0))
 }
-
 #[inline(always)]
 pub(crate) fn unpack_parse_res_ascii(v: u64) -> Result<(usize, bool), Error> {
     ((v & FUSED_ERR_BIT) == 0).then_some(((v & FUSED_END_MASK) as usize, ((v >> 40) & 1) != 0)).ok_or_else(|| unpack_fused_err(v))
@@ -65,9 +59,7 @@ pub(crate) fn unpack_parse_res_ascii(v: u64) -> Result<(usize, bool), Error> {
 pub(crate) fn unpack_parse_res(v: u64) -> Result<usize, Error> {
     unpack_parse_res_ascii(v).map(|(n, _)| n)
 }
-
 // --- Pure-safe string, token, ETag, OWS & path helpers ---
-
 #[inline(always)]
 pub(crate) fn path_stop_mask(x: u64) -> u64 {
     ((x.wrapping_sub(0x2121_2121_2121_2121u64) & !x) | x | x.wrapping_add(0x0101_0101_0101_0101u64)) & 0x8080_8080_8080_8080u64
@@ -165,12 +157,10 @@ pub(crate) enum SwarNameScan {
 #[inline(always)]
 pub(crate) fn swar_name_scan(buf: &[u8], pos: usize) -> SwarNameScan {
     let e = marbhttp_header_secure::_swar::scan_token_end(buf, pos);
-    if e >= buf.len() {
-        SwarNameScan::Eof
-    } else if buf[e] == b':' {
-        SwarNameScan::Colon(e)
-    } else {
-        SwarNameScan::Invalid
+    match buf.get(e) {
+        None => SwarNameScan::Eof,
+        Some(b':') => SwarNameScan::Colon(e),
+        _ => SwarNameScan::Invalid,
     }
 }
 #[inline(always)]
@@ -270,7 +260,7 @@ pub(crate) fn parse_headers_with<const RESUME: bool, const TRACK_US: bool>(
         if vsc >= tot {
             inc!(ns, 2, tot, cp);
         }
-        let (eol, cr) = match swar_value_scan(buf, vsc) {
+        let (eol, cr) = match swar_value_scan_inner::<false>(buf, vsc) {
             SwarValueScan::Eol(e, c) => (e, c),
             SwarValueScan::Invalid => return Err(Error::Invalid),
             SwarValueScan::Eof => inc!(ns, 2, tot, cp),
@@ -327,7 +317,7 @@ fn value_stop_mask(c: u64) -> u64 {
     (c.wrapping_sub(0x2020_2020_2020_2020) & !c & 0x8080_8080_8080_8080) | word_has_mask(c, 0x7f)
 }
 #[inline]
-fn swar_value_scan_inner<const RELAXED: bool>(buf: &[u8], mut pos: usize) -> SwarValueScan {
+pub(crate) fn swar_value_scan_inner<const RELAXED: bool>(buf: &[u8], mut pos: usize) -> SwarValueScan {
     let tot = buf.len();
     while pos + 8 <= tot {
         let w = read_le_u64(buf, pos);
@@ -357,10 +347,7 @@ fn swar_value_scan_inner<const RELAXED: bool>(buf: &[u8], mut pos: usize) -> Swa
     }
     SwarValueScan::Eof
 }
-#[inline]
-pub(crate) fn swar_value_scan(buf: &[u8], pos: usize) -> SwarValueScan {
-    swar_value_scan_inner::<false>(buf, pos)
-}
+
 pub(crate) enum PartialHeaders {
     Done(usize, usize),
     Stop(usize, usize),
@@ -409,7 +396,7 @@ pub(crate) fn for_each_checked_header_swar(sl: &[u8], hs: usize, mut on_hdr: imp
         ensure!(!matches!(sl[pos], b' ' | b'\t'), Error::Invalid);
         let SwarNameScan::Colon(cp) = swar_name_scan(sl, pos) else { return Err(Error::Invalid) };
         ensure!(cp != pos, Error::Invalid);
-        let SwarValueScan::Eol(le, cr) = swar_value_scan(sl, cp + 1) else { return Err(Error::Invalid) };
+        let SwarValueScan::Eol(le, cr) = swar_value_scan_inner::<false>(sl, cp + 1) else { return Err(Error::Invalid) };
         ensure!(!cr || (le + 1 < he && sl[le + 1] == b'\n'), Error::Invalid);
         let (vs, ve) = trim_ows(sl, cp + 1, le);
         on_hdr(Span { off: pos as u32, len: (cp - pos) as u32 }, Span { off: vs as u32, len: (ve - vs) as u32 })?;
