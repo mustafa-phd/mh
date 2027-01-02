@@ -2426,7 +2426,7 @@ impl H3Connection {
     }
     #[inline(always)]
     fn decode_fast_headers_for_data(&mut self, hdr_sec: &[u8], plen2: usize) -> Option<H3RequestHead> {
-        if let Some(h) = self.scratch.try_cached_conn_request::<true>(hdr_sec) {
+        if let Some(h) = self.scratch.try_cached_conn_request(hdr_sec) {
             return h.content_length.is_none_or(|cl| cl <= self.config.max_body && cl == plen2 as u64).then(|| H3RequestHead::from(h));
         }
         if hdr_sec.len() >= 2
@@ -2786,7 +2786,7 @@ impl H3Connection {
         let level_ok = KNOWN_ONE_RTT || level == EncryptionLevel::OneRtt || (level == EncryptionLevel::ZeroRtt && self.lifecycle.zero_rtt_policy() != ZeroRttPolicy::Disabled);
         let fast_ok = (self.fast_flags & (FAST_CFG_SERVER | FAST_HAS_GOAWAY | FAST_HAS_QLOG | FAST_HAS_STREAK | FAST_H3_DATAGRAM)) == FAST_CFG_SERVER && level_ok;
         if fast_ok
-            && let Some(head) = self.scratch.try_cached_conn_request::<true>(encoded_field_section)
+            && let Some(head) = self.scratch.try_cached_conn_request(encoded_field_section)
             && (KNOWN_ONE_RTT || level == EncryptionLevel::OneRtt || self.lifecycle.check_method_allowed_at_level(level, head.method.as_slice(self.scratch.buffer())).is_ok())
         {
             if !fin {

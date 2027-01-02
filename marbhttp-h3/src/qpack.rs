@@ -401,19 +401,34 @@ const INVALID_WIRE_LEN: u16 = u16::MAX;
 impl FastCacheMeta {
     #[inline(always)]
     fn eq_wire(a: &[u8], b: &[u8]) -> bool {
+        #[cold]
+        #[inline(never)]
+        fn eq_wire_long(a: &[u8], b: &[u8]) -> bool {
+            a == b
+        }
         let n = a.len();
         ret_if!(n != b.len(), false);
         if n <= 64 {
-            eq_bytes_fast(a, b)
-        } else {
-            a == b
+            return crate::eq_diff_eqlen::<true>(a, b) == 0;
         }
+        if n <= 128
+            && let (Some(a0), Some(b0), Some(a1), Some(b1)) = (a.first_chunk::<64>(), b.first_chunk::<64>(), a.last_chunk::<64>(), b.last_chunk::<64>())
+        {
+            return (a0 == b0) & (a1 == b1);
+        }
+        if n <= 192
+            && let (Some(a0), Some(b0), Some(a1), Some(b1), Some(a2), Some(b2)) =
+                (a.first_chunk::<64>(), b.first_chunk::<64>(), a[64..].first_chunk::<64>(), b[64..].first_chunk::<64>(), a.last_chunk::<64>(), b.last_chunk::<64>())
+        {
+            return (a0 == b0) & (a1 == b1) & (a2 == b2);
+        }
+        eq_wire_long(a, b)
     }
     qpack_getters! { @priv_ref
         last_wire_eq(block: &[u8]) -> bool = |s| {
             let len = block.len();
             if len <= LAST_WIRE_INLINE { Self::eq_wire(&s.last_wire_inline.0[..len], block) }
-            else { s.last_wire_overflow.as_deref().is_some_and(|w| w.len() >= len && &w[..len] == block) }
+            else { s.last_wire_overflow.as_deref().is_some_and(|w| w.len() >= len && Self::eq_wire(&w[..len], block)) }
         };
     }
     qpack_getters! { @priv_mut
@@ -621,7 +636,7 @@ impl QpackScratch {
         Some((Self::fast_req_to_head(*r, r.has_cl.then_some(r.cl_val), hdr_len), r.is_head))
     }
     #[inline(always)]
-    pub(crate) fn try_cached_conn_request<const INLINE_EQ: bool>(&self, block: &[u8]) -> Option<marbhttp_header_secure::binary_http::BinaryRequestHead> {
+    pub(crate) fn try_cached_conn_request(&self, block: &[u8]) -> Option<marbhttp_header_secure::binary_http::BinaryRequestHead> {
         let swl = self.conn_req_wire_len;
         if swl != INVALID_WIRE_LEN
             && swl as usize == block.len()
@@ -1773,7 +1788,7 @@ impl QpackDecoder {
         );
         Ok(false)
     }
-    #[inline]
+    #[inline(always)]
     fn decode_static_body_inner(&mut self, body: &[u8], scratch: &mut QpackScratch, max_field_section_size: usize) -> Result<u64, H3Error> {
         if max_field_section_size >= FAST_STATIC_MIN_BUDGET && scratch.fast.as_deref().is_some_and(|f| f.pfx.matches_static_body(body)) {
             return match self.decode_template_hit::<false>(body, None, (0, 0, 0), scratch, max_field_section_size)? {
@@ -1849,7 +1864,7 @@ impl QpackDecoder {
         }
         Ok((res, final_sz))
     }
-    #[inline]
+    #[inline(always)]
     fn try_decode_field_section_fast_hit(&mut self, block: &[u8], scratch: &mut QpackScratch, max_field_section_size: usize) -> Option<u64> {
         let len = block.len();
         if len != 0 && scratch.fast_static_wire_len as usize == len {

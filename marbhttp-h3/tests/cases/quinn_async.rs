@@ -3223,3 +3223,90 @@ async fn wave129d_wt_demux_ready_lists_bounded_under_per_session_reads_and_churn
     drop(churn_sessions);
     pair.close_and_join().await;
 }
+
+#[tokio::test]
+async fn wt_async_write_wakes_immediately_on_remote_close() {
+    use core::future::poll_fn;
+    use core::pin::Pin;
+    use tokio::io::AsyncWrite;
+
+    let wt_cfg = wt_async_cfg(16, 8, 8);
+    let pair = QuinnH3Pair::established(wt_cfg, wt_cfg, true).await;
+    let client = pair.client.clone();
+    let server = pair.server.clone();
+
+    let srv_task = tokio::spawn(async move {
+        let (_sess, _sid) = accept_wt_session(&server).await;
+        // Accept the uni stream but deliberately never read so WT_MAX_DATA stays exhausted at 0.
+        let _u = tokio::time::timeout(Duration::from_secs(5), server.accept_webtransport_uni()).await.unwrap().unwrap().unwrap();
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        server.close(H3ErrorCode::NoError, b"remote-close-while-wt-write-blocked");
+    });
+
+    let (_c_sess, sid) = open_wt_session(&client, b"wt.example", b"/remote-close-write").await;
+    let mut uni = client.open_webtransport_uni(sid).await.unwrap();
+
+    // Exhaust the full 16-byte peer WT_MAX_DATA window.
+    let first = poll_fn(|cx| Pin::new(&mut uni).poll_write(cx, &[b'a'; 16])).await.unwrap();
+    assert_eq!(first, 16);
+
+    // Next AsyncWrite::poll_write blocks on peer WT_MAX_DATA = 0 and must wake immediately with BrokenPipe on remote close.
+    let err = tokio::time::timeout(Duration::from_secs(3), poll_fn(|cx| Pin::new(&mut uni).poll_write(cx, &[b'b'; 16])))
+        .await
+        .expect("wt_poll_write deadlocked instead of waking on remote close")
+        .expect_err("expected error on remote close");
+    assert_eq!(err.kind(), std::io::ErrorKind::BrokenPipe);
+
+    srv_task.await.unwrap();
+    pair.close_and_join().await;
+}
+
+#[tokio::test]
+async fn wt_outbound_setup_cancel_after_header_write_preserves_stream_credit() {
+    use crate::quinn_loopback::make_quinn_pair_with_transport;
+    use std::sync::Arc;
+
+    // 1-byte server stream receive window forces 2-byte WT uni header [0x54, sid] to write byte 0 and block on byte 1.
+    let mut srv_tr = quinn::TransportConfig::default();
+    srv_tr.stream_receive_window(quinn::VarInt::from_u32(1));
+    let cli_tr = Arc::new(quinn::TransportConfig::default());
+    let (c_ep, s_ep, c_raw, s_raw) = make_quinn_pair_with_transport(b"h3", Arc::new(srv_tr), cli_tr).await;
+
+    let wt_cfg = wt_async_cfg(4096, 1, 1);
+    let client = QuinnH3Connection::new_client(c_raw, wt_cfg).unwrap();
+    let server = QuinnH3Connection::new_server(s_raw, wt_cfg).unwrap();
+    let c_uni = spawn_uni(&client);
+    let s_uni = spawn_uni(&server);
+    let (c_res, s_res) = tokio::join!(client.open_control_streams(), server.open_control_streams());
+    c_res.unwrap();
+    s_res.unwrap();
+    wait_peer_settings(&[&client, &server]).await;
+
+    let srv_accept = tokio::spawn({
+        let server = server.clone();
+        async move { accept_wt_session(&server).await }
+    });
+    let (_c_sess, sid) = open_wt_session(&client, b"wt.example", b"/setup-credit").await;
+    let (_s_sess, _s_sid) = srv_accept.await.unwrap();
+
+    // Stop server uni driver so new uni stream stays unread and its 1-byte receive window does not advance.
+    s_uni.abort();
+    let _ = s_uni.await;
+
+    // Start opening the single allowed WT uni stream; byte 0 (0x54) writes, byte 1 (sid) blocks, then cancel/drop.
+    {
+        let mut open_fut = Box::pin(client.try_open_webtransport_uni(sid));
+        let timed_out = tokio::time::timeout(Duration::from_millis(60), &mut open_fut).await.is_err();
+        assert!(timed_out, "expected outbound WT stream header write to block after byte 0 on 1B stream receive window");
+    }
+
+    // Because stream header bytes were already written on the wire, WtOutboundSetupGuard must NOT roll back WT_MAX_STREAMS_UNI.
+    let second = client.try_open_webtransport_uni(sid).await;
+    assert!(matches!(second, Err(QuinnH3Error::H3(H3Error::MaxConcurrentStreamsExceeded))), "expected MaxConcurrentStreamsExceeded, got {second:?}");
+
+    client.close(H3ErrorCode::NoError, b"done");
+    server.close(H3ErrorCode::NoError, b"done");
+    join_driver(c_uni).await;
+    c_ep.wait_idle().await;
+    s_ep.wait_idle().await;
+}

@@ -88,6 +88,16 @@ impl ServerCertVerifier for PinnedCertVerifier {
 }
 
 pub async fn make_quinn_pair(alpn: &[u8], enable_datagrams: bool) -> (Endpoint, Endpoint, quinn::Connection, quinn::Connection) {
+    let mut transport = TransportConfig::default();
+    if enable_datagrams {
+        transport.datagram_receive_buffer_size(Some(65_536));
+        transport.datagram_send_buffer_size(65_536);
+    }
+    let transport = Arc::new(transport);
+    make_quinn_pair_with_transport(alpn, Arc::clone(&transport), transport).await
+}
+
+pub async fn make_quinn_pair_with_transport(alpn: &[u8], server_transport: Arc<TransportConfig>, client_transport: Arc<TransportConfig>) -> (Endpoint, Endpoint, quinn::Connection, quinn::Connection) {
     let provider = test_crypto_provider();
     let cert_der = decode_b64(TEST_CERT_B64);
     let key_der = decode_b64(TEST_KEY_B64);
@@ -100,15 +110,8 @@ pub async fn make_quinn_pair(alpn: &[u8], enable_datagrams: bool) -> (Endpoint, 
         .unwrap();
     tls_server.alpn_protocols = vec![alpn.to_vec()];
 
-    let mut transport = TransportConfig::default();
-    if enable_datagrams {
-        transport.datagram_receive_buffer_size(Some(65_536));
-        transport.datagram_send_buffer_size(65_536);
-    }
-    let transport = Arc::new(transport);
-
     let mut server_cfg = ServerConfig::with_crypto(Arc::new(QuicServerConfig::try_from(tls_server).unwrap()));
-    server_cfg.transport_config(Arc::clone(&transport));
+    server_cfg.transport_config(server_transport);
 
     let mut tls_client = quinn::rustls::ClientConfig::builder_with_provider(provider)
         .with_protocol_versions(&[&quinn::rustls::version::TLS13])
@@ -119,7 +122,7 @@ pub async fn make_quinn_pair(alpn: &[u8], enable_datagrams: bool) -> (Endpoint, 
     tls_client.alpn_protocols = vec![alpn.to_vec()];
 
     let mut client_cfg = ClientConfig::new(Arc::new(QuicClientConfig::try_from(tls_client).unwrap()));
-    client_cfg.transport_config(transport);
+    client_cfg.transport_config(client_transport);
 
     let bind_addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0);
     let server_ep = Endpoint::server(server_cfg, bind_addr).unwrap();
