@@ -13,18 +13,20 @@
 use core::fmt;
 
 use crate::_swar::{eq_ascii_4, eq_ascii_8, eq_ascii_ci, find_etag_stop, scan_quoted_end, scan_token_end, skip_ows, skip_ows_sep};
-use crate::{def_err_enum, ensure, trim_ows};
-def_err_enum!(
+use crate::{doc_err_enum, ensure, trim_ows};
+doc_err_enum! {
     #[doc = "Errors returned when parsing HTTP-date, ETag, Cache-Control, Vary, Age, or Retry-After header values."]
+    #[non_exhaustive]
+    #[derive(Copy, Clone, PartialEq, Eq, Hash, Debug)]
     pub enum CondError {
-        InvalidDate => "invalid HTTP-date",
-        InvalidETag => "invalid entity-tag",
-        InvalidCacheControl => "invalid Cache-Control directive",
-        InvalidVary => "invalid Vary header",
-        InvalidAge => "invalid Age header",
-        InvalidRetryAfter => "invalid Retry-After header",
+        InvalidDate => "invalid HTTP-date";
+        InvalidETag => "invalid entity-tag";
+        InvalidCacheControl => "invalid Cache-Control directive";
+        InvalidVary => "invalid Vary header";
+        InvalidAge => "invalid Age header";
+        InvalidRetryAfter => "invalid Retry-After header";
     }
-);
+}
 pub use crate::cookie::HttpDate;
 crate::doc_enum! {
     #[doc = "Parsed RFC 9110 §10.2.3 `Retry-After` header value (`delay-seconds` or `HTTP-date`)."]
@@ -115,14 +117,14 @@ impl<'a> EntityTag<'a> {
         #[inline(always)] weak_eq(&self, other: &Self) -> bool => self.tag == other.tag, "RFC 9110 §8.8.3.2 weak comparison: opaque-tags are byte-equal regardless of weakness.";
         "Encodes this `ETag` (`\"tag\"` or `W/\"tag\"`) into `dst` without allocation, returning `None` if `dst` is too small or `self.tag` contains invalid `etagc` bytes." =>
             format_into(&self, dst: &mut [u8]) -> Option<usize> = self.encode(&mut crate::SliceSink::new(dst)).ok();
-        "Encodes this `ETag` into `out` without allocation." => sink encode(&self, out) -> Result<usize, crate::SinkOverflow>  = self.encode_dyn(&mut crate::sink::DynSinkRef(out));
     }
-    #[inline(never)]
-    fn encode_dyn(&self, out: &mut dyn crate::ByteSink) -> Result<usize, crate::SinkOverflow> {
-        crate::bail_if!(find_etag_stop(self.tag, 0).is_some(), crate::SinkOverflow);
-        let pfx: &[u8] = if self.weak { b"W/\"" } else { b"\"" };
-        let total = self.tag.len().checked_add(pfx.len() + 1).ok_or(crate::SinkOverflow)?;
-        crate::sink::write_slices::<128>(out, &[pfx, self.tag, b"\""]).map(|()| total)
+    crate::impl_encode_dyn! {
+        "Encodes this `ETag` into `out` without allocation." => (&self, out) -> Result<usize, crate::SinkOverflow> {
+            crate::bail_if!(find_etag_stop(self.tag, 0).is_some(), crate::SinkOverflow);
+            let pfx: &[u8] = if self.weak { b"W/\"" } else { b"\"" };
+            let total = self.tag.len().checked_add(pfx.len() + 1).ok_or(crate::SinkOverflow)?;
+            crate::sink::write_slices::<128>(out, &[pfx, self.tag, b"\""]).map(|()| total)
+        }
     }
 }
 crate::impl_typed_header!(EntityTag<'a>, CondError, ETag);
@@ -381,7 +383,6 @@ impl CacheControl {
             format_into(&self, dst: &mut [u8]) -> Option<usize> = self.encode(&mut crate::SliceSink::new(dst)).ok();
         #[inline] fn remaining_ttl(&self, is_shared: bool, date: Option<HttpDate>, expires: Option<HttpDate>, current_age: u32) -> Option<u64> =>
             self.freshness_lifetime(is_shared, date, expires).map(|lt| lt.saturating_sub(current_age as u64)), "Calculates remaining fresh TTL in seconds (`freshness_lifetime.saturating_sub(current_age)`).";
-        "Encodes these `Cache-Control` directives into `out` without allocation." => sink encode(&self, out) -> Result<usize, crate::SinkOverflow>  = self.encode_dyn(&mut crate::sink::DynSinkRef(out));
     }
     /// Merges directives from another `Cache-Control` header (flags OR'd, later delta-seconds override if present).
     #[inline]
@@ -396,21 +397,21 @@ impl CacheControl {
         );
         self.max_stale = if other.has_max_stale() { other.max_stale } else { other.max_stale.or(self.max_stale) };
     }
-    #[inline(never)]
-    fn encode_dyn(&self, out: &mut dyn crate::ByteSink) -> Result<usize, crate::SinkOverflow> {
-        crate::sink::stage_atomic::<256, crate::SinkOverflow>(out, 64, |o| {
-            let mut wrote = false;
-            #[inline(always)]
-            fn push_sep<S: crate::ByteSink + ?Sized>(o: &mut S, wrote: &mut bool, src: &[u8]) -> Result<(), crate::SinkOverflow> {
-                if *wrote {
-                    o.try_extend_from_slice(b", ")?;
+    crate::impl_encode_dyn! {
+        "Encodes these `Cache-Control` directives into `out` without allocation." => (&self, out) -> Result<usize, crate::SinkOverflow> {
+            crate::sink::stage_atomic::<256, crate::SinkOverflow>(out, 64, |o| {
+                let mut wrote = false;
+                #[inline(always)]
+                fn push_sep<S: crate::ByteSink + ?Sized>(o: &mut S, wrote: &mut bool, src: &[u8]) -> Result<(), crate::SinkOverflow> {
+                    if *wrote {
+                        o.try_extend_from_slice(b", ")?;
+                    }
+                    *wrote = true;
+                    o.try_extend_from_slice(src)
                 }
-                *wrote = true;
-                o.try_extend_from_slice(src)
-            }
-            let mut rem = self.flags & 0x03FF;
-            while rem != 0 {
-                let idx = rem.trailing_zeros() as usize;
+                let mut rem = self.flags & 0x03FF;
+                while rem != 0 {
+                    let idx = rem.trailing_zeros() as usize;
                 rem &= rem - 1;
                 push_sep(o, &mut wrote, cc_flag_name(idx))?;
             }
@@ -432,6 +433,7 @@ impl CacheControl {
             }
             Ok(())
         })
+        }
     }
     /// Calculates RFC 9111 §4.2.1 freshness lifetime in seconds (`s-maxage` for shared caches > `max-age` > `Expires - Date`).
     #[inline]

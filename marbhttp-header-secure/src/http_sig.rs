@@ -348,7 +348,6 @@ impl<'a> ComponentId<'a> {
         #[inline(always)] const fn derived(kind: DerivedComponent) -> Self => Self::field(kind.as_bytes()), "Creates a derived [`ComponentId`] from a [`DerivedComponent`].";
         #[inline(always)] const is_derived(&self) -> bool => !self.name.is_empty() && self.name[0] == b'@', "Returns `true` if this component is an `@`-prefixed derived component.";
         "Classifies this component as a standard [`DerivedComponent`], if applicable." => derived_kind(&self) -> Option<DerivedComponent> = DerivedComponent::from_bytes(self.name);
-        "Transactionally validates and serializes this [`ComponentId`] into `out`." => sink encode(&self, out) -> Result<usize, HttpSigError>  = self.encode_dyn(&mut crate::sink::DynSinkRef(out));
     }
     dirty_setters! {
         /// Sets `;sf`.
@@ -418,10 +417,11 @@ impl<'a> ComponentId<'a> {
     fn from_sfv_item_trusted(item: sfv::Item<'a>) -> Result<Self, HttpSigError> {
         Self::from_sfv_item_inner::<false, false>(item)
     }
-    #[inline(never)]
-    fn encode_dyn(&self, out: &mut dyn ByteSink) -> Result<usize, HttpSigError> {
-        self.validate()?;
-        stage_atomic::<256, _>(out, 0, |st| self.encode_into_validated(st))
+    crate::impl_encode_dyn! {
+        "Transactionally validates and serializes this [`ComponentId`] into `out`." => (&self, out) -> Result<usize, HttpSigError> {
+            self.validate()?;
+            stage_atomic::<256, _>(out, 0, |st| self.encode_into_validated(st))
+        }
     }
     fn encode_into_validated(&self, s: &mut dyn ByteSink) -> Result<(), HttpSigError> {
         s.try_push(b'"')?;

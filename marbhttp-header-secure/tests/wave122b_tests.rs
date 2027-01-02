@@ -287,6 +287,7 @@ fn head_from_parsed_and_content_range_direct_format() {
 }
 
 mod wave122b_core_nostd {
+    #[cfg(feature = "extensions")]
     use marbhttp_header_secure::browser_sec::{
         evaluate_fetch_metadata, BrowserSecError, ClearSiteData, CrossOriginEmbedderPolicy, CrossOriginOpenerPolicy, CrossOriginResourcePolicy, FetchMetadataDecision, PermissionsAllowlist, PermissionsPolicy,
         PermissionsPolicyBuilder, ReferrerPolicy, SecFetchDest, SecFetchMode, SecFetchSite, SecFetchUser, XContentTypeOptions, XFrameOptions,
@@ -295,6 +296,7 @@ mod wave122b_core_nostd {
     use marbhttp_header_secure::capsule::{decode_capsule, decode_raw_capsule, encode_capsule, encode_raw_capsule_parts, Capsule, CapsuleCodecError, CAPSULE_TYPE_DATAGRAM};
     #[cfg(feature = "proto-h2-h3")]
     use marbhttp_header_secure::varint::{decode_varint, decode_varint_minimal, encode_varint, encode_varint_into, varint_len, VarIntError, MAX_VARINT, MAX_VARINT_1B, MAX_VARINT_2B, MAX_VARINT_4B};
+    #[cfg(any(feature = "proto-h2-h3", feature = "extensions"))]
     use marbhttp_header_secure::{SinkOverflow, SliceSink};
 
     #[cfg(feature = "proto-h2-h3")]
@@ -353,6 +355,7 @@ mod wave122b_core_nostd {
         assert_eq!(CapsuleCodecError::from(VarIntError::BufferTooSmall), CapsuleCodecError::BufferTooSmall);
     }
 
+    #[cfg(feature = "extensions")]
     #[test]
     fn browser_sec_w3c_whatwg_headers_all_error_variants() {
         // COOP & COEP RFC 9651 SFV parameters + error variants
@@ -1484,12 +1487,14 @@ mod wave122b_pool_alloc {
 }
 
 mod polish_regressions_nostd {
+    #[cfg(feature = "extensions")]
     use marbhttp_header_secure::browser_sec::{BrowserSecError, ClearSiteData};
     use marbhttp_header_secure::uri::{
         _fast_canonical_ipv4, encode_query_pairs, encode_query_pairs_checked, normalize_path, parse_authority_bytes, resolve_reference, Decoded, HostKind, QueryBuildError, QueryEncoder, SinkQueryBuilder, UriBuildError,
     };
     use marbhttp_header_secure::SliceSink;
 
+    #[cfg(feature = "extensions")]
     #[test]
     fn clear_site_data_rfc9651_quoted_commas_and_escapes() {
         assert_eq!(ClearSiteData::parse(b"\"cache\", \"ext,val\""), Ok(ClearSiteData::CACHE));

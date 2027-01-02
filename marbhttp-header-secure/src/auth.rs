@@ -847,25 +847,21 @@ impl Credentials<'_> {
     }
 }
 impl Challenge<'_> {
-    #[inline(never)]
-    fn encode_dyn(&self, out: &mut dyn ByteSink) -> Result<usize, AuthError> {
-        match self.payload {
-            AuthPayload::Empty => write_challenge(self.scheme, out, 0, |_| Ok(())),
-            AuthPayload::Token68(tok) => encode_challenge_token68_dyn(self.scheme, tok, out),
-            AuthPayload::Params(iter) => {
-                let est = if out.is_unbounded() { self.scheme.as_bytes().len() + 1 + iter.rest.len() } else { 0 };
-                write_challenge(self.scheme, out, est, |s| {
-                    for (i, p) in iter.enumerate() {
-                        write_auth_param::<false, _>(p?, i == 0, s)?;
-                    }
-                    Ok(())
-                })
+    crate::impl_encode_dyn! {
+        "Transactionally serializes this parsed [`Challenge`] into `out` without double-escaping quoted parameter values." => (&self, out) -> Result<usize, AuthError> {
+            match self.payload {
+                AuthPayload::Empty => write_challenge(self.scheme, out, 0, |_| Ok(())),
+                AuthPayload::Token68(tok) => encode_challenge_token68_dyn(self.scheme, tok, out),
+                AuthPayload::Params(iter) => {
+                    let est = if out.is_unbounded() { self.scheme.as_bytes().len() + 1 + iter.rest.len() } else { 0 };
+                    write_challenge(self.scheme, out, est, |s| {
+                        for (i, p) in iter.enumerate() {
+                            write_auth_param::<false, _>(p?, i == 0, s)?;
+                        }
+                        Ok(())
+                    })
+                }
             }
         }
-    }
-    #[doc = "Transactionally serializes this parsed [`Challenge`] into `out` without double-escaping quoted parameter values."]
-    #[inline(always)]
-    pub fn encode<S: ByteSink + ?Sized>(&self, out: &mut S) -> Result<usize, AuthError> {
-        self.encode_dyn(&mut crate::sink::DynSinkRef(out))
     }
 }

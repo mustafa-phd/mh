@@ -377,25 +377,24 @@ impl<'a> CorsMethods<'a> {
             }
         }
     }
-    #[inline(never)]
-    fn encode_dyn(&self, out: &mut dyn ByteSink) -> Result<usize, CorsError> {
-        match *self {
-            Self::Any => write_atomic(out, |s| Ok(s.try_push(b'*')?)),
-            Self::List { raw, .. } => {
-                if out.is_unbounded() {
-                    out.reserve(raw.len());
+    crate::impl_encode_dyn! {
+        "Transactionally encodes this `Access-Control-Allow-Methods` value into `out`." => (&self, out) -> Result<usize, CorsError> {
+            match *self {
+                Self::Any => write_atomic(out, |s| Ok(s.try_push(b'*')?)),
+                Self::List { raw, .. } => {
+                    if out.is_unbounded() {
+                        out.reserve(raw.len());
+                    }
+                    write_comma_list(self.iter(), out, |m, s| {
+                        bail_if!(matches!(m, CorsMethod::Other(b"*")), CorsError::InvalidMethod);
+                        m.encode(s)?;
+                        Ok(())
+                    })
                 }
-                write_comma_list(self.iter(), out, |m, s| {
-                    bail_if!(matches!(m, CorsMethod::Other(b"*")), CorsError::InvalidMethod);
-                    m.encode(s)?;
-                    Ok(())
-                })
             }
         }
     }
     crate::pub_getters! {
-        "Transactionally encodes this `Access-Control-Allow-Methods` value into `out`." =>
-            fn encode[S: crate::ByteSink + ?Sized](&self, out: &mut S) -> Result<usize, CorsError> = self.encode_dyn(&mut crate::sink::DynSinkRef(out));
         #[inline] const fn iter(&self) -> CorsMethodIter<'a> =>
             match *self { Self::Any => CorsMethodIter { rest: b"" }, Self::List { raw, .. } => CorsMethodIter { rest: raw }, }, "Returns a zero-copy iterator over the parsed methods (empty for [`Self::Any`]).";
     }

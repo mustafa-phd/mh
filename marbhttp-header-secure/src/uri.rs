@@ -2782,18 +2782,20 @@ impl core::fmt::Display for QueryBuilder {
         f.write_str(&self.buf)
     }
 }
-crate::def_err_enum!(
+crate::doc_err_enum! {
     #[doc = "Errors returned by [`percent_decode_norm`] and [`normalize_path_norm`]."]
+    #[non_exhaustive]
+    #[derive(Copy, Clone, PartialEq, Eq, Hash, Debug)]
     pub enum PathNormError {
-        Empty => "empty URI path",
-        InvalidPath => "invalid URI path",
-        InvalidPercentEncoding => "invalid percent-encoding",
-        EmbeddedNul => "embedded NUL byte in URI path",
-        BufferTooSmall => "output buffer too small for normalized path",
-        PathTraversal => "URI path traversal above root",
-        PathTooDeep => "URI path exceeds maximum normalization depth",
+        Empty => "empty URI path";
+        InvalidPath => "invalid URI path";
+        InvalidPercentEncoding => "invalid percent-encoding";
+        EmbeddedNul => "embedded NUL byte in URI path";
+        BufferTooSmall => "output buffer too small for normalized path";
+        PathTraversal => "URI path traversal above root";
+        PathTooDeep => "URI path exceeds maximum normalization depth";
     }
-);
+}
 impl From<UriNormalizeError> for PathNormError {
     #[inline]
     fn from(e: UriNormalizeError) -> Self {
@@ -2830,13 +2832,15 @@ pub fn normalize_path_norm<'a>(input: &'a [u8], out: &'a mut [u8]) -> Result<Nor
     ensure!(input[0] == b'/', PathNormError::InvalidPath);
     map_decoded(normalize_path(input, &mut SliceSink::new(out)), out)
 }
-crate::def_err_enum!(
+crate::doc_err_enum! {
     #[doc = "Error returned when building a structured URI query string."]
+    #[non_exhaustive]
+    #[derive(Copy, Clone, PartialEq, Eq, Hash, Debug)]
     pub enum QueryBuildError {
-        ControlChar => "query parameter contains a forbidden control character (CR/LF/NUL/CTL)",
-        BufferTooSmall => "destination byte sink overflow while encoding query string",
+        ControlChar => "query parameter contains a forbidden control character (CR/LF/NUL/CTL)";
+        BufferTooSmall => "destination byte sink overflow while encoding query string";
     }
-);
+}
 crate::impl_from_sink_overflow!(QueryBuildError => BufferTooSmall);
 impl From<UriBuildError> for QueryBuildError {
     #[inline(always)]
