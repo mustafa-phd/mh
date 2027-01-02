@@ -363,12 +363,11 @@ define_dyn_transport! {
     stream_capacity => dyn_stream_capacity(stream_id: u64) -> Option<usize> : raw;
     set_stream_priority => dyn_set_stream_priority(stream_id: u64, priority: H3Priority) -> Result<(), TransportIoErr> : map;
 }
+#[cold]
 #[inline(never)]
-fn send_datagram_parts_default<T: QuicTransport + ?Sized>(transport: &mut T, prefix: &[u8], payload: &[u8]) -> Result<usize, T::Error> {
-    const SMALL_DG: usize = 512;
-    let total = prefix.len().saturating_add(payload.len());
-    if total <= SMALL_DG {
-        let mut buf = [0u8; SMALL_DG];
+fn send_datagram_parts_slow<T: QuicTransport + ?Sized>(transport: &mut T, prefix: &[u8], payload: &[u8], total: usize) -> Result<usize, T::Error> {
+    if total <= 512 {
+        let mut buf = [0u8; 512];
         buf[..prefix.len()].copy_from_slice(prefix);
         buf[prefix.len()..total].copy_from_slice(payload);
         return transport.send_datagram(&buf[..total]);
@@ -377,6 +376,19 @@ fn send_datagram_parts_default<T: QuicTransport + ?Sized>(transport: &mut T, pre
     buf.extend_from_slice(prefix);
     buf.extend_from_slice(payload);
     transport.send_datagram(&buf)
+}
+#[inline(always)]
+fn send_datagram_parts_default<T: QuicTransport + ?Sized>(transport: &mut T, prefix: &[u8], payload: &[u8]) -> Result<usize, T::Error> {
+    let total = prefix.len().saturating_add(payload.len());
+    ret_if!(total > 128, send_datagram_parts_slow(transport, prefix, payload, total));
+    let mut buf = [0u8; 128];
+    if let &[b] = prefix {
+        buf[0] = b;
+    } else {
+        buf[..prefix.len()].copy_from_slice(prefix);
+    }
+    buf[prefix.len()..total].copy_from_slice(payload);
+    transport.send_datagram(&buf[..total])
 }
 #[derive(Clone, Debug, Default)]
 struct PushInBuf {
