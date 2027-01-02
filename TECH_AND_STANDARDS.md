@@ -1,8 +1,9 @@
 # Technologies, Architecture, Standards, Verification & Reference Inventory (`TECH_AND_STANDARDS.md`)
 
 Comprehensive, code-grounded catalog of every technology, architecture pattern, SIMD/SWAR/OS primitive,
-protocol/RFC/W3C/WHATWG standard, security certification/compliance framework, formal verification/fuzzing
-tool, test suite/corpus, and competitor/reference repository evaluated or used in `mustafa-phd/mh` (`marbhttp`).
+protocol/RFC/W3C/WHATWG standard, security certification/compliance framework, formal verification/sanitizer/fuzzing
+tool, test type/suite/corpus, benchmark/profiling harness, guardrail/linter/hook, and competitor/reference
+repository evaluated or used in `mustafa-phd/mh` (`marbhttp`).
 
 ## Maintenance Policy
 
@@ -186,7 +187,10 @@ tool, test suite/corpus, and competitor/reference repository evaluated or used i
 | CBMC (C Bounded Model Checker) | **Used** | `bench/verify/c_abi_oracle.c` (`cbmc_harness_quic_varint`, `cbmc_harness_h1_request_head`), wired in `bench/verify/run_security_verify.sh` |
 | Valgrind (`--leak-check=full`) | **Used** | `bench/verify/run_security_verify.sh` (runs `proto_harness --self-test` and `c_abi_oracle` when installed) |
 | `libFuzzer` / `cargo-fuzz` (`libfuzzer-sys`) | **Used** | `fuzz/` (`9` targets, `5` dicts, `43` seeds) + `marbhttp-header/fuzz/` (`1` target = `10` total), backed by `bench/src/{diff_oracle.rs,stateful_fuzz.rs}` |
-| ASan / UBSan (`-Zsanitizer=address`) | **Used** | `bench/verify/run_security_verify.sh` (nightly ASan/libFuzzer runs) and `README.md` local sanitizer command |
+| ASan (`-Zsanitizer=address`) | **Used** | `bench/verify/run_security_verify.sh` (nightly ASan + libFuzzer runs) and `README.md` local sanitizer command |
+| UBSan (`-fsanitize=undefined`) | **Used** | `bench/verify/run_security_verify.sh` (C ABI oracle `bench/verify/c_abi_oracle.c` & native harnesses when Clang/GCC UBSan is installed) |
+| MSan (`-Zsanitizer=memory`) | **Not Used** | Requires full instrumented `std`/libc rebuild on nightly; uninitialized-memory soundness (`InitBuf`/SIMD) is verified by Miri + Kani (`marbhttp-header/src/kani_proofs.rs`) |
+| TSan (`-Zsanitizer=thread`) | **Not Used** | All 6 core `marbhttp-*` crates are single-threaded sans-IO state machines; atomic SIMD dispatch ordering is verified under Miri in `scripts/miri_verify.sh` |
 | Verus (`verus-lang/verus`) | **Not Used** | Deductive proofs are standardized on Staged AnTT + Rattle (`verification/`) and Kani (`136` harnesses); a parallel Verus toolchain would duplicate specs |
 | Prusti (`viperproject/prusti-dev`) | **Not Used** | Superseded by AnTT/Rattle + Kani; Prusti lacks support for Rust edition 2024 / MSRV 1.89 and low-level SIMD intrinsics |
 | DaeDaLus (`GaloisInc/daedalus`) | **Not Used** | Generates external C++/Haskell parsers rather than verifying hand-tuned zero-dep `no_std` Rust SIMD parsers |
@@ -205,20 +209,34 @@ tool, test suite/corpus, and competitor/reference repository evaluated or used i
 
 ---
 
-## 6. Test Suites, Conformance Harnesses & Official Corpora
+## 6. Test Types, Conformance Harnesses & Official Corpora
 
-### 6.1 Built-in Conformance, Differential & Parity Harnesses
+### 6.1 Test Types & Verification Tiers
 
 | Item / Name | Status | Location (if Used) / Reason Not Used (if Not Used) |
 |---|---|---|
-| `rfc_conformance` (`350/350` checks + `27` corpora) | **Used** | `bench/src/bin/rfc_conformance.rs` (built-in RFC suites, loopback H1/`h2c`/UDP H3/WT, `--corpora-dir`, `--strict`, `--json`) |
+| Unit tests (`#[cfg(test)]`) | **Used** | `bench/src/{lib.rs,bytesink_mono.rs,kani_proofs.rs,parser_competitors.rs}`, `bench/src/httpbin_mh/{mod.rs,kqueue.rs}`, `bench/src/bin/*.rs` |
+| Integration tests (`tests/`) | **Used** | `marbhttp-header/tests/`, `marbhttp-header-secure/tests/`, `marbhttp-body/tests/`, `marbhttp-body-secure/tests/`, `marbhttp-h2/tests/`, `marbhttp-h3/tests/`, `bench/tests/` |
+| Doc tests (`cargo test --doc`) | **Used** | Parallel merged `rustdoc --test` across all 6 library crates in `scripts/test_debug_fast.sh` (`--doc-only`) & `scripts/run_no_std_tests.sh` |
+| Fast parallel debug test runner | **Used** | `scripts/test_debug_fast.sh` (single `--no-run` build + LPT parallel test execution + content-hashed doctest cache; wired in `.githooks/pre-push`) |
+| `no_std` tests (`--no-default-features`) | **Used** | `scripts/run_no_std_tests.sh`, `.githooks/pre-push` (split H1 vs H2/H3 `--no-default-features` + `--features alloc` + `--doc-only --no-default-features`) |
+| Isolated feature-matrix tests | **Used** | `scripts/_compliance_common.sh` & `scripts/run_no_std_tests.sh` (`proto-h2-h3`/`crypto`/`extensions`/`pool`, `deflate`/`brotli`/`zstd`, `tokio-async`, `quinn*`) |
+| Pairwise codec & feature tests | **Used** | `scripts/_compliance_common.sh` & `scripts/run_no_std_tests.sh` (`deflate,brotli`, `deflate,zstd`, `brotli,zstd` on `body*`; pairwise `header-secure` features) |
+| SIMD tier-parity & boundary-length tests | **Used** | `marbhttp-header/tests/common/tiers.rs`, `marbhttp-header/tests/cases/{simd_parity.rs,simd_tier_parity_and_bailout.rs}`, `.githooks/pre-push` |
+| Harness & tooling self-tests | **Used** | `bench/competitors_ext/test_*.sh`, `bench/competitors_ext/test_merge_report.py`, `bench/rattle-benchmark/tools/{run_tests.py,test_tools.py}` |
+
+### 6.2 Built-in Conformance, Differential & Parity Harnesses
+
+| Item / Name | Status | Location (if Used) / Reason Not Used (if Not Used) |
+|---|---|---|
+| `rfc_conformance` (`350+` checks + `27` corpora) | **Used** | `bench/src/bin/rfc_conformance.rs` (built-in RFC suites, loopback H1/`h2c`/UDP H3/WT, `--corpora-dir`, `--strict`, `--json`) |
 | `rattle_differential` (`220/220` tests) | **Used** | `bench/tests/rattle_differential.rs`, `bench/build.rs` (compiles all `18` `.rt` crates and diffs `2,689` kernels vs live `marbhttp-*`) |
 | `sec_diff` (anti-smuggling differential oracle) | **Used** | `bench/src/bin/sec_diff.rs`, `bench/src/diff_oracle.rs` (10 `ORACLE_MODES` monotonicity & smuggling parity) |
 | `difffuzz` (seeded grammar/byte diff-fuzzer) | **Used** | `bench/src/bin/difffuzz.rs`, `bench/src/diff_oracle.rs` |
 | `fuzz_all` (stateful fuzz + Kani replay) | **Used** | `bench/src/bin/fuzz_all.rs`, `bench/src/stateful_fuzz.rs`, `bench/src/kani_proofs.rs` |
 | `proto_harness` (H1/h2c/H3/QUIC/qlog harness) | **Used** | `bench/src/bin/proto_harness.rs` (`--tcp-server`, `--h2-tcp-server`, `--h3-quic-server`, `--quic-interop-endpoint`, `--emit-h3i-qlog`) |
-| `httpbin_mh` (`postmanlabs/httpbin` parity) | **Used** | `bench/src/bin/httpbin_mh.rs`, `bench/src/httpbin_mh/`, `bench/tests/{httpbin_mh_smoke.rs,httpbin_mh_parity.rs}` |
-| `rattle-benchmark` (`test_httpbin.py` + `judge.py` `505+505`) | **Used** | `bench/rattle-benchmark/{test_httpbin.py,corpus.jsonl,corpus-holdout.jsonl,tools/judge.py}`, driven by `scripts/_compliance_common.sh` |
+| `httpbin_mh` & `httpbin` (`122` tests) | **Used** | `bench/src/bin/httpbin_mh.rs`, `bench/src/httpbin_mh/`, `bench/tests/{httpbin_mh_smoke.rs,httpbin_mh_parity.rs}`, `bench/rattle-benchmark/test_httpbin.py` |
+| `judge.py` parity corpus (`505+505`) | **Used** | `bench/rattle-benchmark/{corpus.jsonl,corpus-holdout.jsonl,tools/judge.py}`, driven by `scripts/_compliance_common.sh` |
 | `go-httpbin` (`mccutchen/go-httpbin`) | **Not Used** | `httpbin_mh` parity is verified directly against the canonical Python `postmanlabs/httpbin` oracle (`test_httpbin.py` + `judge.py` 505+505) |
 | `h2spec` (`summerwind/h2spec`) | **Used** | `bench/src/bin/rfc_conformance.rs` (`run_external_h2spec`), `bench/src/bin/proto_harness.rs` (`--h2-tcp-server`), `bench/verify/run_security_verify.sh` |
 | `h3spec` (`kazu-yamamoto/h3spec`) | **Used** | Pinned corpus in `bench/verify/fetch_official_corpora.sh` + `rfc_conformance.rs` (`run_h3spec_corpus`); live QUIC runner in `bench/verify/run_security_verify.sh` |
@@ -228,7 +246,7 @@ tool, test suite/corpus, and competitor/reference repository evaluated or used i
 | QUIC / WebTransport Interop Runner | **Used** | `bench/src/bin/proto_harness.rs` (`--quic-interop-endpoint`) + `prepare_quic_interop_adapter` in `bench/verify/run_security_verify.sh` |
 | `qlog` / `qvis` trace emission | **Used** | `marbhttp-h3/src/qlog.rs` (`H3QlogObserver`), `bench/src/bin/proto_harness.rs` (`--emit-qlog`, `--emit-h3i-qlog`) |
 
-### 6.2 Twenty-Seven Synchronized Official Upstream Corpora (`bench/verify/fetch_official_corpora.sh`)
+### 6.3 Twenty-Seven Synchronized Official Upstream Corpora (`bench/verify/fetch_official_corpora.sh`)
 
 All 26 pinned fetches (27 synchronized suites, expanding `wpt-cookies-cors` into `wpt-cookies` + `wpt-cors`) are
 fetched by `bench/verify/fetch_official_corpora.sh`, executed by `bench/src/bin/rfc_conformance.rs --corpora-dir`,
@@ -264,7 +282,7 @@ and 1:1 verified by `scripts/verify_guardrails.sh`:
 | 25 | IETF RFC 9368 (`rfc9368-quic-cvn`) | **Used** | `bench/verify/fetch_official_corpora.sh`, `bench/src/bin/rfc_conformance.rs` (`run_rfc9368_quic_cvn_corpus`) |
 | 26 | IETF RFC 9209 (`rfc9209-proxy-status`) | **Used** | `bench/verify/fetch_official_corpora.sh`, `bench/src/bin/rfc_conformance.rs` (`run_rfc9209_proxy_status_corpus`) |
 
-### 6.3 Evaluated External Smuggling & Research Suites Not Directly Executed
+### 6.4 Evaluated External Differential Parser & Smuggling/Desync Suites Not Directly Executed
 
 | Item / Name | Status | Location (if Used) / Reason Not Used (if Not Used) |
 |---|---|---|
@@ -282,9 +300,55 @@ and 1:1 verified by `scripts/verify_guardrails.sh`:
 
 ---
 
-## 7. Competitor & Reference Repositories
+## 7. Benchmarks & Profiling Tools
 
-### 7.1 In-Workspace Rust Competitor & Parser Crates (`bench/Cargo.toml`)
+| Item / Name | Status | Location (if Used) / Reason Not Used (if Not Used) |
+|---|---|---|
+| `allbench` (HTTP/1.x header microbench) | **Used** | `bench/src/bin/allbench.rs`, `bench/src/lib.rs` (cycle/ns harness with `--save-baseline`/`--compare-baseline` & `--json`) |
+| `competitors` (HTTP/1.x & parser-lib bench) | **Used** | `bench/src/bin/competitors.rs`, `bench/src/parser_competitors.rs` (`httparse`, `ntex-httparse`, `nom`, `winnow`, `pest`, `chumsky`, `http-range-header`) |
+| `bodybench` (chunked, deflate/brotli/zstd) | **Used** | `bench/src/bin/bodybench.rs` (streaming & one-shot body framing, compression, SSE, multipart, NDJSON microbench) |
+| `framingbench` (H1/H2/H3 framing bench) | **Used** | `bench/src/bin/framingbench.rs` (cross-protocol framing & wire-codec microbenchmark) |
+| `h2bench` (HTTP/2 & HPACK microbench) | **Used** | `bench/src/bin/h2bench.rs` (RFC 9113 frame + RFC 7541 HPACK microbenchmark) |
+| `h3bench` (HTTP/3, QPACK & QUIC microbench) | **Used** | `bench/src/bin/h3bench.rs` (RFC 9114 frame, RFC 9204 QPACK, QUIC varint & multistream stress microbenchmark) |
+| `e2e_bench` (loopback TCP/UDP E2E bench) | **Used** | `bench/src/bin/e2e_bench.rs` (`epoll` + `writev` + UDP GSO/GRO loopback HTTP/1.1, `h2c`, and HTTP/3 E2E benchmark) |
+| `e2e_servers` (`run_e2e.sh`) | **Used** | `bench/competitors_ext/e2e_servers/`, `bench/competitors_ext/run_e2e.sh`, `bench/competitors_ext/test_e2e_harness.sh` (`axum`, `xitca-web`, `pingora`, `httpbin_mh`) |
+| `quiche_e2e` (HTTP/3 E2E server harness) | **Used** | `bench/competitors_ext/quiche_e2e/` (`cloudflare/quiche` E2E HTTP/3 comparison server) |
+| `codecs` (`run_codecs.sh`) | **Used** | `bench/competitors_ext/codecs/`, `bench/competitors_ext/run_codecs.sh`, `bench/competitors_ext/test_codecs_harness.sh` (`zlib-ng`, `flate2`, `brotli`, `zstd`) |
+| `run_all.sh` & `run_h2_h3.sh` | **Used** | `bench/competitors_ext/run_all.sh` (H1 external competitors), `bench/competitors_ext/run_h2_h3.sh` (H2/H3/QUIC external competitors) |
+| `merge_report.py` (benchmark aggregator) | **Used** | `bench/competitors_ext/merge_report.py`, `bench/competitors_ext/test_merge_report.py` |
+| `oha` HTTP load generator | **Used** | `bench/rattle-benchmark/tools/{bench.py,tail.py,test_tools.py}` (throughput & tail-latency load driver for `httpbin_mh` vs `axum`) |
+| `PeakMemorySampler` (RSS profiler) | **Used** | `bench/rattle-benchmark/tools/{bench.py,tail.py,test_tools.py}` (in-load peak RSS sampling during `oha` runs) |
+| `rattle-benchmark` runner suite | **Used** | `bench/rattle-benchmark/tools/{bench.py,tail.py,builds.py,results.py,proofs.sh}` |
+| `perf stat` PMU counter gate | **Used** | `scripts/perf_stat_gate.sh`, `scripts/_bench_gate_common.sh` (IPC, branches, branch-misses, L1/LLC cache-miss regression gate) |
+| PGO + LLVM BOLT profiling gate | **Used** | `scripts/pgo_bolt_gate.sh`, `scripts/_bench_gate_common.sh` (`-Cprofile-generate/use`, `llvm-profdata`, `llvm-bolt`) |
+| `wrk` / `h2load` / `h3load` | **Not Used** | External C/C++ load generators not bundled; E2E load & tail-latency benchmarks use `bench/src/bin/e2e_bench.rs`, `run_e2e.sh`, and `oha` in `bench/rattle-benchmark/tools/` |
+| `criterion` / `divan` / `iai-callgrind` | **Not Used** | Custom zero-overhead cycle/ns harness in `bench/src/lib.rs` with `--save-baseline`/`--compare-baseline` & `--json` avoids external benchmark-framework deps |
+
+---
+
+## 8. Guardrails, Linters, Hooks & CI
+
+| Item / Name | Status | Location (if Used) / Reason Not Used (if Not Used) |
+|---|---|---|
+| `scripts/verify_guardrails.sh` | **Used** | `scripts/verify_guardrails.sh` (10 sweeps: forbidden attrs, provenance, formal holes, Rattle wiring, symbol drift, Kani, `ref/standards/` + 27 corpora, NEON) |
+| `scripts/_compliance_common.sh` | **Used** | `scripts/_compliance_common.sh` (shared POSIX `sh` crate/feature matrices, lockfile checks, standards doc checks, conformance/httpbin/bloat helpers) |
+| `cargo clippy` matrices (`-D warnings`) | **Used** | `.githooks/pre-push` (workspace, `no_std`/`alloc`, `tokio-async`, `quinn`, `tokio-quiche`, `bench --all-features`, `fuzz/`, `marbhttp-header/fuzz/`) |
+| `rustdoc` (`RUSTDOCFLAGS="-D warnings"`) | **Used** | `.githooks/pre-push` (`cargo doc --no-deps` across workspace + 4 `no_std`/`alloc`/`quinn` feature matrices; `deny(missing_docs)` across library crates) |
+| `cargo fmt` / `rustfmt` (`rustfmt.toml`) | **Used** | `rustfmt.toml` (`edition = "2024"`, `max_width = 220`), checked on workspace, `bench/competitors_ext/`, `fuzz/`, `marbhttp-header/fuzz/` in `.githooks/pre-push` |
+| `.githooks/pre-commit` | **Used** | `.githooks/pre-commit` (`mh_check_standards_docs`, `scripts/verify_guardrails.sh --pre-commit --strict-provenance`) |
+| `.githooks/pre-push` | **Used** | `.githooks/pre-push` (lockfiles, guardrails, fast/release tests, conformance, `httpbin_mh`, bloat, fuzz/diff, docs, `no_std`/codecs, 5 SIMD tiers + `aarch64`, Miri, competitors) |
+| `check_bytesink_bloat.sh` | **Used** | `bench/verify/check_bytesink_bloat.sh` (`ByteSink` monomorphization / code-size bloat gate, wired in `.githooks/pre-push` & `scripts/_compliance_common.sh`) |
+| `.github/workflows/instant-merge.yml` | **Used** | `.github/workflows/instant-merge.yml` (GitHub Actions PR instant-merge automation) |
+| `cargo-audit` | **Not Used** | All 6 `marbhttp-*` library crates have 0 external default runtime deps with locked `Cargo.lock`; advisory scanning is not wired in `.githooks/` or `.github/workflows/` |
+| `cargo-deny` | **Not Used** | No `deny.toml` in repo; zero-dep library policy and locked `Cargo.lock` integrity are enforced by `mh_check_lockfiles` in `scripts/_compliance_common.sh` |
+| `cargo-semver-checks` | **Not Used** | Pre-1.0 workspace not published to crates.io; public API & cited-symbol stability are enforced by `rattle_differential`, `verify_guardrails.sh`, and integration tests |
+| GitHub Actions Miri / test CI workflow | **Not Used** | `.github/workflows/` contains only `instant-merge.yml`; Miri (`scripts/miri_verify.sh`) and full test/clippy/SIMD matrices run locally via `.githooks/pre-push` |
+
+---
+
+## 9. Competitor & Reference Repositories
+
+### 9.1 In-Workspace Rust Competitor & Parser Crates (`bench/Cargo.toml`)
 
 | Item / Name | Status | Location (if Used) / Reason Not Used (if Not Used) |
 |---|---|---|
@@ -296,7 +360,7 @@ and 1:1 verified by `scripts/verify_guardrails.sh`:
 | `pest-parser/pest` (`2.9.7`) | **Used** | `bench/Cargo.toml`, `bench/src/parser_competitors.rs`, `bench/src/http1_request.pest`, `bench/src/bin/competitors.rs` |
 | `zesterer/chumsky` (`0.12.0`) | **Used** | `bench/Cargo.toml`, `bench/src/parser_competitors.rs`, `bench/src/bin/competitors.rs` |
 
-### 7.2 External Pinned Competitor Harnesses (`bench/competitors_ext/`)
+### 9.2 External Pinned Competitor Harnesses (`bench/competitors_ext/`)
 
 | Item / Name | Status | Location (if Used) / Reason Not Used (if Not Used) |
 |---|---|---|
@@ -328,7 +392,7 @@ and 1:1 verified by `scripts/verify_guardrails.sh`:
 | `tokio-rs/axum` (`rust-axum`) | **Used** | `bench/competitors_ext/e2e_servers/Cargo.toml` (E2E server bench) and `bench/rattle-benchmark/tools/{bench.py,tail.py,builds.py}` |
 | `JacksonDuvan/engineerexe-demos` (`rattle-benchmark`) | **Used** | `bench/rattle-benchmark/` (vendored `test_httpbin.py`, `corpus*.jsonl`, `tools/{judge.py,bench.py,tail.py,builds.py,results.py}`) |
 
-### 7.3 Deferred / Evaluated Competitor Repositories Not Built in Workspace
+### 9.3 Deferred / Evaluated Competitor Repositories Not Built in Workspace
 
 | Item / Name | Status | Location (if Used) / Reason Not Used (if Not Used) |
 |---|---|---|
