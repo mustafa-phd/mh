@@ -53,6 +53,12 @@ macro_rules! fwd_state {
     (@mut $($name:ident($($arg:ident: $ty:ty),*) -> $ret:ty = |$s:ident| $body:expr;)*) => {$(
         #[inline(always)] pub(crate) fn $name(&mut self $(, $arg: $ty)*) -> $ret { let $s = self; $body }
     )*};
+    (@pub $($doc:literal => $fn_name:ident($($arg:ident: $ty:ty),*) -> $ret:ty => |$s:ident| $body:expr;)*) => {$(
+        #[doc = $doc] #[inline] pub fn $fn_name(&self $(, $arg: $ty)*) -> $ret { let $s = self; $body }
+    )*};
+    (@pub_mut $($doc:literal => $fn_name:ident($($arg:ident: $ty:ty),*) -> $ret:ty => |$s:ident| $body:expr;)*) => {$(
+        #[doc = $doc] #[inline] pub fn $fn_name(&mut self $(, $arg: $ty)*) -> $ret { let $s = self; $body }
+    )*};
 }
 impl PushStreamState {
     #[inline(always)]
@@ -214,25 +220,12 @@ impl ExtConnState {
         remove_capsule_reader(stream_id: u64) -> () = |s| { let _ = s.take_capsule_reader(stream_id); };
         add_wt_child(session_id: u64, child_id: u64) -> () = |s| { let seed = s.hash_seed; s.wt_session_children.get_or_insert_with(session_id, || IntMap::with_seed(seed)).insert(child_id, ()); };
         for_each_wt_child(session_id: u64, f: impl FnMut(u64)) -> () = |s| { let mut f = f; if let Some(c) = s.wt_session_children.get_mut(session_id) { c.for_each_mut(|cid, _| f(cid)); } };
-    }
-    pub(crate) fn insert_capsule_reader(&mut self, stream_id: u64, reader: CapsuleReader) {
-        self.capsule_buffered_bytes = self.capsule_buffered_bytes.saturating_add(reader.buffered_len());
-        if let Some(prev) = self.capsule_readers.insert(stream_id, reader) {
-            self.capsule_buffered_bytes = self.capsule_buffered_bytes.saturating_sub(prev.buffered_len());
-        }
-    }
-    pub(crate) fn take_capsule_reader(&mut self, stream_id: u64) -> Option<CapsuleReader> {
-        let r = self.capsule_readers.remove(stream_id)?;
-        self.capsule_buffered_bytes = self.capsule_buffered_bytes.saturating_sub(r.buffered_len());
-        Some(r)
-    }
-    pub(crate) fn remove_wt_child(&mut self, session_id: u64, child_id: u64) {
-        if let Some(c) = self.wt_session_children.get_mut(session_id) {
-            c.remove(child_id);
-            if c.is_empty() {
-                self.wt_session_children.remove(session_id);
-            }
-        }
+        insert_capsule_reader(stream_id: u64, reader: CapsuleReader) -> () = |s| {
+            s.capsule_buffered_bytes = s.capsule_buffered_bytes.saturating_add(reader.buffered_len());
+            if let Some(prev) = s.capsule_readers.insert(stream_id, reader) { s.capsule_buffered_bytes = s.capsule_buffered_bytes.saturating_sub(prev.buffered_len()); }
+        };
+        take_capsule_reader(stream_id: u64) -> Option<CapsuleReader> = |s| { let r = s.capsule_readers.remove(stream_id)?; s.capsule_buffered_bytes = s.capsule_buffered_bytes.saturating_sub(r.buffered_len()); Some(r) };
+        remove_wt_child(session_id: u64, child_id: u64) -> () = |s| if let Some(c) = s.wt_session_children.get_mut(session_id) { c.remove(child_id); if c.is_empty() { s.wt_session_children.remove(session_id); } };
     }
     pub(crate) fn close_wt_session(&mut self, session_id: u64, in_fin_bit: u64, out_fin_bit: u64, max_aborted: usize) {
         self.wt_clear_mask(session_id, WT_ST_ACTIVE | WT_ST_PENDING_CLIENT | WT_ST_PENDING_SERVER | WT_ST_DRAINING);
@@ -552,6 +545,11 @@ impl TransportBidiState {
             s.unstarted_in = s.unstarted_in.saturating_sub(usize::from(inc.counted_unstarted));
             s.in_bytes = s.in_bytes.saturating_sub(inc.buf.len());
         };
+        update_sent_body(sid: u64, next_sent: u64) -> bool = |s| {
+            ret_if!(s.active_out_count == 0, false);
+            let Some(o) = s.streams.get_mut(sid).and_then(|e| e.out_state.as_mut()) else { return false };
+            o.state.sent_body = next_sent; true
+        };
     }
     #[inline(always)]
     pub(crate) fn get_out_state(&self, sid: u64) -> OutStreamState {
@@ -563,13 +561,6 @@ impl TransportBidiState {
             return OutStreamState::FINISHED;
         }
         OutStreamState::default()
-    }
-    #[inline(always)]
-    pub(crate) fn update_sent_body(&mut self, sid: u64, next_sent: u64) -> bool {
-        ret_if!(self.active_out_count == 0, false);
-        let Some(o) = self.streams.get_mut(sid).and_then(|e| e.out_state.as_mut()) else { return false };
-        o.state.sent_body = next_sent;
-        true
     }
     fn take_active_out_state(&mut self, sid: u64) {
         if self.active_out_count > 0
@@ -1131,14 +1122,6 @@ impl Default for H3PriorityScheduler {
         Self::new()
     }
 }
-macro_rules! fwd_sched {
-    ($($doc:literal => $fn_name:ident($($arg:ident: $ty:ty),*) -> $ret:ty => |$s:ident| $body:expr;)*) => {
-        $(#[doc = $doc] #[inline] pub fn $fn_name(&self $(, $arg: $ty)*) -> $ret { let $s = self; $body })*
-    };
-    (@mut $($doc:literal => $fn_name:ident($($arg:ident: $ty:ty),*) -> $ret:ty => |$s:ident| $body:expr;)*) => {
-        $(#[doc = $doc] #[inline] pub fn $fn_name(&mut self $(, $arg: $ty)*) -> $ret { let $s = self; $body })*
-    };
-}
 impl H3PriorityScheduler {
     #[doc = "Creates an empty [`H3PriorityScheduler`] using the default HashDoS seed."]
     #[inline]
@@ -1150,7 +1133,7 @@ impl H3PriorityScheduler {
     pub const fn with_seed(seed: u64) -> Self {
         Self { inner: SlabPriorityScheduler::with_seed(seed) }
     }
-    fwd_sched! {
+    fwd_state! { @pub
         "Returns `true` if no streams are currently tracked (active or blocked)." => is_empty() -> bool => |s| s.inner.is_empty();
         "Returns the total number of tracked streams (active plus blocked)." => len() -> usize => |s| s.inner.len();
         "Returns the number of currently active (non-blocked) schedulable streams." => active_len() -> usize => |s| s.inner.active_len();
@@ -1158,7 +1141,7 @@ impl H3PriorityScheduler {
         "Peeks the highest-urgency active `(stream_id, H3Priority)` without rotating incremental buckets." => peek_next() -> Option<(u64, H3Priority)>
             => |s| s.inner.peek_next().and_then(|sid| Some((sid, s.inner.priority(sid)?)));
     }
-    fwd_sched! { @mut
+    fwd_state! { @pub_mut
         "Queues or reprioritizes `stream_id` into its RFC 9218 urgency bucket (`0..=7`) in O(1) with zero stale entries." => push(stream_id: u64, priority: H3Priority) -> () => |s| s.inner.push(stream_id, priority);
         "Queues or reprioritizes `stream_id` using its current RFC 9218 priority from `conn`." => push_from_connection(stream_id: u64, conn: &crate::conn::H3Connection) -> ()
             => |s| s.inner.push(stream_id, conn.stream_priority(stream_id));

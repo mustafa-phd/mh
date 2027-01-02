@@ -2429,21 +2429,18 @@ impl H3TransportDriver {
         }
         Ok(())
     }
-    fn check_out_data_len(st: OutStreamState, len: usize, fin: bool) -> Result<u64, H3Error> {
-        bail_if!(st.phase() != OUT_PHASE_HEADERS, H3Error::FrameUnexpected);
-        let next = st.sent_body.checked_add(len as u64).ok_or(H3Error::ContentLengthMismatch)?;
-        bail_if!(st.expected_body().is_some_and(|exp| next > exp || (fin && next != exp)), H3Error::ContentLengthMismatch);
-        Ok(next)
-    }
-    fn next_out_state(fin: bool, is_trailers: bool, is_info: bool, expected_body: Option<u64>, body: Option<&[u8]>) -> OutStreamState {
-        let phase = if fin || is_trailers {
-            OUT_PHASE_FINISHED
-        } else if is_info {
-            OUT_PHASE_INFO
-        } else {
-            OUT_PHASE_HEADERS
+    fwd_driver! {
+        @priv_fn
+        check_out_data_len(st: OutStreamState, len: usize, fin: bool) -> Result<u64, H3Error> => {
+            bail_if!(st.phase() != OUT_PHASE_HEADERS, H3Error::FrameUnexpected);
+            let next = st.sent_body.checked_add(len as u64).ok_or(H3Error::ContentLengthMismatch)?;
+            bail_if!(st.expected_body().is_some_and(|exp| next > exp || (fin && next != exp)), H3Error::ContentLengthMismatch);
+            Ok(next)
         };
-        OutStreamState::new(phase, if is_trailers || is_info { None } else { expected_body }, body.map_or(0, <[u8]>::len) as u64)
+        next_out_state(fin: bool, is_trailers: bool, is_info: bool, expected_body: Option<u64>, body: Option<&[u8]>) -> OutStreamState => {
+            let phase = if fin || is_trailers { OUT_PHASE_FINISHED } else if is_info { OUT_PHASE_INFO } else { OUT_PHASE_HEADERS };
+            OutStreamState::new(phase, if is_trailers || is_info { None } else { expected_body }, body.map_or(0, <[u8]>::len) as u64)
+        };
     }
     #[inline(always)]
     fn begin_out_stream<const IS_PUSH: bool>(&self, sid: u64) -> Result<(OutStreamState, u64), H3Error> {
@@ -2763,7 +2760,7 @@ impl H3TransportDriver {
         bail_if!(stream_id > MAX_VARINT || (stream_id & 0x03) != 0x00, H3Error::IdError);
         bail_if!(!self.conn.is_extended_connect_stream(stream_id), H3Error::FrameUnexpected);
         let wire = crate::masque::encode_masque_wire(encode)?;
-        self.send_data(transport, stream_id, wire.as_slice(), fin)
+        self.send_data(transport, stream_id, wire.payload_from(0), fin)
     }
     fn queue_tx_enc_buf(&mut self) {
         let Some(ext) = self.ext.as_deref_mut().filter(|e| !e.tx_enc_buf.is_empty()) else { return };
@@ -3042,11 +3039,11 @@ impl H3TransportDriver {
             Err(e) => Err(e),
         }
     }
-    fn finish_stream_abort_dyn(&mut self, transport: &mut DynTransportRef<'_>, sid: u64, code: H3ErrorCode, is_reset: bool) -> Result<(), H3Error> {
-        self.maybe_flush_aborted_wt_children(transport);
-        self.flush_decoder_out(transport)?;
-        let res = if is_reset { transport.reset_stream(sid, code) } else { transport.stop_sending(sid, code) };
-        res.map_err(|_| H3Error::ConnectionClosed)
+    fwd_driver! { @priv_mut
+        finish_stream_abort_dyn(transport: &mut DynTransportRef<'_>, sid: u64, code: H3ErrorCode, is_reset: bool) -> Result<(), H3Error> => |s| {
+            s.maybe_flush_aborted_wt_children(transport); s.flush_decoder_out(transport)?;
+            (if is_reset { transport.reset_stream(sid, code) } else { transport.stop_sending(sid, code) }).map_err(|_| H3Error::ConnectionClosed)
+        };
     }
     #[inline(never)]
     fn reset_stream_dyn(&mut self, transport: &mut DynTransportRef<'_>, sid: u64, code: H3ErrorCode) -> Result<(), H3Error> {
@@ -3133,17 +3130,14 @@ impl H3TransportDriver {
         let seg_cap = transport.path_mtu().unwrap_or(max_pay).clamp(1, max_pay);
         payload.chunks(seg_cap).try_fold(0usize, |acc, chunk| Ok(acc.saturating_add(self.queue_gso_packet_with_ecn(transport, chunk, level, key_phase, ecn)?)))
     }
-    #[doc = "Flushes any queued UDP GSO packet batch through `transport`, passing its ECN codepoint and enforcing RFC 9000 §8.1 anti-amplification accounting for actually transmitted bytes."]
-    pub fn flush_gso_batch<T: QuicTransport>(&mut self, transport: &mut T) -> Result<usize, H3Error> {
-        let Some(ext) = self.ext.as_deref_mut().filter(|e| !e.gso_batcher.is_empty()) else {
-            return Ok(0);
-        };
-        ext.gso_batcher.drain_bytes_with(Some(self.conn.lifecycle_mut()), |seg| transport.send_packet_batch_with_ecn(seg.data, seg.segment_size, seg.ecn).map_err(|_| H3Error::ConnectionClosed))
-    }
-    #[doc = "Marks peer address/path validation complete (lifting the RFC 9000 §8.1 anti-amplification limit) and drains any queued GSO batches through `transport`."]
-    pub fn on_path_validated<T: QuicTransport>(&mut self, transport: &mut T) -> Result<usize, H3Error> {
-        self.conn.lifecycle_mut().validate_address();
-        self.drain_gso_loop(transport, false)
+    fwd_driver! { @tr
+        "Flushes any queued UDP GSO packet batch through `transport`, passing its ECN codepoint and enforcing RFC 9000 §8.1 anti-amplification accounting for actually transmitted bytes."
+            => flush_gso_batch() -> Result<usize, H3Error> => |s, tr| {
+                let Some(ext) = s.ext.as_deref_mut().filter(|e| !e.gso_batcher.is_empty()) else { return Ok(0) };
+                ext.gso_batcher.drain_bytes_with(Some(s.conn.lifecycle_mut()), |seg| tr.send_packet_batch_with_ecn(seg.data, seg.segment_size, seg.ecn).map_err(|_| H3Error::ConnectionClosed))
+            };
+        "Marks peer address/path validation complete (lifting the RFC 9000 §8.1 anti-amplification limit) and drains any queued GSO batches through `transport`."
+            => on_path_validated() -> Result<usize, H3Error> => |s, tr| { s.conn.lifecycle_mut().validate_address(); s.drain_gso_loop(tr, false) };
     }
     #[doc = "Splits a UDP GRO coalesced receive buffer into individual datagrams, crediting RFC 9000 §8.1 anti-amplification bytes before invoking `on_datagram` for each datagram."]
     #[inline]

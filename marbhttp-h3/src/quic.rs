@@ -35,17 +35,15 @@ pub const ALPN_H3: &[u8] = b"h3";
 pub const FRAME_CONNECTION_CLOSE_TRANSPORT: u64 = 0x1c;
 #[doc = "RFC 9000 §19.19 `CONNECTION_CLOSE` application frame type (`0x1d`)."]
 pub const FRAME_CONNECTION_CLOSE_APP: u64 = 0x1d;
-/// RFC 9001 §4.1.3 QUIC encryption levels.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
-pub enum EncryptionLevel {
-    /// Initial keys derived from client DCID.
-    Initial,
-    /// 0-RTT early-data keys (subject to replay protection).
-    ZeroRtt,
-    /// TLS 1.3 Handshake keys.
-    Handshake,
-    /// 1-RTT application data keys (post-handshake confirmation).
-    OneRtt,
+define_doc_enum! {
+    /// RFC 9001 §4.1.3 QUIC encryption levels.
+    #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+    pub enum EncryptionLevel {
+        "Initial keys derived from client DCID." => Initial;
+        "0-RTT early-data keys (subject to replay protection)." => ZeroRtt;
+        "TLS 1.3 Handshake keys." => Handshake;
+        "1-RTT application data keys (post-handshake confirmation)." => OneRtt;
+    }
 }
 /// Replay-safety policy for HTTP/3 requests received at [`EncryptionLevel::ZeroRtt`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Default)]
@@ -757,13 +755,13 @@ pub struct QuicGsoSegment<'a> {
     #[doc = "ECN codepoint shared by all packets in this batch."]
     pub ecn: QuicEcnCodepoint,
 }
-/// Result of attempting to append a QUIC packet to a [`QuicGsoBatcher`].
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub enum QuicGsoPushOutcome {
-    /// The packet was appended to the active GSO batch.
-    Queued,
-    /// The active GSO batch must be flushed before queueing this packet (segment limit, size mismatch, short tail, encryption/key-phase/ECN boundary, or anti-amplification budget).
-    FlushRequired,
+define_doc_enum! {
+    /// Result of attempting to append a QUIC packet to a [`QuicGsoBatcher`].
+    #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+    pub enum QuicGsoPushOutcome {
+        "The packet was appended to the active GSO batch." => Queued;
+        "The active GSO batch must be flushed before queueing this packet (segment limit, size mismatch, short tail, encryption/key-phase/ECN boundary, or anti-amplification budget)." => FlushRequired;
+    }
 }
 /// Pure-safe sans-IO UDP GSO batcher for QUIC 0-RTT and 1-RTT packets.
 ///
@@ -992,9 +990,8 @@ impl<'a> Iterator for QuicGroIter<'a> {
 }
 impl ExactSizeIterator for QuicGroIter<'_> {
     fn len(&self) -> usize {
-        if self.rem.is_empty() {
-            0
-        } else if self.segment_size == 0 {
+        ret_if!(self.rem.is_empty(), 0);
+        if self.segment_size == 0 {
             1
         } else {
             self.rem.len().div_ceil(self.segment_size)

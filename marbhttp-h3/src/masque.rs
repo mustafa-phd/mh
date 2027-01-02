@@ -86,6 +86,12 @@ fn encode_masque_datagram_inner<S: ByteSink + ?Sized>(stream_id: Option<u64>, co
     } else {
         crate::varint::encode_varint(context_id, &mut hdr)?
     };
+    let total = hlen.checked_add(payload.len()).ok_or(H3Error::FrameTooLarge)?;
+    if let Some(dst) = out.try_claim_slice(total) {
+        dst[..hlen].copy_from_slice(&hdr[..hlen]);
+        dst[hlen..].copy_from_slice(payload);
+        return Ok(total);
+    }
     write_atomic(out, |out| {
         out.try_extend_from_slice(&hdr[..hlen])?;
         if !payload.is_empty() {
@@ -416,9 +422,7 @@ fn ps_skip_ows(b: &[u8], mut i: usize) -> usize {
 #[inline(always)]
 fn ps_scan_tok_len(b: &[u8]) -> usize {
     let Some((&first, tail)) = b.split_first() else { return 0 };
-    if (PS_LUT[first as usize] & PS_TOK_START) == 0 {
-        return 0;
-    }
+    ret_if!((PS_LUT[first as usize] & PS_TOK_START) == 0, 0);
     let mut n = 1;
     for &c in tail {
         if (PS_LUT[c as usize] & PS_TOK) == 0 {
@@ -453,9 +457,7 @@ fn ps_scan_qstr_end(b: &[u8]) -> Option<usize> {
         i += 8;
     }
     for &c in rem {
-        if (PS_LUT[c as usize] & PS_QSTR) == 0 {
-            return (c == b'"').then_some(i);
-        }
+        ret_if!((PS_LUT[c as usize] & PS_QSTR) == 0, (c == b'"').then_some(i));
         i += 1;
     }
     None
@@ -477,9 +479,7 @@ fn ps_parse_error_tok_cold(tok: &[u8]) -> Option<ProxyErrorType> {
 }
 #[inline(always)]
 fn ps_parse_error_tok(tok: &[u8]) -> Option<ProxyErrorType> {
-    if tok == b"dns_error" {
-        return Some(ProxyErrorType::DnsError);
-    }
+    ret_if!(tok == b"dns_error", Some(ProxyErrorType::DnsError));
     ps_parse_error_tok_cold(tok)
 }
 #[inline(always)]
@@ -699,31 +699,10 @@ impl ConnectIpSession {
         self.apply_capsule(&decode_ip_capsule_raw(capsule_type, value)?)
     }
 }
-pub(crate) enum MasqueWireBuf {
-    Stack([u8; 192], usize),
-    Heap(Vec<u8>),
-}
-impl MasqueWireBuf {
-    #[inline]
-    pub(crate) fn as_slice(&self) -> &[u8] {
-        match self {
-            Self::Stack(b, n) => &b[..*n],
-            Self::Heap(v) => v,
-        }
-    }
-}
-pub(crate) fn encode_masque_wire(mut encode: impl FnMut(&mut dyn marbhttp_header_secure::ByteSink) -> Result<usize, H3Error>) -> Result<MasqueWireBuf, H3Error> {
-    let mut stack = [0u8; 192];
-    let mut sink = marbhttp_header_secure::SliceSink::new(&mut stack);
-    match encode(&mut sink) {
-        Ok(n) => Ok(MasqueWireBuf::Stack(stack, n)),
-        Err(H3Error::BufferTooSmall) => {
-            let mut wire = Vec::with_capacity(512);
-            encode(&mut wire)?;
-            Ok(MasqueWireBuf::Heap(wire))
-        }
-        Err(e) => Err(e),
-    }
+pub(crate) fn encode_masque_wire(mut encode: impl FnMut(&mut dyn marbhttp_header_secure::ByteSink) -> Result<usize, H3Error>) -> Result<marbhttp_header_secure::binary_http::StageBuf, H3Error> {
+    let mut wire = marbhttp_header_secure::binary_http::StageBuf::new(0);
+    encode(&mut wire)?;
+    Ok(wire)
 }
 connect_ip_fwd! {
     "Returns the currently assigned IP prefixes for this tunnel." => assigned_addresses(s) -> &[AssignedAddress] = &s.assigned_addresses;

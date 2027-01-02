@@ -64,15 +64,14 @@ const fn clamp_u64(v: u64, max: u64) -> u64 {
 const fn clamp_varint_u64(v: u64) -> u64 {
     clamp_u64(v, MAX_VARINT)
 }
-/// RFC 9114 §5.2 processing disposition of a client request stream relative to the peer's last `GOAWAY` frame.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub enum GoAwayStreamDisposition {
-    /// No `GOAWAY` frame has been received from the peer (or peer `GOAWAY` does not apply to client request streams).
-    Active,
-    /// A `GOAWAY` frame was received with `peer_goaway_id > stream_id`; the peer may have already processed this stream.
-    MayHaveBeenProcessed,
-    /// A `GOAWAY` frame was received with `peer_goaway_id <= stream_id`; per RFC 9114 §5.2 the peer guarantees this stream was not processed and is safe to retry.
-    GuaranteedUnprocessed,
+define_doc_enum! {
+    /// RFC 9114 §5.2 processing disposition of a client request stream relative to the peer's last `GOAWAY` frame.
+    #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+    pub enum GoAwayStreamDisposition {
+        "No `GOAWAY` frame has been received from the peer (or peer `GOAWAY` does not apply to client request streams)." => Active;
+        "A `GOAWAY` frame was received with `peer_goaway_id > stream_id`; the peer may have already processed this stream." => MayHaveBeenProcessed;
+        "A `GOAWAY` frame was received with `peer_goaway_id <= stream_id`; per RFC 9114 §5.2 the peer guarantees this stream was not processed and is safe to retry." => GuaranteedUnprocessed;
+    }
 }
 define_builder_struct! {
     "Security-hardened configuration for an [`H3Connection`].",
@@ -1133,10 +1132,8 @@ impl H3Connection {
         *slot += bytes as u64;
         self.emit_qpack_stream_qlog(owner, is_encoder, bytes);
     }
-    #[cold]
-    #[inline(never)]
-    pub(crate) fn note_qpack_stream_sent(&mut self, is_encoder: bool, bytes: usize) {
-        self.note_qpack_stream_io(H3QlogOwner::Local, is_encoder, bytes);
+    conn_methods! {
+        @cold_mut pub(crate) note_qpack_stream_sent(s, is_encoder: bool, bytes: usize) = s.note_qpack_stream_io(H3QlogOwner::Local, is_encoder, bytes);
     }
     #[inline(never)]
     fn encode_extension_frame_dyn(&self, frame_type: u64, payload: &[u8], out: &mut dyn ByteSink) -> Result<usize, H3Error> {
@@ -1536,13 +1533,13 @@ impl H3Connection {
         self.ensure_no_unsafe_zero_rtt()?;
         let rem_budget = max_budget.min(self.config.max_total_buffered_bytes).saturating_sub(self.capsule_buffered_bytes());
         let max_cap = self.config.max_frame_payload_size.min(rem_budget);
-        let mut reader = match reader {
-            Some(mut r) => {
+        let mut reader = reader.map_or_else(
+            || CapsuleReader::new(max_cap),
+            |mut r| {
                 r.set_max_capsule_len(max_cap);
                 r
-            }
-            None => CapsuleReader::new(max_cap),
-        };
+            },
+        );
         let (mut closed_wt, mut post_close, mut capsule_flood, mut stream_limit_overflow) = (false, false, false, false);
         if !data.is_empty() {
             let max_ctrl = self.config.max_control_frames;
@@ -2845,21 +2842,16 @@ impl H3Connection {
         self.streams.push_blocked(stream_id, BlockedStreamMeta { fin, level, kind: if is_trailers { BlockedKind::Trailers } else { BlockedKind::Headers } });
         H3Event::HeadersBlocked { stream_id }
     }
-    #[cold]
-    #[inline(never)]
-    fn emit_section_ack_cold(&mut self, stream_id: u64, ric: u64) -> Result<(), H3Error> {
-        ret_if!(ric == 0, Ok(()));
-        bail_if!(!self.push_decoder_inst(QpackDecoderInstruction::SectionAck(stream_id)), H3Error::FrameTooLarge);
-        self.qpack.note_section_acknowledged(ric);
-        Ok(())
-    }
-    #[cold]
-    #[inline(never)]
-    fn record_header_priority_cold(&mut self, stream_id: u64, prio_span: marbhttp_header_secure::Span) {
-        if let Some(prio) = H3Priority::parse(prio_span.as_slice(self.header_scratch().buffer())) {
-            let cap = self.metadata_cap();
-            self.streams.record_priority(stream_id, prio, false, cap, self.qpack.is_stream_blocked(stream_id));
-        }
+    conn_methods! {
+        @cold_mut
+        emit_section_ack_cold(s, stream_id: u64, ric: u64) -> Result<(), H3Error> = {
+            ret_if!(ric == 0, Ok(()));
+            bail_if!(!s.push_decoder_inst(QpackDecoderInstruction::SectionAck(stream_id)), H3Error::FrameTooLarge);
+            s.qpack.note_section_acknowledged(ric); Ok(())
+        };
+        record_header_priority_cold(s, stream_id: u64, prio_span: marbhttp_header_secure::Span) = if let Some(prio) = H3Priority::parse(prio_span.as_slice(s.header_scratch().buffer())) {
+            let cap = s.metadata_cap(); s.streams.record_priority(stream_id, prio, false, cap, s.qpack.is_stream_blocked(stream_id));
+        };
     }
     #[cold]
     #[inline(never)]
@@ -2973,13 +2965,9 @@ impl H3Connection {
             bail_if!(self.streams.active_count() + self.streams.blocked_unstarted_count() >= self.config.max_concurrent_streams as usize, H3Error::MaxConcurrentStreamsExceeded);
             (false, false, true)
         };
-        let ev = match self.decode_section_or_block(stream_id, encoded_field_section, stream_blocked) {
-            Ok(QpackDecodeStatus::Decoded(ric)) => self.finalize_decoded_headers(stream_id, ric, fin, level, is_trailers, is_new)?,
-            Ok(QpackDecodeStatus::Blocked { .. }) => self.record_blocked_headers(stream_id, fin, level, is_trailers),
-            Err(e) => {
-                self.reset_request_stream(stream_id);
-                return Err(e);
-            }
+        let ev = match self.decode_section_or_block(stream_id, encoded_field_section, stream_blocked).inspect_err(|_| self.reset_request_stream(stream_id))? {
+            QpackDecodeStatus::Decoded(ric) => self.finalize_decoded_headers(stream_id, ric, fin, level, is_trailers, is_new)?,
+            QpackDecodeStatus::Blocked { .. } => self.record_blocked_headers(stream_id, fin, level, is_trailers),
         };
         self.inc_stat_1(1);
         self.add_stat_bytes(3, encoded_field_section.len());
@@ -3007,16 +2995,9 @@ impl H3Connection {
     fn handle_request_headers_slow<'a>(&mut self, stream_id: u64, encoded_field_section: &[u8], fin: bool, level: EncryptionLevel, fast_ok: bool) -> Result<H3Event<'a>, H3Error> {
         if fast_ok && encoded_field_section.len() >= 2 && (encoded_field_section[0] | encoded_field_section[1]) == 0 && self.streams.can_insert_new(stream_id, self.config.max_concurrent_streams as usize) {
             let body = &encoded_field_section[2..];
-            let tpl_hit = match self.qpack.try_decode_static_template_inline(body, &mut self.scratch, self.config.max_field_section_size) {
-                Ok(hit) => hit,
-                Err(e) => {
-                    self.reset_request_stream(stream_id);
-                    return Err(e);
-                }
-            };
-            if !tpl_hit && let Err(e) = self.qpack.decode_static_body_inline(body, &mut self.scratch, self.config.max_field_section_size) {
-                self.reset_request_stream(stream_id);
-                return Err(e);
+            let tpl_hit = self.qpack.try_decode_static_template_inline(body, &mut self.scratch, self.config.max_field_section_size).inspect_err(|_| self.reset_request_stream(stream_id))?;
+            if !tpl_hit {
+                self.qpack.decode_static_body_inline(body, &mut self.scratch, self.config.max_field_section_size).inspect_err(|_| self.reset_request_stream(stream_id))?;
             }
             if let Some((h, false)) = self.scratch.try_fast_request(&self.config.header_security) {
                 let head = H3RequestHead::from(h);

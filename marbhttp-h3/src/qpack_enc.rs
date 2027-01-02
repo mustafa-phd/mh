@@ -14,7 +14,32 @@ use alloc::{
     vec::Vec,
 };
 use core::cmp::Reverse;
-pub(crate) use marbhttp_header_secure::proto_shared::{for_each_header_map_entry, with_header_map_stack, ENC_SEC_HDR_MAX};
+pub(crate) use marbhttp_header_secure::proto_shared::{with_header_map_stack, ENC_SEC_HDR_MAX};
+#[inline]
+pub(crate) fn for_each_header_map_entry<'a>(prefix: &[(&'a [u8], &'a [u8])], headers: &'a HeaderMap, (skip_host, skip_protocol): (bool, bool), mut emit: impl FnMut(&[u8], &'a [u8], IndexingMode)) {
+    let all_lower = headers._all_custom_names_lowercase();
+    let mut stack_buf = [0u8; 64];
+    let mut heap_buf = Vec::new();
+    for &(k, v) in prefix {
+        emit(k, v, IndexingMode::Indexed);
+    }
+    for (name, value, known, sensitive) in headers._iter_outbound() {
+        cont_if!(marbhttp_header_secure::binary_http::should_skip_head_entry(skip_host, skip_protocol, name, known));
+        let mode = if sensitive { IndexingMode::NeverIndexed } else { IndexingMode::Indexed };
+        if known.is_none() && !all_lower && marbhttp_header_secure::_swar::has_ascii_upper(name) {
+            let dst = if let Some(s) = stack_buf.get_mut(..name.len()) {
+                s
+            } else {
+                heap_buf.resize(name.len(), 0);
+                &mut heap_buf
+            };
+            marbhttp_header_secure::_swar::copy_lower_ascii_swar(dst, name);
+            emit(dst, value, mode);
+        } else {
+            emit(name, value, mode);
+        }
+    }
+}
 pub(crate) const SEC_KV_NAME_MAX: usize = marbhttp_header_secure::proto_shared::SEC_KV_NAME_MAX;
 const _: usize = SEC_KV_NAME_MAX;
 use marbhttp_header_secure::{
@@ -1439,10 +1464,7 @@ impl QpackEncoder {
                 let ws = if framed { prepend_headers_prefix(&mut d.tpl_buf, pstart, pos - pstart) } else { pstart };
                 let written = match field_section_out.try_extend_from_slice(&d.tpl_buf[ws..pos]).map(|()| pos - ws).map_err(H3Error::from) {
                     Ok(w) => w,
-                    Err(e) => {
-                        self.set_dyn_tpl_mask(headers, false);
-                        return Some(Ok(Err(e)));
-                    }
+                    Err(e) => return self.fail_dyn_tpl(headers, e),
                 };
                 if let Some(sid) = stream_id.filter(|_| slot_ric > 0) {
                     self.record_dyn_tpl_refs(sid, slot_ric, ti, rlen, extra_ref);
@@ -1488,10 +1510,7 @@ impl QpackEncoder {
         ret_if!(!TplBase::push_suffix(&mut d.tpl_buf, &mut pos, swire) || rlen + usize::from(extra_ref.is_some()) > INLINE_SECTION_REFS, None);
         let written = match Self::write_fixed_dyn_wire_parts(self.peer_max_table_capacity, framed, (&mut d.tpl_buf, BODY_START, pos), (base, ric), field_section_out)? {
             Ok(w) => w,
-            Err(e) => {
-                self.set_dyn_tpl_mask(headers, false);
-                return Some(Ok(Err(e)));
-            }
+            Err(e) => return self.fail_dyn_tpl(headers, e),
         };
         if can_var_cache
             && (matched_slot || !has_enc_stream || cur_size.saturating_add(name.len() + value.len() + QPACK_ENTRY_OVERHEAD).saturating_mul(4) >= cap.saturating_mul(3))
@@ -1976,23 +1995,34 @@ impl QpackEncoder {
     }
     #[cold]
     #[inline(never)]
+    fn fail_dyn_tpl(&mut self, headers: &[(&[u8], &[u8])], err: H3Error) -> DynTplOutcome {
+        self.set_dyn_tpl_mask(headers, false);
+        Some(Ok(Err(err)))
+    }
+    #[cold]
+    #[inline(never)]
+    fn finish_static_only_with_cap(
+        &mut self, framed: bool, push_meta: Option<(u64, usize)>, need_cap: bool, field_section_out: &mut dyn ByteSink, encoder_stream_out: Option<&mut (dyn ByteSink + '_)>,
+        mut encode: impl FnMut(&mut Self, &mut dyn ByteSink) -> Result<usize, H3Error>,
+    ) -> Result<usize, H3Error> {
+        let fs_start = field_section_out.len();
+        let w = Self::write_maybe_framed(framed, push_meta, field_section_out, |sink| encode(self, sink))?;
+        if need_cap && let Some(enc_out) = encoder_stream_out {
+            self.ensure_capacity_announced(enc_out).inspect_err(|_| field_section_out.truncate(fs_start))?;
+        }
+        Ok(w)
+    }
+    #[cold]
+    #[inline(never)]
     pub(crate) fn encode_header_map_heap_cold(
         &mut self, (stream_id, framed): (Option<u64>, bool), prefix: &[(&[u8], &[u8])], headers: &HeaderMap, (skip_host, skip_protocol): (bool, bool), field_section_out: &mut dyn ByteSink,
         encoder_stream_out: Option<&mut dyn ByteSink>,
     ) -> Result<usize, H3Error> {
         let (can_insert, need_cap, max_ref_abs, static_only_path) = self.prepare_dyn_path(stream_id, encoder_stream_out.is_some());
-        if static_only_path {
-            let fs_start = field_section_out.len();
-            let w = Self::write_maybe_framed(framed, None, field_section_out, |sink| self.encode_static_header_map_stream(prefix, headers, (skip_host, skip_protocol), sink))?;
-            if need_cap
-                && let Some(enc_out) = encoder_stream_out
-                && let Err(e) = self.ensure_capacity_announced(enc_out)
-            {
-                field_section_out.truncate(fs_start);
-                return Err(e);
-            }
-            return Ok(w);
-        }
+        ret_if!(
+            static_only_path,
+            self.finish_static_only_with_cap(framed, None, need_cap, field_section_out, encoder_stream_out, |this, sink| this.encode_static_header_map_stream(prefix, headers, (skip_host, skip_protocol), sink))
+        );
         if can_insert {
             self.flush_inline_refs();
         }
@@ -2307,18 +2337,7 @@ impl QpackEncoder {
         preplanned: Option<(&[u64], u64, u64)>,
     ) -> Result<usize, H3Error> {
         let (can_insert, need_cap, max_ref_abs, static_only_path) = self.prepare_dyn_path(stream_id, encoder_stream_out.is_some());
-        if static_only_path {
-            let fs_start = field_section_out.len();
-            let w = Self::write_maybe_framed(framed, push_meta, field_section_out, |sink| self.encode_static_only_core(headers, sink, None).map(|(w, _, _)| w))?;
-            if need_cap
-                && let Some(enc_out) = encoder_stream_out
-                && let Err(e) = self.ensure_capacity_announced(enc_out)
-            {
-                field_section_out.truncate(fs_start);
-                return Err(e);
-            }
-            return Ok(w);
-        }
+        ret_if!(static_only_path, self.finish_static_only_with_cap(framed, push_meta, need_cap, field_section_out, encoder_stream_out, |this, sink| this.encode_static_only_core(headers, sink, None).map(|(w, _, _)| w)));
         if can_insert {
             self.flush_inline_refs();
         }
@@ -2354,11 +2373,8 @@ impl QpackEncoder {
                 let enc_ric = encode_required_insert_count(ric, self.peer_max_table_capacity);
                 bail_if!(enc_ric == 0, H3Error::QpackEncoderStreamError);
                 let _ = encode_prefixed_int_into(enc_ric, 8, 0x00, &mut ps);
-                if base >= ric {
-                    let _ = encode_prefixed_int_into(base - ric, 7, 0x00, &mut ps);
-                } else {
-                    let _ = encode_prefixed_int_into(ric - base - 1, 7, 0x80, &mut ps);
-                }
+                let (delta, pfx_bit) = if base >= ric { (base - ric, 0x00) } else { (ric - base - 1, 0x80) };
+                let _ = encode_prefixed_int_into(delta, 7, pfx_bit, &mut ps);
             }
             ps.len()
         };
@@ -2423,15 +2439,11 @@ impl QpackEncoder {
                 for m in stack_muts.iter().copied().chain(heap_muts) {
                     match m {
                         DynMut::None => {}
-                        DynMut::Dup(rel) => {
-                            let _ = self.dynamic.insert_from_self_inner::<true>(rel, None);
-                        }
-                        DynMut::Insert(n, v, ph, nh) => {
-                            let _ = self.dynamic.insert_unvalidated_hashed_pair(n, v, ph, nh);
-                        }
+                        DynMut::Dup(rel) => _ = self.dynamic.insert_from_self_inner::<true>(rel, None),
+                        DynMut::Insert(n, v, ph, nh) => _ = self.dynamic.insert_unvalidated_hashed_pair(n, v, ph, nh),
                         DynMut::InsertArena(off, len, v, ph, nh) => {
                             if let Some(n) = name_arena.get(off..off + len) {
-                                let _ = self.dynamic.insert_unvalidated_hashed_pair(n, v, ph, nh);
+                                _ = self.dynamic.insert_unvalidated_hashed_pair(n, v, ph, nh);
                             }
                         }
                     }
