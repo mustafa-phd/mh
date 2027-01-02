@@ -161,6 +161,15 @@ from Rattle.header_compression_contracts.specs use
 from RattleGenerated.Prelude use Some, drop, length, ℕ, ◌*◌, ◌+◌, ◌-◌, ◌<◌, ◌≡◌, ◌≤◌
 from native.List use get_elem?
 
+from Rattle.header_compression_contracts.crate.given use
+    w125f_hpack_prefixed_int_encode_into-given,
+    w125f_hpack_prefixed_int_decode_stream-given,
+    w125f_hpack_literal_field_encode_into-given,
+    w125f_qpack_field_section_prefix_encode_into-given,
+    w125f_qpack_encoder_stream_insert_into-given,
+    w125f_qpack_decoder_stream_ack_into-given,
+    w125f_huffman_pad_and_pack_into-given
+
 abbrev pub count_prefixed_int_continuations {𝓁} : count_prefixed_int_continuations-given {𝓁, _}
 count_prefixed_int_continuations = record {
   loop-i = λ now.
@@ -1574,4 +1583,56 @@ abbrev pub hc_f9_qpack_static_lookup_dyn_sim_state_fsm_loop {𝓁} : hc_f9_qpack
 hc_f9_qpack_static_lookup_dyn_sim_state_fsm_loop = record {
   loop-i = λ now. (now.n ≡ length now.ops.now) × (now.i ≤ now.n) × (now.bytes ≤ now.max_bytes) × (now.entries ≤ now.max_entries) × (now.limit_bytes ≤ now.max_bytes) × (now.bytes ≤ now.limit_bytes);
   loop-i-measure = λ now. length now.ops - now.i;
+}
+
+abbrev pub w125f_hpack_prefixed_int_encode_into {𝓁} : w125f_hpack_prefixed_int_encode_into-given {𝓁, _}
+w125f_hpack_prefixed_int_encode_into = record {
+  w125f_hp_enc = λ now. (now.steps ≤ 10) × (now.pos ≤ length now.out.old);
+  w125f_hp_enc-measure = λ now. 10 - now.steps;
+}
+
+abbrev pub w125f_hpack_prefixed_int_decode_stream {𝓁} : w125f_hpack_prefixed_int_decode_stream-given {𝓁, _}
+w125f_hpack_prefixed_int_decode_stream = record {
+  w125f_hp_dec_lp = λ now. (now.ip ≤ length now.wire.now) × (now.pos ≤ length now.out.old);
+  w125f_hp_dec_lp-measure = λ now. length now.wire - now.ip;
+  w125f_hp_dec_cont = λ now. (now.ip ≤ length now.wire.now);
+  w125f_hp_dec_cont-measure = λ now. length now.wire - now.ip;
+}
+
+abbrev pub w125f_hpack_literal_field_encode_into {𝓁} : w125f_hpack_literal_field_encode_into-given {𝓁, _}
+w125f_hpack_literal_field_encode_into = record {
+  w125f_hpl_nm = λ now. (now.ni ≤ length now.name.now) × (now.pos ≤ length now.out.old);
+  w125f_hpl_nm-measure = λ now. length now.name - now.ni;
+  w125f_hpl_vl = λ now. (now.vi ≤ length now.value.now) × (now.pos ≤ length now.out.old);
+  w125f_hpl_vl-measure = λ now. length now.value - now.vi;
+}
+
+abbrev pub w125f_qpack_field_section_prefix_encode_into {𝓁} : w125f_qpack_field_section_prefix_encode_into-given {𝓁, _}
+w125f_qpack_field_section_prefix_encode_into = record {
+  w125f_qp_ric = λ now. (now.st ≤ 9) × (now.pos ≤ length now.out.old);
+  w125f_qp_ric-measure = λ now. 9 - now.st;
+  w125f_qp_db = λ now. (now.ds ≤ 9) × (now.pos ≤ length now.out.old);
+  w125f_qp_db-measure = λ now. 9 - now.ds;
+}
+
+abbrev pub w125f_qpack_encoder_stream_insert_into {𝓁} : w125f_qpack_encoder_stream_insert_into-given {𝓁, _}
+w125f_qpack_encoder_stream_insert_into = record {
+  w125f_qins_nm = λ now. (now.i ≤ length now.name.now) × (now.pos ≤ length now.out.old);
+  w125f_qins_nm-measure = λ now. length now.name - now.i;
+  w125f_qins_vl = λ now. (now.j ≤ length now.value.now) × (now.pos ≤ length now.out.old);
+  w125f_qins_vl-measure = λ now. length now.value - now.j;
+}
+
+abbrev pub w125f_qpack_decoder_stream_ack_into {𝓁} : w125f_qpack_decoder_stream_ack_into-given {𝓁, _}
+w125f_qpack_decoder_stream_ack_into = record {
+  w125f_qdec_lp = λ now. (now.k ≤ 9) × (now.pos ≤ length now.out.old);
+  w125f_qdec_lp-measure = λ now. 9 - now.k;
+}
+
+abbrev pub w125f_huffman_pad_and_pack_into {𝓁} : w125f_huffman_pad_and_pack_into-given {𝓁, _}
+w125f_huffman_pad_and_pack_into = record {
+  w125f_hf_sym = λ now. (now.i ≤ length now.codes.now) × (now.pos ≤ length now.out.old);
+  w125f_hf_sym-measure = λ now. length now.codes - now.i;
+  w125f_hf_fl = λ now. now.pos ≤ length now.out.old;
+  w125f_hf_fl-measure = λ now. now.bits;
 }

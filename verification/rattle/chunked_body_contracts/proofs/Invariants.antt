@@ -113,6 +113,13 @@ from Rattle.chunked_body_contracts.crate.given use
     w12_chk_chunk_zero_terminator_verify_exec-given,
     w12_chk_chunk_frame_complete_encode_into_slice-given
 
+from Rattle.chunked_body_contracts.crate.given use
+    w125f_chunked_frame_encode_into-given,
+    w125f_chunked_final_with_trailers_encode_into-given,
+    w125f_chunked_stream_decode_into-given,
+    w125f_chunked_ext_strip_copy_into-given,
+    w125f_fixed_body_slice_transfer_into-given
+
 abbrev pub parse_chunk_size_slice {𝓁} : parse_chunk_size_slice-given {𝓁, _}
 parse_chunk_size_slice = record {
   loop-i = λ now.
@@ -1063,4 +1070,48 @@ abbrev pub w12f_chk_trailer_fold_lowercase_into_slice {𝓁} : w12f_chk_trailer_
 w12f_chk_trailer_fold_lowercase_into_slice = record {
   w12f_chk_tl = λ now. (now.i ≤ now.n) × (now.w ≤ now.olen) × (now.ups ≤ 65535);
   w12f_chk_tl-measure = λ now. now.n - now.i;
+}
+
+abbrev pub w125f_chunked_frame_encode_into {𝓁} : w125f_chunked_frame_encode_into-given {𝓁, _}
+w125f_chunked_frame_encode_into = record {
+  w125f_ce_hex = λ now. now.hn ≤ 16;
+  w125f_ce_hex-measure = λ now. 16 - now.hn;
+  w125f_ce_hw = λ now. (now.k ≤ 16) × (now.pos ≤ length now.out.old);
+  w125f_ce_hw-measure = λ now. now.k;
+  w125f_ce_cp = λ now. (now.i ≤ length now.chunk.now) × (now.pos ≤ length now.out.old);
+  w125f_ce_cp-measure = λ now. length now.chunk - now.i;
+}
+
+abbrev pub w125f_chunked_final_with_trailers_encode_into {𝓁} : w125f_chunked_final_with_trailers_encode_into-given {𝓁, _}
+w125f_chunked_final_with_trailers_encode_into = record {
+  w125f_cf_nm = λ now. (now.ni ≤ length now.trailer_name.now) × (now.pos ≤ length now.out.old);
+  w125f_cf_nm-measure = λ now. length now.trailer_name - now.ni;
+  w125f_cf_vl = λ now. (now.vi ≤ length now.trailer_val.now) × (now.pos ≤ length now.out.old);
+  w125f_cf_vl-measure = λ now. length now.trailer_val - now.vi;
+}
+
+abbrev pub w125f_chunked_stream_decode_into {𝓁} : w125f_chunked_stream_decode_into-given {𝓁, _}
+w125f_chunked_stream_decode_into = record {
+  w125f_cd_lp = λ now. (now.ip ≤ length now.wire.now) × (now.pos ≤ now.limit_bytes) × (now.pos ≤ length now.out.old);
+  w125f_cd_lp-measure = λ now. length now.wire - now.ip;
+  w125f_cd_hex = λ now. (now.ip ≤ length now.wire.now) × (now.digs ≤ 8);
+  w125f_cd_hex-measure = λ now. length now.wire - now.ip;
+  w125f_cd_ext = λ now. now.ip ≤ length now.wire.now;
+  w125f_cd_ext-measure = λ now. length now.wire - now.ip;
+  w125f_cd_cp = λ now. (now.k ≤ now.sz) × (now.pos ≤ now.limit_bytes) × (now.pos ≤ length now.out.old);
+  w125f_cd_cp-measure = λ now. now.sz - now.k;
+}
+
+abbrev pub w125f_chunked_ext_strip_copy_into {𝓁} : w125f_chunked_ext_strip_copy_into-given {𝓁, _}
+w125f_chunked_ext_strip_copy_into = record {
+  w125f_ces_hex = λ now. (now.i ≤ length now.line.now) × (now.pos ≤ length now.out.old);
+  w125f_ces_hex-measure = λ now. length now.line - now.i;
+  w125f_ces_skip = λ now. now.i ≤ length now.line.now;
+  w125f_ces_skip-measure = λ now. length now.line - now.i;
+}
+
+abbrev pub w125f_fixed_body_slice_transfer_into {𝓁} : w125f_fixed_body_slice_transfer_into-given {𝓁, _}
+w125f_fixed_body_slice_transfer_into = record {
+  w125f_fxt_cp = λ now. (now.i ≤ now.to_copy) × (now.cap ≤ now.limit_bytes);
+  w125f_fxt_cp-measure = λ now. now.to_copy - now.i;
 }

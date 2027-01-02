@@ -590,3 +590,25 @@ mp_f9_smp_bytes_spec used cap = leb used cap
 
 abbrev pub mp_f9_smp_parts_spec : ℕ → ℕ → Bool
 mp_f9_smp_parts_spec cnt cap = leb cnt cap
+
+-- Wave 125-F: Multipart, Content-Disposition, and form-urlencoded &mut [u8] specs
+abbrev pub w125f_mp_delim_spec : ℕ → ℕ → Bool
+w125f_mp_delim_spec written cap = leb 5 written && leb written cap
+
+abbrev pub w125f_mp_part_spec : ℕ → ℕ → Bool
+w125f_mp_part_spec written cap = leb 46 written && leb written cap
+
+abbrev pub w125f_form_enc_spec : ℕ → ℕ → Bool
+w125f_form_enc_spec written cap = leb written cap
+
+abbrev pub w125f_form_dec_spec : ℕ → ℕ → Bool
+w125f_form_dec_spec written cap = leb written cap
+
+abbrev pub w125f_cd_qesc_spec : ℕ → ℕ → Bool
+w125f_cd_qesc_spec written cap = leb 2 written && leb written cap
+
+abbrev pub w125f_mp_sec_hdr_spec : ℕ → ℕ → Bool
+w125f_mp_sec_hdr_spec written cap = leb 1 written && leb written cap
+
+abbrev pub w125f_mp_pre_spec : ℕ → ℕ → Bool
+w125f_mp_pre_spec written cap = leb written cap

@@ -7367,3 +7367,280 @@ pub mod w12_mut_slice_kernels {
         (1u64 << 32) | ((ups & 65535) << 16) | ((w as u64) & 65535)
     }
 }
+
+/// Wave 125-F: RFC 9112 §7.1 HTTP/1.1 chunked transfer-coding & fixed-body `&mut [u8]`
+/// wire-codec kernels.
+pub mod w125f_wire_kernels {
+    /// Models RFC 9112 §7.1 chunked frame encoder (`<hex-len>\r\n<data>\r\n`) into `&mut [u8]`
+    /// (`marbhttp-body/src/body.rs::BodyFrame`).
+    #[total]
+    pub fn w125f_chunked_frame_encode_into(chunk: &[u8], out: &mut [u8]) -> Option<usize>
+        ensures { (w : ℕ) → result ≡ Some w → specs.w125f_chk_enc_spec w (length out.old) ≡ true }
+    {
+        let n = chunk.len();
+        let cap = out.len();
+        if n == 0 || cap < 6 {
+            return None;
+        }
+        let hex = b"0123456789abcdef";
+        let mut hbuf = [0u8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
+        let mut v = n;
+        let mut hn: usize = 0;
+        'w125f_ce_hex: while v > 0 && hn < 16 {
+            hbuf[hn] = hex[v & 0x0F];
+            v >>= 4;
+            hn += 1;
+        }
+        if cap < 4 || hn > cap - 4 || n > cap - 4 - hn {
+            return None;
+        }
+        let mut pos: usize = 0;
+        let mut k: usize = hn;
+        'w125f_ce_hw: while k > 0 {
+            k -= 1;
+            if pos >= cap {
+                return None;
+            }
+            out[pos] = hbuf[k];
+            pos += 1;
+        }
+        if cap - pos < 2 {
+            return None;
+        }
+        out[pos] = b'\r';
+        out[pos + 1] = b'\n';
+        pos += 2;
+        let mut i: usize = 0;
+        'w125f_ce_cp: while i < n {
+            if pos >= cap {
+                return None;
+            }
+            out[pos] = chunk[i];
+            pos += 1;
+            i += 1;
+        }
+        if cap - pos < 2 {
+            return None;
+        }
+        out[pos] = b'\r';
+        out[pos + 1] = b'\n';
+        pos += 2;
+        Some(pos)
+    }
+
+    /// Models RFC 9112 §7.1 terminal chunk `0\r\n` + trailer section + `\r\n` encoder
+    /// into `&mut [u8]` (`marbhttp-body/src/body.rs::trailers`).
+    #[total]
+    pub fn w125f_chunked_final_with_trailers_encode_into(
+        trailer_name: &[u8],
+        trailer_val: &[u8],
+        out: &mut [u8],
+    ) -> Option<usize>
+        ensures { (w : ℕ) → result ≡ Some w → specs.w125f_chk_fin_spec w (length out.old) ≡ true }
+    {
+        let nlen = trailer_name.len();
+        let vlen = trailer_val.len();
+        let cap = out.len();
+        if cap < 5 {
+            return None;
+        }
+        out[0] = b'0';
+        out[1] = b'\r';
+        out[2] = b'\n';
+        let mut pos: usize = 3;
+        if nlen > 0 {
+            if cap - pos < 6 || nlen > cap - pos - 6 || vlen > cap - pos - 6 - nlen {
+                return None;
+            }
+            let mut ni: usize = 0;
+            'w125f_cf_nm: while ni < nlen {
+                let b = trailer_name[ni];
+                if b <= 0x20 || b >= 0x7F || b == b':' || pos >= cap {
+                    return None;
+                }
+                out[pos] = b;
+                pos += 1;
+                ni += 1;
+            }
+            if cap - pos < 2 {
+                return None;
+            }
+            out[pos] = b':';
+            out[pos + 1] = b' ';
+            pos += 2;
+            let mut vi: usize = 0;
+            'w125f_cf_vl: while vi < vlen {
+                let b = trailer_val[vi];
+                if b == b'\r' || b == b'\n' || b == 0 || pos >= cap {
+                    return None;
+                }
+                out[pos] = b;
+                pos += 1;
+                vi += 1;
+            }
+            if cap - pos < 2 {
+                return None;
+            }
+            out[pos] = b'\r';
+            out[pos + 1] = b'\n';
+            pos += 2;
+        }
+        if cap - pos < 2 {
+            return None;
+        }
+        out[pos] = b'\r';
+        out[pos + 1] = b'\n';
+        pos += 2;
+        Some(pos)
+    }
+
+    /// Models RFC 9112 §7.1 multi-chunk stream decoder (hex chunk-size + chunk-ext skip +
+    /// CRLF + payload copy + final `0\r\n\r\n`) into `&mut [u8]`
+    /// (`marbhttp-body/src/body.rs::next_frame`).
+    #[total]
+    pub fn w125f_chunked_stream_decode_into(
+        wire: &[u8],
+        limit_bytes: usize,
+        out: &mut [u8],
+    ) -> Option<usize>
+        ensures { (w : ℕ) → result ≡ Some w → specs.w125f_chk_dec_spec w (length out.old) ≡ true }
+    {
+        let n = wire.len();
+        let cap = if out.len() < limit_bytes { out.len() } else { limit_bytes };
+        let mut ip: usize = 0;
+        let mut pos: usize = 0;
+        let mut done = false;
+        'w125f_cd_lp: while ip < n && !done {
+            let mut sz: usize = 0;
+            let mut digs: usize = 0;
+            'w125f_cd_hex: while ip < n {
+                let b = wire[ip];
+                let d: usize = if b >= b'0' && b <= b'9' {
+                    (b - b'0') as usize
+                } else if b >= b'a' && b <= b'f' {
+                    (b - b'a' + 10) as usize
+                } else if b >= b'A' && b <= b'F' {
+                    (b - b'A' + 10) as usize
+                } else {
+                    break;
+                };
+                if digs >= 8 {
+                    return None;
+                }
+                sz = (sz << 4) | d;
+                digs += 1;
+                ip += 1;
+            }
+            if digs == 0 {
+                return None;
+            }
+            'w125f_cd_ext: while ip < n && wire[ip] != b'\r' {
+                if wire[ip] == b'\n' {
+                    return None;
+                }
+                ip += 1;
+            }
+            if n - ip < 2 || wire[ip] != b'\r' || wire[ip + 1] != b'\n' {
+                return None;
+            }
+            ip += 2;
+            if sz == 0 {
+                if n - ip < 2 || wire[ip] != b'\r' || wire[ip + 1] != b'\n' {
+                    return None;
+                }
+                done = true;
+            } else {
+                if sz > n - ip || sz > cap - pos {
+                    return None;
+                }
+                let mut k: usize = 0;
+                'w125f_cd_cp: while k < sz {
+                    if pos >= cap || ip >= n {
+                        return None;
+                    }
+                    out[pos] = wire[ip];
+                    pos += 1;
+                    ip += 1;
+                    k += 1;
+                }
+                if n - ip < 2 || wire[ip] != b'\r' || wire[ip + 1] != b'\n' {
+                    return None;
+                }
+                ip += 2;
+            }
+        }
+        if !done {
+            return None;
+        }
+        Some(pos)
+    }
+
+    /// Models RFC 9112 §7.1.1 chunk-size line sanitizer stripping `;ext=val` while preserving
+    /// canonical hex size + CRLF into `&mut [u8]` (`marbhttp-body/src/body.rs::data`).
+    #[total]
+    pub fn w125f_chunked_ext_strip_copy_into(line: &[u8], out: &mut [u8]) -> Option<usize>
+        ensures { (w : ℕ) → result ≡ Some w → specs.w125f_chk_ext_spec w (length out.old) ≡ true }
+    {
+        let n = line.len();
+        let cap = out.len();
+        if n < 3 || cap < 3 {
+            return None;
+        }
+        let mut i: usize = 0;
+        let mut pos: usize = 0;
+        'w125f_ces_hex: while i < n {
+            let b = line[i];
+            let is_hex = (b >= b'0' && b <= b'9') || (b >= b'a' && b <= b'f') || (b >= b'A' && b <= b'F');
+            if !is_hex {
+                break;
+            }
+            if pos >= cap {
+                return None;
+            }
+            out[pos] = if b >= b'A' && b <= b'F' { b + 32 } else { b };
+            pos += 1;
+            i += 1;
+        }
+        if pos == 0 {
+            return None;
+        }
+        if i < n && line[i] == b';' {
+            'w125f_ces_skip: while i < n && line[i] != b'\r' {
+                if line[i] == b'\n' || line[i] == 0 {
+                    return None;
+                }
+                i += 1;
+            }
+        }
+        if n - i != 2 || line[i] != b'\r' || line[i + 1] != b'\n' || cap - pos < 2 {
+            return None;
+        }
+        out[pos] = b'\r';
+        out[pos + 1] = b'\n';
+        pos += 2;
+        Some(pos)
+    }
+
+    /// Models Content-Length bounded streaming body slice transfer with explicit `limit_bytes`
+    /// into `&mut [u8]` (`marbhttp-body/src/body.rs::is_data`).
+    #[total]
+    pub fn w125f_fixed_body_slice_transfer_into(
+        src: &[u8],
+        remaining: usize,
+        limit_bytes: usize,
+        out: &mut [u8],
+    ) -> Option<(usize, usize)>
+        ensures { (w rem : ℕ) → result ≡ Some (w, rem) → specs.w125f_fixed_xfer_spec w (length out.old) ≡ true }
+    {
+        let n = src.len();
+        let cap = if out.len() < limit_bytes { out.len() } else { limit_bytes };
+        let take_n = if n < remaining { n } else { remaining };
+        let to_copy = if take_n < cap { take_n } else { cap };
+        let mut i: usize = 0;
+        'w125f_fxt_cp: while i < to_copy {
+            out[i] = src[i];
+            i += 1;
+        }
+        Some((to_copy, remaining - to_copy))
+    }
+}

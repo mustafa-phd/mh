@@ -4694,3 +4694,263 @@ pub mod w12_mut_slice_kernels {
         ((non_empty & 65535) << 32) | (((w as u64) & 65535) << 16) | ((rem as u64) & 65535)
     }
 }
+
+/// Wave 125-F: WHATWG SSE, RFC 7464 JSON-Seq/NDJSON, RFC 9530 Content-Digest, constant-time
+/// digest verify, and monotonic timeout trace `&mut [u8]` wire-codec kernels.
+pub mod w125f_wire_kernels {
+    /// Models WHATWG Server-Sent Events (`event: <ty>\ndata: <payload>\n\n`) serializer
+    /// rejecting CR/LF/NUL in event type into `&mut [u8]`
+    /// (`marbhttp-body/src/sse.rs::SseDecoder`, `marbhttp-body/src/sse.rs::has_cr_lf_or_nul`).
+    #[total]
+    pub fn w125f_sse_event_encode_into(
+        event_type: &[u8],
+        data: &[u8],
+        out: &mut [u8],
+    ) -> Option<usize>
+        ensures { (w : ℕ) → result ≡ Some w → specs.w125f_sse_enc_spec w (length out.old) ≡ true }
+    {
+        let tlen = event_type.len();
+        let dlen = data.len();
+        let cap = out.len();
+        if cap < 8 {
+            return None;
+        }
+        let mut pos: usize = 0;
+        if tlen > 0 {
+            if cap < 8 || tlen > cap - 8 {
+                return None;
+            }
+            let epfx = b"event: ";
+            let mut ei: usize = 0;
+            'w125f_sse_ep: while ei < 7 {
+                if pos >= cap {
+                    return None;
+                }
+                out[pos] = epfx[ei];
+                pos += 1;
+                ei += 1;
+            }
+            let mut ti: usize = 0;
+            'w125f_sse_ty: while ti < tlen {
+                let b = event_type[ti];
+                if b == b'\r' || b == b'\n' || b == 0 || pos >= cap {
+                    return None;
+                }
+                out[pos] = b;
+                pos += 1;
+                ti += 1;
+            }
+            if pos >= cap {
+                return None;
+            }
+            out[pos] = b'\n';
+            pos += 1;
+        }
+        if cap - pos < 8 || dlen > cap - pos - 8 {
+            return None;
+        }
+        let dpfx = b"data: ";
+        let mut dpi: usize = 0;
+        'w125f_sse_dp: while dpi < 6 {
+            if pos >= cap {
+                return None;
+            }
+            out[pos] = dpfx[dpi];
+            pos += 1;
+            dpi += 1;
+        }
+        let mut di: usize = 0;
+        'w125f_sse_dt: while di < dlen {
+            let b = data[di];
+            if b == b'\r' || b == b'\n' || b == 0 || pos >= cap {
+                return None;
+            }
+            out[pos] = b;
+            pos += 1;
+            di += 1;
+        }
+        if cap - pos < 2 {
+            return None;
+        }
+        out[pos] = b'\n';
+        out[pos + 1] = b'\n';
+        pos += 2;
+        Some(pos)
+    }
+
+    /// Models RFC 7464 JSON Text Sequences (`\x1E` RS + JSON + `\n`) and NDJSON line framer
+    /// into `&mut [u8]` (`marbhttp-body/src/ndjson.rs::NdjsonFormat`, `marbhttp-body/src/ndjson.rs::RS`).
+    #[total]
+    pub fn w125f_ndjson_record_frame_encode_into(
+        record: &[u8],
+        use_json_seq: bool,
+        out: &mut [u8],
+    ) -> Option<usize>
+        ensures { (w : ℕ) → result ≡ Some w → specs.w125f_ndjson_spec w (length out.old) ≡ true }
+    {
+        let rlen = record.len();
+        let cap = out.len();
+        let extra: usize = if use_json_seq { 2 } else { 1 };
+        if rlen == 0 || cap < extra || rlen > cap - extra {
+            return None;
+        }
+        let mut pos: usize = 0;
+        if use_json_seq {
+            out[0] = 0x1E;
+            pos = 1;
+        }
+        let mut i: usize = 0;
+        'w125f_ndj_cp: while i < rlen {
+            let b = record[i];
+            if b == b'\n' || b == 0x1E || pos >= cap {
+                return None;
+            }
+            out[pos] = b;
+            pos += 1;
+            i += 1;
+        }
+        if pos >= cap {
+            return None;
+        }
+        out[pos] = b'\n';
+        pos += 1;
+        Some(pos)
+    }
+
+    /// Models RFC 9530 `Content-Digest: sha-256=:<b64>:` / `sha-512=:<b64>:` structured-field
+    /// encoder into `&mut [u8]` (`marbhttp-body/src/digest.rs::DigestAlgorithm`,
+    /// `marbhttp-body/src/digest.rs::as_sfv_key`).
+    #[total]
+    pub fn w125f_content_digest_sfv_encode_into(
+        is_sha512: bool,
+        b64_digest: &[u8],
+        out: &mut [u8],
+    ) -> Option<usize>
+        ensures { (w : ℕ) → result ≡ Some w → specs.w125f_cdig_sfv_spec w (length out.old) ≡ true }
+    {
+        let dlen = b64_digest.len();
+        let cap = out.len();
+        let expected_len: usize = if is_sha512 { 88 } else { 44 };
+        if dlen != expected_len || cap < 10 || dlen > cap - 10 {
+            return None;
+        }
+        let key = if is_sha512 { b"sha-512=:" } else { b"sha-256=:" };
+        let mut pos: usize = 0;
+        let mut ki: usize = 0;
+        'w125f_cdg_key: while ki < 9 {
+            if pos >= cap {
+                return None;
+            }
+            out[pos] = key[ki];
+            pos += 1;
+            ki += 1;
+        }
+        let mut di: usize = 0;
+        'w125f_cdg_val: while di < dlen {
+            let b = b64_digest[di];
+            let ok = (b >= b'A' && b <= b'Z')
+                || (b >= b'a' && b <= b'z')
+                || (b >= b'0' && b <= b'9')
+                || b == b'+'
+                || b == b'/'
+                || b == b'=';
+            if !ok || pos >= cap {
+                return None;
+            }
+            out[pos] = b;
+            pos += 1;
+            di += 1;
+        }
+        if pos >= cap {
+            return None;
+        }
+        out[pos] = b':';
+        pos += 1;
+        Some(pos)
+    }
+
+    /// Models constant-time digest verification + verified payload copy into `&mut [u8]`
+    /// (`marbhttp-body-secure/src/digest.rs::constant_time_eq`,
+    /// `marbhttp-body-secure/src/digest.rs::DigestVerifier`).
+    #[total]
+    pub fn w125f_digest_ct_eq_and_copy_into(
+        expected: &[u8],
+        actual: &[u8],
+        payload: &[u8],
+        out: &mut [u8],
+    ) -> Option<usize>
+        ensures { (w : ℕ) → result ≡ Some w → specs.w125f_dig_ct_spec w (length out.old) ≡ true }
+    {
+        let elen = expected.len();
+        let plen = payload.len();
+        let cap = out.len();
+        if elen == 0 || elen != actual.len() || plen > cap {
+            return None;
+        }
+        let mut acc: u8 = 0;
+        let mut i: usize = 0;
+        'w125f_dct_cmp: while i < elen {
+            acc |= expected[i] ^ actual[i];
+            i += 1;
+        }
+        if acc != 0 {
+            return None;
+        }
+        let mut pos: usize = 0;
+        let mut j: usize = 0;
+        'w125f_dct_cp: while j < plen {
+            if pos >= cap {
+                return None;
+            }
+            out[pos] = payload[j];
+            pos += 1;
+            j += 1;
+        }
+        Some(pos)
+    }
+
+    /// Models monotonic deadline budget trace recorder writing `(elapsed_ns, remaining_ns)`
+    /// 16-byte LE records into `&mut [u8]` (`marbhttp-body-secure/src/timeout.rs::sub_ts`,
+    /// `marbhttp-body-secure/src/timeout.rs::exceeds_duration`).
+    #[total]
+    pub fn w125f_timeout_budget_trace_encode_into(
+        start_ns: u64,
+        budget_ns: u64,
+        sample_ns: &[u64],
+        out: &mut [u8],
+    ) -> Option<usize>
+        ensures { (w : ℕ) → result ≡ Some w → specs.w125f_to_trace_spec w (length out.old) ≡ true }
+    {
+        let n = sample_ns.len();
+        let cap = out.len();
+        let mut pos: usize = 0;
+        let mut i: usize = 0;
+        'w125f_tot_lp: while i < n {
+            let now_ns = sample_ns[i];
+            if now_ns < start_ns {
+                return None;
+            }
+            let elapsed = now_ns - start_ns;
+            if elapsed > budget_ns {
+                return None;
+            }
+            let rem = budget_ns - elapsed;
+            if cap - pos < 16 {
+                return None;
+            }
+            let mut b: usize = 0;
+            'w125f_tot_wr: while b < 8 {
+                if cap - pos < 2 {
+                    return None;
+                }
+                let sh = b * 8;
+                out[pos] = ((elapsed >> sh) & 0xFF) as u8;
+                out[pos + 1] = ((rem >> sh) & 0xFF) as u8;
+                pos += 2;
+                b += 1;
+            }
+            i += 1;
+        }
+        Some(pos)
+    }
+}

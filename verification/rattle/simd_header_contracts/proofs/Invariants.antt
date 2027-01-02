@@ -91,6 +91,12 @@ from Rattle.simd_header_contracts.crate.given use
     w12_simd_header_name_eq_ci_stride8_exec-given,
     w12_simd_batch_zero_copy_value_scrub_into_slice-given
 
+from Rattle.simd_header_contracts.crate.given use
+    w125f_swar_crlf_mask_scan_into-given,
+    w125f_swar_ascii_lower_blocks_into-given,
+    w125f_swar_tchar_classify_mask_into-given,
+    w125f_swar_vchar_ows_filter_into-given
+
 abbrev pub find_colon_or_eol {𝓁} : find_colon_or_eol-given {𝓁, _}
 find_colon_or_eol = record {
   loop-i = λ now.
@@ -708,4 +714,40 @@ abbrev pub w12f_simd_token_prefix_copy_until_delim_into_slice {𝓁} : w12f_simd
 w12f_simd_token_prefix_copy_until_delim_into_slice = record {
   w12f_si_tp = λ now. (now.i ≤ now.cap) × (now.w ≤ now.cap);
   w12f_si_tp-measure = λ now. now.cap - now.i;
+}
+
+abbrev pub w125f_swar_crlf_mask_scan_into {𝓁} : w125f_swar_crlf_mask_scan_into-given {𝓁, _}
+w125f_swar_crlf_mask_scan_into = record {
+  w125f_scrlf_blk = λ now. (now.i ≤ length now.buf.now) × (now.pos ≤ length now.out.old);
+  w125f_scrlf_blk-measure = λ now. length now.buf - now.i;
+  w125f_scrlf_ln = λ now. (now.lane ≤ 8) × (now.pos ≤ length now.out.old);
+  w125f_scrlf_ln-measure = λ now. 8 - now.lane;
+  w125f_scrlf_tl = λ now. (now.i ≤ length now.buf.now) × (now.pos ≤ length now.out.old);
+  w125f_scrlf_tl-measure = λ now. length now.buf - now.i;
+}
+
+abbrev pub w125f_swar_ascii_lower_blocks_into {𝓁} : w125f_swar_ascii_lower_blocks_into-given {𝓁, _}
+w125f_swar_ascii_lower_blocks_into = record {
+  w125f_slwr_blk = λ now. now.i ≤ length now.src.now;
+  w125f_slwr_blk-measure = λ now. length now.src - now.i;
+  w125f_slwr_ln = λ now. now.k ≤ 8;
+  w125f_slwr_ln-measure = λ now. 8 - now.k;
+  w125f_slwr_tl = λ now. now.i ≤ length now.src.now;
+  w125f_slwr_tl-measure = λ now. length now.src - now.i;
+}
+
+abbrev pub w125f_swar_tchar_classify_mask_into {𝓁} : w125f_swar_tchar_classify_mask_into-given {𝓁, _}
+w125f_swar_tchar_classify_mask_into = record {
+  w125f_stch_lp = λ now. (now.i ≤ length now.src.now) × (now.pos ≤ length now.out.old);
+  w125f_stch_lp-measure = λ now. length now.src - now.i;
+  w125f_stch_b = λ now. (now.bit ≤ 8) × (now.i ≤ length now.src.now);
+  w125f_stch_b-measure = λ now. 8 - now.bit;
+}
+
+abbrev pub w125f_swar_vchar_ows_filter_into {𝓁} : w125f_swar_vchar_ows_filter_into-given {𝓁, _}
+w125f_swar_vchar_ows_filter_into = record {
+  w125f_svch_blk = λ now. now.i ≤ length now.src.now;
+  w125f_svch_blk-measure = λ now. length now.src - now.i;
+  w125f_svch_tl = λ now. now.i ≤ length now.src.now;
+  w125f_svch_tl-measure = λ now. length now.src - now.i;
 }

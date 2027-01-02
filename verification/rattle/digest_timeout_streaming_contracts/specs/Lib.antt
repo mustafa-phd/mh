@@ -369,3 +369,19 @@ w12e_dts_ndjson_batch_record_offsets_into_slice_spec a0 a1 out = leb out 1844674
 
 abbrev pub w12e_dts_timeout_reset_and_disabled_gate_exec_spec : ℕ → ℕ → ℕ → ℕ → ℕ → Bool
 w12e_dts_timeout_reset_and_disabled_gate_exec_spec a0 a1 a2 a3 out = leb out 18446744073709551615
+
+-- Wave 125-F: SSE, NDJSON/JSON-Seq, Content-Digest SFV, CT-verify, and Timeout Trace specs
+abbrev pub w125f_sse_enc_spec : ℕ → ℕ → Bool
+w125f_sse_enc_spec written cap = leb 8 written && leb written cap
+
+abbrev pub w125f_ndjson_spec : ℕ → ℕ → Bool
+w125f_ndjson_spec written cap = leb 2 written && leb written cap
+
+abbrev pub w125f_cdig_sfv_spec : ℕ → ℕ → Bool
+w125f_cdig_sfv_spec written cap = leb 54 written && leb written cap
+
+abbrev pub w125f_dig_ct_spec : ℕ → ℕ → Bool
+w125f_dig_ct_spec written cap = leb written cap
+
+abbrev pub w125f_to_trace_spec : ℕ → ℕ → Bool
+w125f_to_trace_spec written cap = leb written cap

@@ -79,6 +79,13 @@ from Rattle.anti_smuggling_contracts.crate.given use
     w12_smug_trailer_allowlist_seed_fold_exec-given,
     w12_smug_pseudo_header_order_and_dup_exec-given
 
+from Rattle.anti_smuggling_contracts.crate.given use
+    w125f_cl_te_canonical_filter_into-given,
+    w125f_obs_fold_reject_copy_into-given,
+    w125f_bare_lf_cr_reject_scan_into-given,
+    w125f_header_ows_trim_copy_into-given,
+    w125f_te_token_list_validate_into-given
+
 abbrev pub scan_header_value_no_crlf_nul {𝓁} : scan_header_value_no_crlf_nul-given {𝓁, _}
 scan_header_value_no_crlf_nul = record {
   loop-i = λ now.
@@ -600,4 +607,38 @@ abbrev pub w12f_smug_allowlist_known_bitmask_merge_exec {𝓁} : w12f_smug_allow
 w12f_smug_allowlist_known_bitmask_merge_exec = record {
   w12f_sm_km = λ now. (now.i ≤ now.n) × (now.blocked_bits ≤ 65535);
   w12f_sm_km-measure = λ now. now.n - now.i;
+}
+
+abbrev pub w125f_cl_te_canonical_filter_into {𝓁} : w125f_cl_te_canonical_filter_into-given {𝓁, _}
+w125f_cl_te_canonical_filter_into = record {
+  w125f_clte_lp = λ now. now.i ≤ length now.header_kinds.now;
+  w125f_clte_lp-measure = λ now. length now.header_kinds - now.i;
+}
+
+abbrev pub w125f_obs_fold_reject_copy_into {𝓁} : w125f_obs_fold_reject_copy_into-given {𝓁, _}
+w125f_obs_fold_reject_copy_into = record {
+  w125f_obsf_lp = λ now. (now.i ≤ length now.field_block.now) × (now.pos ≤ length now.out.old);
+  w125f_obsf_lp-measure = λ now. length now.field_block - now.i;
+}
+
+abbrev pub w125f_bare_lf_cr_reject_scan_into {𝓁} : w125f_bare_lf_cr_reject_scan_into-given {𝓁, _}
+w125f_bare_lf_cr_reject_scan_into = record {
+  w125f_bcrlf_lp = λ now. (now.i ≤ length now.raw.now) × (now.pos ≤ now.limit_bytes) × (now.pos ≤ length now.out.old);
+  w125f_bcrlf_lp-measure = λ now. length now.raw - now.i;
+}
+
+abbrev pub w125f_header_ows_trim_copy_into {𝓁} : w125f_header_ows_trim_copy_into-given {𝓁, _}
+w125f_header_ows_trim_copy_into = record {
+  w125f_ows_l = λ now. now.start ≤ length now.raw_val.now;
+  w125f_ows_l-measure = λ now. length now.raw_val - now.start;
+  w125f_ows_r = λ now. now.start ≤ now.end;
+  w125f_ows_r-measure = λ now. now.end - now.start;
+  w125f_ows_cp = λ now. (now.i ≤ now.end) × (now.pos ≤ length now.out.old);
+  w125f_ows_cp-measure = λ now. now.end - now.i;
+}
+
+abbrev pub w125f_te_token_list_validate_into {𝓁} : w125f_te_token_list_validate_into-given {𝓁, _}
+w125f_te_token_list_validate_into = record {
+  w125f_te_lp = λ now. (now.i ≤ length now.tokens.now) × (now.pos ≤ length now.out.old);
+  w125f_te_lp-measure = λ now. length now.tokens - now.i;
 }

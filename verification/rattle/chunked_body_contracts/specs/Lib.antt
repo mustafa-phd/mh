@@ -450,3 +450,19 @@ w12f_chk_chunk_scatter_iovec_plan_exec_spec a0 a1 out = leb out 1844674407370955
 
 abbrev pub w12f_chk_trailer_fold_lowercase_into_slice_spec : ℕ → ℕ → ℕ → Bool
 w12f_chk_trailer_fold_lowercase_into_slice_spec a0 a1 out = leb out 18446744073709551615
+
+-- Wave 125-F: Chunked transfer-coding & fixed-body transfer &mut [u8] specs
+abbrev pub w125f_chk_enc_spec : ℕ → ℕ → Bool
+w125f_chk_enc_spec written cap = leb 6 written && leb written cap
+
+abbrev pub w125f_chk_fin_spec : ℕ → ℕ → Bool
+w125f_chk_fin_spec written cap = leb 5 written && leb written cap
+
+abbrev pub w125f_chk_dec_spec : ℕ → ℕ → Bool
+w125f_chk_dec_spec written cap = leb written cap
+
+abbrev pub w125f_chk_ext_spec : ℕ → ℕ → Bool
+w125f_chk_ext_spec written cap = leb 3 written && leb written cap
+
+abbrev pub w125f_fixed_xfer_spec : ℕ → ℕ → Bool
+w125f_fixed_xfer_spec written cap = leb written cap

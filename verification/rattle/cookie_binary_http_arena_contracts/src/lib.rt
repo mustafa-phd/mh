@@ -4936,3 +4936,343 @@ pub mod w12_mut_slice_kernels {
         Some(29)
     }
 }
+
+/// Wave 125-F: RFC 6265bis Cookie/Set-Cookie, RFC 9292 Binary HTTP, and Arena Slab
+/// `&mut [u8]` wire-codec kernels.
+pub mod w125f_wire_kernels {
+    /// Models RFC 6265bis `Set-Cookie: name=val; Path=...; Secure; HttpOnly` serializer
+    /// into `&mut [u8]` (`marbhttp-header-secure/src/cookie.rs::SetCookie`,
+    /// `marbhttp-header-secure/src/cookie.rs::MAX_COOKIE_LIFETIME_SECS`).
+    #[total]
+    pub fn w125f_set_cookie_encode_into(
+        name: &[u8],
+        value: &[u8],
+        path: &[u8],
+        secure: bool,
+        http_only: bool,
+        out: &mut [u8],
+    ) -> Option<usize>
+        ensures { (w : ℕ) → result ≡ Some w → specs.w125f_set_cookie_spec w (length out.old) ≡ true }
+    {
+        let nlen = name.len();
+        let vlen = value.len();
+        let plen = path.len();
+        let cap = out.len();
+        if nlen == 0 || cap < 2 || nlen > cap - 1 || vlen > cap - 1 - nlen {
+            return None;
+        }
+        let mut pos: usize = 0;
+        let mut ni: usize = 0;
+        'w125f_sc_nm: while ni < nlen {
+            let b = name[ni];
+            if b <= 0x20 || b >= 0x7F || b == b'=' || b == b';' || pos >= cap {
+                return None;
+            }
+            out[pos] = b;
+            pos += 1;
+            ni += 1;
+        }
+        if pos >= cap {
+            return None;
+        }
+        out[pos] = b'=';
+        pos += 1;
+        let mut vi: usize = 0;
+        'w125f_sc_vl: while vi < vlen {
+            let b = value[vi];
+            if b <= 0x20 || b >= 0x7F || b == b';' || b == b'"' || pos >= cap {
+                return None;
+            }
+            out[pos] = b;
+            pos += 1;
+            vi += 1;
+        }
+        if plen > 0 {
+            if cap - pos < 7 || plen > cap - pos - 7 {
+                return None;
+            }
+            out[pos] = b';';
+            out[pos + 1] = b' ';
+            out[pos + 2] = b'P';
+            out[pos + 3] = b'a';
+            out[pos + 4] = b't';
+            out[pos + 5] = b'h';
+            out[pos + 6] = b'=';
+            pos += 7;
+            let mut pi: usize = 0;
+            'w125f_sc_pt: while pi < plen {
+                let b = path[pi];
+                if b < 0x20 || b >= 0x7F || b == b';' || pos >= cap {
+                    return None;
+                }
+                out[pos] = b;
+                pos += 1;
+                pi += 1;
+            }
+        }
+        if secure {
+            if cap - pos < 8 {
+                return None;
+            }
+            let s = b"; Secure";
+            let mut si: usize = 0;
+            'w125f_sc_sec: while si < 8 {
+                if pos >= cap {
+                    return None;
+                }
+                out[pos] = s[si];
+                pos += 1;
+                si += 1;
+            }
+        }
+        if http_only {
+            if cap - pos < 10 {
+                return None;
+            }
+            let h = b"; HttpOnly";
+            let mut hi: usize = 0;
+            'w125f_sc_ho: while hi < 10 {
+                if pos >= cap {
+                    return None;
+                }
+                out[pos] = h[hi];
+                pos += 1;
+                hi += 1;
+            }
+        }
+        Some(pos)
+    }
+
+    /// Models RFC 9292 Binary HTTP Known-Length Request framing indicator (`0x00`) +
+    /// length-prefixed method/scheme/authority/path encoder into `&mut [u8]`
+    /// (`marbhttp-header-secure/src/binary_http.rs::to_verified_http1_into`).
+    #[total]
+    pub fn w125f_bhttp_known_len_req_encode_into(
+        method: &[u8],
+        scheme: &[u8],
+        authority: &[u8],
+        path: &[u8],
+        out: &mut [u8],
+    ) -> Option<usize>
+        ensures { (w : ℕ) → result ≡ Some w → specs.w125f_bhttp_req_spec w (length out.old) ≡ true }
+    {
+        let mlen = method.len();
+        let slen = scheme.len();
+        let alen = authority.len();
+        let plen = path.len();
+        let cap = out.len();
+        if mlen == 0 || mlen > 63 || slen == 0 || slen > 63 || alen > 63 || plen == 0 || plen > 63 {
+            return None;
+        }
+        if cap < 5 || mlen > cap - 5 || slen > cap - 5 - mlen || alen > cap - 5 - mlen - slen || plen > cap - 5 - mlen - slen - alen {
+            return None;
+        }
+        out[0] = 0x00;
+        out[1] = mlen as u8;
+        let mut pos: usize = 2;
+        let mut mi: usize = 0;
+        'w125f_bh_m: while mi < mlen {
+            if pos >= cap {
+                return None;
+            }
+            out[pos] = method[mi];
+            pos += 1;
+            mi += 1;
+        }
+        if pos >= cap {
+            return None;
+        }
+        out[pos] = slen as u8;
+        pos += 1;
+        let mut si: usize = 0;
+        'w125f_bh_s: while si < slen {
+            if pos >= cap {
+                return None;
+            }
+            out[pos] = scheme[si];
+            pos += 1;
+            si += 1;
+        }
+        if pos >= cap {
+            return None;
+        }
+        out[pos] = alen as u8;
+        pos += 1;
+        let mut ai: usize = 0;
+        'w125f_bh_a: while ai < alen {
+            if pos >= cap {
+                return None;
+            }
+            out[pos] = authority[ai];
+            pos += 1;
+            ai += 1;
+        }
+        if pos >= cap {
+            return None;
+        }
+        out[pos] = plen as u8;
+        pos += 1;
+        let mut pi: usize = 0;
+        'w125f_bh_p: while pi < plen {
+            if pos >= cap {
+                return None;
+            }
+            out[pos] = path[pi];
+            pos += 1;
+            pi += 1;
+        }
+        Some(pos)
+    }
+
+    /// Models RFC 9292 Indeterminate-Length Binary HTTP chunk sequence + 0-byte terminator
+    /// encoder into `&mut [u8]` (`marbhttp-header-secure/src/binary_http.rs::write_http1`).
+    #[total]
+    pub fn w125f_bhttp_indeterminate_chunk_encode_into(
+        payload: &[u8],
+        chunk_size: usize,
+        out: &mut [u8],
+    ) -> Option<usize>
+        ensures { (w : ℕ) → result ≡ Some w → specs.w125f_bhttp_ind_spec w (length out.old) ≡ true }
+    {
+        let n = payload.len();
+        let cap = out.len();
+        if chunk_size == 0 || chunk_size > 63 || cap < 2 {
+            return None;
+        }
+        out[0] = 0x02;
+        let mut pos: usize = 1;
+        let mut ip: usize = 0;
+        'w125f_bhi_blk: while ip < n {
+            let rem = n - ip;
+            let clen = if rem > chunk_size { chunk_size } else { rem };
+            if cap - pos < 1 || clen > cap - pos - 1 {
+                return None;
+            }
+            out[pos] = clen as u8;
+            pos += 1;
+            let mut k: usize = 0;
+            'w125f_bhi_cp: while k < clen {
+                if pos >= cap || ip >= n {
+                    return None;
+                }
+                out[pos] = payload[ip];
+                pos += 1;
+                ip += 1;
+                k += 1;
+            }
+        }
+        if pos >= cap {
+            return None;
+        }
+        out[pos] = 0x00;
+        pos += 1;
+        Some(pos)
+    }
+
+    /// Models RFC 6265 `Cookie: k1=v1; k2=v2` header folder with cookie-octet validation
+    /// into `&mut [u8]` (`marbhttp-header-secure/src/cookie.rs::Cookie`).
+    #[total]
+    pub fn w125f_cookie_header_fold_into(
+        pairs_concat: &[u8],
+        pair_lens: &[u8],
+        out: &mut [u8],
+    ) -> Option<usize>
+        ensures { (w : ℕ) → result ≡ Some w → specs.w125f_cookie_fold_spec w (length out.old) ≡ true }
+    {
+        let total = pairs_concat.len();
+        let cnt = pair_lens.len();
+        let cap = out.len();
+        let mut src_pos: usize = 0;
+        let mut pos: usize = 0;
+        let mut idx: usize = 0;
+        'w125f_ckf_lp: while idx < cnt {
+            let plen = pair_lens[idx] as usize;
+            if plen == 0 || plen > total - src_pos {
+                return None;
+            }
+            if idx > 0 {
+                if cap - pos < 2 {
+                    return None;
+                }
+                out[pos] = b';';
+                out[pos + 1] = b' ';
+                pos += 2;
+            }
+            let mut saw_eq = false;
+            let mut k: usize = 0;
+            'w125f_ckf_cp: while k < plen {
+                let b = pairs_concat[src_pos];
+                if b == b'=' {
+                    saw_eq = true;
+                }
+                if b <= 0x20 || b >= 0x7F || b == b';' || pos >= cap || src_pos >= total {
+                    return None;
+                }
+                out[pos] = b;
+                pos += 1;
+                src_pos += 1;
+                k += 1;
+            }
+            if !saw_eq {
+                return None;
+            }
+            idx += 1;
+        }
+        Some(pos)
+    }
+
+    /// Models aligned 4-byte length-prefixed record packing into a bounded `&mut [u8]` arena slab
+    /// (`marbhttp-header-secure/src/cookie.rs::Cookies`).
+    #[total]
+    pub fn w125f_arena_slab_pack_into(
+        records: &[u8],
+        rec_lens: &[u16],
+        limit_bytes: usize,
+        out: &mut [u8],
+    ) -> Option<usize>
+        ensures { (w : ℕ) → result ≡ Some w → specs.w125f_arena_pack_spec w (length out.old) ≡ true }
+    {
+        let total = records.len();
+        let cnt = rec_lens.len();
+        let cap = if out.len() < limit_bytes { out.len() } else { limit_bytes };
+        let mut src_pos: usize = 0;
+        let mut pos: usize = 0;
+        let mut idx: usize = 0;
+        'w125f_arn_lp: while idx < cnt {
+            let rlen = rec_lens[idx] as usize;
+            let pad = (4 - (rlen & 3)) & 3;
+            if rlen > total - src_pos || cap - pos < 4 || rlen > cap - pos - 4 || pad > cap - pos - 4 - rlen {
+                return None;
+            }
+            out[pos] = (rlen & 0xFF) as u8;
+            out[pos + 1] = ((rlen >> 8) & 0xFF) as u8;
+            out[pos + 2] = 0;
+            out[pos + 3] = 0;
+            if cap - pos < 4 {
+                return None;
+            }
+            pos += 4;
+            let mut k: usize = 0;
+            'w125f_arn_cp: while k < rlen {
+                if pos >= cap || src_pos >= total {
+                    return None;
+                }
+                out[pos] = records[src_pos];
+                pos += 1;
+                src_pos += 1;
+                k += 1;
+            }
+            let mut p: usize = 0;
+            'w125f_arn_pad: while p < pad {
+                if pos >= cap {
+                    return None;
+                }
+                out[pos] = 0;
+                pos += 1;
+                p += 1;
+            }
+            idx += 1;
+        }
+        Some(pos)
+    }
+}

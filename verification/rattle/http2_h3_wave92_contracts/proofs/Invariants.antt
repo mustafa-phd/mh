@@ -81,6 +81,12 @@ from Rattle.http2_h3_wave92_contracts.crate.given use
     w12_w92_sched_smallbuf_inline_spill_exec-given,
     w12_w92_h2_h3_ext_connect_parity_audit_exec-given
 
+from Rattle.http2_h3_wave92_contracts.crate.given use
+    w125f_h2_client_preface_and_settings_into-given,
+    w125f_h2_prio_bucket_schedule_into-given,
+    w125f_h2_h3_alpn_wire_encode_into-given,
+    w125f_h2_outbound_flow_split_into-given
+
 abbrev pub effective_goaway_min_id {𝓁} : effective_goaway_min_id-given {𝓁, _}
 effective_goaway_min_id = record {
   loop-i = λ now.
@@ -555,4 +561,32 @@ abbrev pub w12f_w92_h2_h3_read_buf_credit_reclaim_exec {𝓁} : w12f_w92_h2_h3_r
 w12f_w92_h2_h3_read_buf_credit_reclaim_exec = record {
   w12f_w92_rc = λ now. (now.i ≤ now.n) × (now.unacked ≤ 1099511627775) × (now.wu_sent ≤ 65535) × (now.total_acked ≤ 1099511627775);
   w12f_w92_rc-measure = λ now. now.n - now.i;
+}
+
+abbrev pub w125f_h2_client_preface_and_settings_into {𝓁} : w125f_h2_client_preface_and_settings_into-given {𝓁, _}
+w125f_h2_client_preface_and_settings_into = record {
+  w125f_h2pf_cp = λ now. (now.i ≤ 24) × (now.pos ≤ length now.out.old);
+  w125f_h2pf_cp-measure = λ now. 24 - now.i;
+}
+
+abbrev pub w125f_h2_prio_bucket_schedule_into {𝓁} : w125f_h2_prio_bucket_schedule_into-given {𝓁, _}
+w125f_h2_prio_bucket_schedule_into = record {
+  w125f_psch_b = λ now. (now.bkt ≤ 16) × (now.pos ≤ length now.out.old);
+  w125f_psch_b-measure = λ now. 16 - now.bkt;
+  w125f_psch_i = λ now. (now.i ≤ length now.stream_ids.now) × (now.pos ≤ length now.out.old);
+  w125f_psch_i-measure = λ now. length now.stream_ids - now.i;
+}
+
+abbrev pub w125f_h2_h3_alpn_wire_encode_into {𝓁} : w125f_h2_h3_alpn_wire_encode_into-given {𝓁, _}
+w125f_h2_h3_alpn_wire_encode_into = record {
+  w125f_alpn_h1 = λ now. (now.k ≤ 8) × (now.pos ≤ length now.out.old);
+  w125f_alpn_h1-measure = λ now. 8 - now.k;
+}
+
+abbrev pub w125f_h2_outbound_flow_split_into {𝓁} : w125f_h2_outbound_flow_split_into-given {𝓁, _}
+w125f_h2_outbound_flow_split_into = record {
+  w125f_h2fs_lp = λ now. (now.ip ≤ now.limit) × (now.pos ≤ length now.out.old);
+  w125f_h2fs_lp-measure = λ now. now.limit - now.ip;
+  w125f_h2fs_cp = λ now. (now.k ≤ now.flen) × (now.pos ≤ length now.out.old);
+  w125f_h2fs_cp-measure = λ now. now.flen - now.k;
 }

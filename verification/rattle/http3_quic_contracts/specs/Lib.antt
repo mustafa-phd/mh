@@ -748,3 +748,19 @@ w12_wt_max_data_cap_spec written cap = leb 4 written && leb written cap
 
 abbrev pub w12_msq_addr_req_spec : ℕ → ℕ → Bool
 w12_msq_addr_req_spec written cap = leb 2 written && leb written cap
+
+-- Wave 125-F: HTTP/3 SETTINGS/GOAWAY/DATA-HEADERS and QUIC Reset/Initial padding specs
+abbrev pub w125f_h3_set_enc_spec : ℕ → ℕ → Bool
+w125f_h3_set_enc_spec written cap = leb 2 written && leb written cap
+
+abbrev pub w125f_h3_goaway_spec : ℕ → ℕ → Bool
+w125f_h3_goaway_spec written cap = leb 3 written && leb written cap
+
+abbrev pub w125f_h3_dh_enc_spec : ℕ → ℕ → Bool
+w125f_h3_dh_enc_spec written cap = leb 2 written && leb written cap
+
+abbrev pub w125f_qsr_enc_spec : ℕ → ℕ → Bool
+w125f_qsr_enc_spec written cap = leb 21 written && leb written cap
+
+abbrev pub w125f_qinit_pad_spec : ℕ → ℕ → Bool
+w125f_qinit_pad_spec written cap = leb 1200 written && leb written cap

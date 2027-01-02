@@ -411,3 +411,16 @@ w12f_simd_header_line_count_and_max_len_exec_spec a0 out = leb out 1844674407370
 
 abbrev pub w12f_simd_token_prefix_copy_until_delim_into_slice_spec : ℕ → ℕ → ℕ → Bool
 w12f_simd_token_prefix_copy_until_delim_into_slice_spec a0 a1 out = leb out 18446744073709551615
+
+-- Wave 125-F: SWAR/SIMD CRLF scan, lowercase, tchar bitmask, and VCHAR/OWS filter specs
+abbrev pub w125f_swar_crlf_spec : ℕ → ℕ → Bool
+w125f_swar_crlf_spec written cap = leb written cap
+
+abbrev pub w125f_swar_lwr_spec : ℕ → ℕ → Bool
+w125f_swar_lwr_spec written cap = leb written cap
+
+abbrev pub w125f_swar_tchr_spec : ℕ → ℕ → Bool
+w125f_swar_tchr_spec written cap = leb written cap
+
+abbrev pub w125f_swar_vchr_spec : ℕ → ℕ → Bool
+w125f_swar_vchr_spec written cap = leb written cap

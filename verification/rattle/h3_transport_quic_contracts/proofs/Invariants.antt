@@ -156,6 +156,13 @@ from Rattle.h3_transport_quic_contracts.crate.given use
     w12_qlog_json_seq_record_encode_into-given,
     w12_qlog_hot_cold_stats_fold_kernel-given
 
+from Rattle.h3_transport_quic_contracts.crate.given use
+    w125f_quic_long_header_encode_into-given,
+    w125f_quic_conn_close_frame_encode_into-given,
+    w125f_masque_udp_datagram_encode_into-given,
+    w125f_masque_ip_capsule_encode_into-given,
+    w125f_wt_available_protocols_encode_into-given
+
 abbrev pub decode_quic_varint_slice {𝓁} : decode_quic_varint_slice-given {𝓁, _}
 decode_quic_varint_slice = record {
   loop-i = λ now.
@@ -1202,4 +1209,38 @@ w12p_quic_gso_segment_pack_into = record {
   w12p_gso_o-measure = λ now. length now.seg_sizes - now.i;
   w12p_gso_c = λ now. (now.k ≤ now.sz) × (now.rpos ≤ length now.src.now) × (now.wpos ≤ length now.out.old);
   w12p_gso_c-measure = λ now. now.sz - now.k;
+}
+
+abbrev pub w125f_quic_long_header_encode_into {𝓁} : w125f_quic_long_header_encode_into-given {𝓁, _}
+w125f_quic_long_header_encode_into = record {
+  w125f_qlh_dc = λ now. (now.di ≤ length now.dcid.now) × (now.pos ≤ length now.out.old);
+  w125f_qlh_dc-measure = λ now. length now.dcid - now.di;
+  w125f_qlh_sc = λ now. (now.si ≤ length now.scid.now) × (now.pos ≤ length now.out.old);
+  w125f_qlh_sc-measure = λ now. length now.scid - now.si;
+}
+
+abbrev pub w125f_quic_conn_close_frame_encode_into {𝓁} : w125f_quic_conn_close_frame_encode_into-given {𝓁, _}
+w125f_quic_conn_close_frame_encode_into = record {
+  w125f_qcc_rsn = λ now. (now.ri ≤ length now.reason.now) × (now.pos ≤ length now.out.old);
+  w125f_qcc_rsn-measure = λ now. length now.reason - now.ri;
+}
+
+abbrev pub w125f_masque_udp_datagram_encode_into {𝓁} : w125f_masque_udp_datagram_encode_into-given {𝓁, _}
+w125f_masque_udp_datagram_encode_into = record {
+  w125f_mq_cp = λ now. (now.i ≤ length now.udp_payload.now) × (now.pos ≤ length now.out.old);
+  w125f_mq_cp-measure = λ now. length now.udp_payload - now.i;
+}
+
+abbrev pub w125f_masque_ip_capsule_encode_into {𝓁} : w125f_masque_ip_capsule_encode_into-given {𝓁, _}
+w125f_masque_ip_capsule_encode_into = record {
+  w125f_mqc_ip = λ now. (now.i ≤ length now.addr_bytes.now) × (now.pos ≤ length now.out.old);
+  w125f_mqc_ip-measure = λ now. length now.addr_bytes - now.i;
+}
+
+abbrev pub w125f_wt_available_protocols_encode_into {𝓁} : w125f_wt_available_protocols_encode_into-given {𝓁, _}
+w125f_wt_available_protocols_encode_into = record {
+  w125f_wtp_lp = λ now. (now.idx ≤ length now.proto_lens.now) × (now.pos ≤ length now.out.old);
+  w125f_wtp_lp-measure = λ now. length now.proto_lens - now.idx;
+  w125f_wtp_cp = λ now. (now.k ≤ now.plen) × (now.pos ≤ length now.out.old);
+  w125f_wtp_cp-measure = λ now. now.plen - now.k;
 }

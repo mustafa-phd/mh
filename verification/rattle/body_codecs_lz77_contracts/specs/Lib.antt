@@ -574,3 +574,34 @@ w12_gzip_enc_spec written cap = leb 18 written && leb written cap
 
 abbrev pub w12_adler_spec : ℕ → ℕ → Bool
 w12_adler_spec s1 s2 = ltb s1 65521 && ltb s2 65521
+
+-- Wave 125-F: Zstd/Brotli/Deflate/Zlib/GZIP &mut [u8] wire-codec specs
+abbrev pub w125f_zstd_fh_enc_spec : ℕ → ℕ → Bool
+w125f_zstd_fh_enc_spec written cap = leb 5 written && leb written cap
+
+abbrev pub w125f_zstd_fse_pack_spec : ℕ → ℕ → Bool
+w125f_zstd_fse_pack_spec written cap = leb 1 written && leb written cap
+
+abbrev pub w125f_zstd_huff_enc_spec : ℕ → ℕ → Bool
+w125f_zstd_huff_enc_spec written cap = leb 1 written && leb written cap
+
+abbrev pub w125f_zstd_blk_stream_spec : ℕ → ℕ → Bool
+w125f_zstd_blk_stream_spec written cap = leb 3 written && leb written cap
+
+abbrev pub w125f_br_dcb_enc_spec : ℕ → ℕ → Bool
+w125f_br_dcb_enc_spec written cap = leb 36 written && leb written cap
+
+abbrev pub w125f_br_meta_hdr_spec : ℕ → ℕ → Bool
+w125f_br_meta_hdr_spec written cap = leb 2 written && leb written cap
+
+abbrev pub w125f_lz77_expand_spec : ℕ → ℕ → Bool
+w125f_lz77_expand_spec written cap = leb written cap
+
+abbrev pub w125f_zlib_enc_spec : ℕ → ℕ → Bool
+w125f_zlib_enc_spec written cap = leb 11 written && leb written cap
+
+abbrev pub w125f_gzip_extra_spec : ℕ → ℕ → Bool
+w125f_gzip_extra_spec written cap = leb 18 written && leb written cap
+
+abbrev pub w125f_zstd_dict_spec : ℕ → ℕ → Bool
+w125f_zstd_dict_spec written cap = leb 20 written && leb written cap

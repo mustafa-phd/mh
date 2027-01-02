@@ -692,3 +692,22 @@ w12p_cap_demux_spec dgrams n = leb dgrams n
 
 abbrev pub w12p_mut_out_spec : ℕ → ℕ → Bool
 w12p_mut_out_spec written cap = leb written cap
+
+-- Wave 125-F: QUIC varint/header/close, MASQUE, and WebTransport &mut [u8] specs
+abbrev pub w125f_qvi_enc_spec : ℕ → ℕ → Bool
+w125f_qvi_enc_spec written cap = leb 1 written && leb written cap
+
+abbrev pub w125f_qlh_enc_spec : ℕ → ℕ → Bool
+w125f_qlh_enc_spec written cap = leb 7 written && leb written cap
+
+abbrev pub w125f_qcc_enc_spec : ℕ → ℕ → Bool
+w125f_qcc_enc_spec written cap = leb 4 written && leb written cap
+
+abbrev pub w125f_mq_udp_spec : ℕ → ℕ → Bool
+w125f_mq_udp_spec written cap = leb 2 written && leb written cap
+
+abbrev pub w125f_mq_cap_spec : ℕ → ℕ → Bool
+w125f_mq_cap_spec written cap = leb 6 written && leb written cap
+
+abbrev pub w125f_wt_proto_spec : ℕ → ℕ → Bool
+w125f_wt_proto_spec written cap = leb 3 written && leb written cap

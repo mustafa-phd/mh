@@ -6670,3 +6670,399 @@ pub mod mut_decoders {
     }
 }
 pub use mut_decoders::*;
+
+/// Wave 125-F: RFC 2046/7578 Multipart, RFC 6266 Content-Disposition, and WHATWG
+/// `application/x-www-form-urlencoded` `&mut [u8]` wire-codec kernels.
+pub mod w125f_wire_kernels {
+    /// Models RFC 2046 §5.1.1 `--<boundary>\r\n` / closing `--<boundary>--\r\n` delimiter
+    /// encoder with `bchar` validation into `&mut [u8]`
+    /// (`marbhttp-body/src/multipart.rs::MAX_BOUNDARY_LEN`, `marbhttp-body/src/multipart.rs::is_bchar`).
+    #[total]
+    pub fn w125f_multipart_boundary_delim_encode_into(
+        boundary: &[u8],
+        is_closing: bool,
+        out: &mut [u8],
+    ) -> Option<usize>
+        ensures { (w : ℕ) → result ≡ Some w → specs.w125f_mp_delim_spec w (length out.old) ≡ true }
+    {
+        let blen = boundary.len();
+        let cap = out.len();
+        let overhead: usize = if is_closing { 6 } else { 4 };
+        if blen == 0 || blen > 70 || cap < overhead || blen > cap - overhead {
+            return None;
+        }
+        if boundary[blen - 1] == b' ' {
+            return None;
+        }
+        out[0] = b'-';
+        out[1] = b'-';
+        let mut pos: usize = 2;
+        let mut i: usize = 0;
+        'w125f_mpd_cp: while i < blen {
+            let b = boundary[i];
+            let ok = (b >= b'A' && b <= b'Z')
+                || (b >= b'a' && b <= b'z')
+                || (b >= b'0' && b <= b'9')
+                || b == b'\''
+                || b == b'('
+                || b == b')'
+                || b == b'+'
+                || b == b'_'
+                || b == b','
+                || b == b'-'
+                || b == b'.'
+                || b == b'/'
+                || b == b':'
+                || b == b'='
+                || b == b'?'
+                || b == b' ';
+            if !ok || pos >= cap {
+                return None;
+            }
+            out[pos] = b;
+            pos += 1;
+            i += 1;
+        }
+        if is_closing {
+            if cap - pos < 4 {
+                return None;
+            }
+            out[pos] = b'-';
+            out[pos + 1] = b'-';
+            out[pos + 2] = b'\r';
+            out[pos + 3] = b'\n';
+            pos += 4;
+        } else {
+            if cap - pos < 2 {
+                return None;
+            }
+            out[pos] = b'\r';
+            out[pos + 1] = b'\n';
+            pos += 2;
+        }
+        Some(pos)
+    }
+
+    /// Models RFC 7578 multipart/form-data part framing (Content-Disposition header + body)
+    /// into `&mut [u8]` (`marbhttp-body/src/multipart.rs::validate_boundary`).
+    #[total]
+    pub fn w125f_multipart_part_frame_encode_into(
+        field_name: &[u8],
+        body: &[u8],
+        out: &mut [u8],
+    ) -> Option<usize>
+        ensures { (w : ℕ) → result ≡ Some w → specs.w125f_mp_part_spec w (length out.old) ≡ true }
+    {
+        let nlen = field_name.len();
+        let blen = body.len();
+        let cap = out.len();
+        // "Content-Disposition: form-data; name=\"" (38B) + "\"\r\n\r\n" (5B) + "\r\n" (2B) = 45B
+        if nlen == 0 || cap < 45 || nlen > cap - 45 || blen > cap - 45 - nlen {
+            return None;
+        }
+        let prefix = b"Content-Disposition: form-data; name=\"";
+        let mut pos: usize = 0;
+        let mut pi: usize = 0;
+        'w125f_mpp_pfx: while pi < 38 {
+            if pos >= cap {
+                return None;
+            }
+            out[pos] = prefix[pi];
+            pos += 1;
+            pi += 1;
+        }
+        let mut ni: usize = 0;
+        'w125f_mpp_nm: while ni < nlen {
+            let b = field_name[ni];
+            if b < 0x20 || b >= 0x7F || b == b'"' || b == b'\\' || pos >= cap {
+                return None;
+            }
+            out[pos] = b;
+            pos += 1;
+            ni += 1;
+        }
+        if cap - pos < 5 {
+            return None;
+        }
+        out[pos] = b'"';
+        out[pos + 1] = b'\r';
+        out[pos + 2] = b'\n';
+        out[pos + 3] = b'\r';
+        out[pos + 4] = b'\n';
+        pos += 5;
+        let mut bi: usize = 0;
+        'w125f_mpp_bd: while bi < blen {
+            if pos >= cap {
+                return None;
+            }
+            out[pos] = body[bi];
+            pos += 1;
+            bi += 1;
+        }
+        if cap - pos < 2 {
+            return None;
+        }
+        out[pos] = b'\r';
+        out[pos + 1] = b'\n';
+        pos += 2;
+        Some(pos)
+    }
+
+    /// Models WHATWG `application/x-www-form-urlencoded` percent-encoder into `&mut [u8]`
+    /// (`marbhttp-body/src/form.rs::is_form_safe`).
+    #[total]
+    pub fn w125f_form_urlencoded_encode_into(src: &[u8], out: &mut [u8]) -> Option<usize>
+        ensures { (w : ℕ) → result ≡ Some w → specs.w125f_form_enc_spec w (length out.old) ≡ true }
+    {
+        let n = src.len();
+        let cap = out.len();
+        let mut pos: usize = 0;
+        let mut i: usize = 0;
+        'w125f_fenc_lp: while i < n {
+            let b = src[i];
+            if b == b' ' {
+                if pos >= cap {
+                    return None;
+                }
+                out[pos] = b'+';
+                pos += 1;
+            } else if (b >= b'A' && b <= b'Z')
+                || (b >= b'a' && b <= b'z')
+                || (b >= b'0' && b <= b'9')
+                || b == b'*'
+                || b == b'-'
+                || b == b'.'
+                || b == b'_'
+            {
+                if pos >= cap {
+                    return None;
+                }
+                out[pos] = b;
+                pos += 1;
+            } else {
+                if cap - pos < 3 {
+                    return None;
+                }
+                let hi = (b >> 4) & 0x0F;
+                let lo = b & 0x0F;
+                out[pos] = b'%';
+                out[pos + 1] = if hi < 10 { b'0' + hi } else { b'A' + (hi - 10) };
+                out[pos + 2] = if lo < 10 { b'0' + lo } else { b'A' + (lo - 10) };
+                if cap - pos < 3 {
+                    return None;
+                }
+                pos += 3;
+            }
+            i += 1;
+        }
+        Some(pos)
+    }
+
+    /// Models WHATWG `application/x-www-form-urlencoded` decoder (`+` -> space, `%XX` hex)
+    /// into `&mut [u8]` (`marbhttp-body/src/form.rs::form_decode_into`).
+    #[total]
+    pub fn w125f_form_urlencoded_decode_into(src: &[u8], out: &mut [u8]) -> Option<usize>
+        ensures { (w : ℕ) → result ≡ Some w → specs.w125f_form_dec_spec w (length out.old) ≡ true }
+    {
+        let n = src.len();
+        let cap = out.len();
+        let mut i: usize = 0;
+        let mut pos: usize = 0;
+        'w125f_fdec_lp: while i < n {
+            let b = src[i];
+            if b == b'+' {
+                if pos >= cap {
+                    return None;
+                }
+                out[pos] = b' ';
+                pos += 1;
+                i += 1;
+            } else if b == b'%' {
+                if n - i < 3 {
+                    return None;
+                }
+                let h1 = src[i + 1];
+                let h2 = src[i + 2];
+                let v1: u8 = if h1 >= b'0' && h1 <= b'9' {
+                    h1 - b'0'
+                } else if h1 >= b'a' && h1 <= b'f' {
+                    h1 - b'a' + 10
+                } else if h1 >= b'A' && h1 <= b'F' {
+                    h1 - b'A' + 10
+                } else {
+                    return None;
+                };
+                let v2: u8 = if h2 >= b'0' && h2 <= b'9' {
+                    h2 - b'0'
+                } else if h2 >= b'a' && h2 <= b'f' {
+                    h2 - b'a' + 10
+                } else if h2 >= b'A' && h2 <= b'F' {
+                    h2 - b'A' + 10
+                } else {
+                    return None;
+                };
+                if pos >= cap || n - i < 3 {
+                    return None;
+                }
+                out[pos] = (v1 << 4) | v2;
+                pos += 1;
+                i += 3;
+            } else {
+                if pos >= cap {
+                    return None;
+                }
+                out[pos] = b;
+                pos += 1;
+                i += 1;
+            }
+        }
+        Some(pos)
+    }
+
+    /// Models RFC 6266 quoted-string parameter escaper rejecting CTLs into `&mut [u8]`
+    /// (`marbhttp-body/src/multipart.rs::is_safe_q`, `marbhttp-body/src/multipart.rs::is_strict_ctl`).
+    #[total]
+    pub fn w125f_content_disposition_quoted_escape_into(
+        raw: &[u8],
+        out: &mut [u8],
+    ) -> Option<usize>
+        ensures { (w : ℕ) → result ≡ Some w → specs.w125f_cd_qesc_spec w (length out.old) ≡ true }
+    {
+        let n = raw.len();
+        let cap = out.len();
+        if cap < 2 {
+            return None;
+        }
+        out[0] = b'"';
+        let mut pos: usize = 1;
+        let mut i: usize = 0;
+        'w125f_cdq_lp: while i < n {
+            let b = raw[i];
+            if (b < 0x20 && b != b'\t') || b == 0x7F {
+                return None;
+            }
+            if b == b'"' || b == b'\\' {
+                if cap - pos < 2 {
+                    return None;
+                }
+                out[pos] = b'\\';
+                out[pos + 1] = b;
+                pos += 2;
+            } else {
+                if pos >= cap {
+                    return None;
+                }
+                out[pos] = b;
+                pos += 1;
+            }
+            i += 1;
+        }
+        if pos >= cap {
+            return None;
+        }
+        out[pos] = b'"';
+        pos += 1;
+        Some(pos)
+    }
+
+    /// Models secure multipart header-name normalizer (ASCII lowercase + strict underscore
+    /// rejection + max header name bound) into `&mut [u8]`
+    /// (`marbhttp-body-secure/src/multipart.rs::SecureMultipartConfig`,
+    /// `marbhttp-body-secure/src/multipart.rs::check_part_policy`).
+    #[total]
+    pub fn w125f_multipart_secure_header_norm_into(
+        name: &[u8],
+        forbid_underscores: bool,
+        max_name_len: usize,
+        out: &mut [u8],
+    ) -> Option<usize>
+        ensures { (w : ℕ) → result ≡ Some w → specs.w125f_mp_sec_hdr_spec w (length out.old) ≡ true }
+    {
+        let n = name.len();
+        let cap = out.len();
+        if n == 0 || n > max_name_len || n > cap {
+            return None;
+        }
+        let mut pos: usize = 0;
+        let mut i: usize = 0;
+        'w125f_mpsh_lp: while i < n {
+            let b = name[i];
+            if forbid_underscores && b == b'_' {
+                return None;
+            }
+            let ok = (b >= b'A' && b <= b'Z')
+                || (b >= b'a' && b <= b'z')
+                || (b >= b'0' && b <= b'9')
+                || b == b'-'
+                || b == b'_';
+            if !ok || pos >= cap {
+                return None;
+            }
+            out[pos] = if b >= b'A' && b <= b'Z' { b + 32 } else { b };
+            pos += 1;
+            i += 1;
+        }
+        Some(pos)
+    }
+
+    /// Models RFC 2046 multipart preamble stripper + first-part payload copier into `&mut [u8]`
+    /// (`marbhttp-body/src/multipart.rs::MAX_DELIM_LEN`).
+    #[total]
+    pub fn w125f_multipart_preamble_epilogue_scan_into(
+        wire: &[u8],
+        boundary: &[u8],
+        limit_bytes: usize,
+        out: &mut [u8],
+    ) -> Option<usize>
+        ensures { (w : ℕ) → result ≡ Some w → specs.w125f_mp_pre_spec w (length out.old) ≡ true }
+    {
+        let n = wire.len();
+        let blen = boundary.len();
+        let cap = if out.len() < limit_bytes { out.len() } else { limit_bytes };
+        if blen == 0 || blen > 70 || n < blen + 4 {
+            return None;
+        }
+        let mut i: usize = 0;
+        let mut found = false;
+        let mut body_start: usize = 0;
+        'w125f_mppre_find: while n - i >= blen + 4 {
+            if wire[i] == b'-' && wire[i + 1] == b'-' {
+                let mut m: usize = 0;
+                let mut eq = true;
+                'w125f_mppre_cmp: while m < blen {
+                    if wire[i + 2 + m] != boundary[m] {
+                        eq = false;
+                        break;
+                    }
+                    m += 1;
+                }
+                if eq && wire[i + 2 + blen] == b'\r' && wire[i + 3 + blen] == b'\n' {
+                    found = true;
+                    body_start = i + 4 + blen;
+                    break;
+                }
+            }
+            if i >= n {
+                break;
+            }
+            i += 1;
+        }
+        if !found {
+            return None;
+        }
+        let mut pos: usize = 0;
+        let mut cur: usize = body_start;
+        'w125f_mppre_cp: while cur < n {
+            if n - cur >= 4 && wire[cur] == b'\r' && wire[cur + 1] == b'\n' && wire[cur + 2] == b'-' && wire[cur + 3] == b'-' {
+                break;
+            }
+            if pos >= cap {
+                return None;
+            }
+            out[pos] = wire[cur];
+            pos += 1;
+            cur += 1;
+        }
+        Some(pos)
+    }
+}

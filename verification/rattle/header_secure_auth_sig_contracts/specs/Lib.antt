@@ -574,3 +574,19 @@ w12_cc_chain_spec cnt max_c = leb cnt max_c
 
 abbrev pub w12_b64url_dec_spec : ℕ → ℕ → Bool
 w12_b64url_dec_spec written cap = leb written cap
+
+-- Wave 125-F: HTTP Message Signatures, Bearer Challenge, and Base64 &mut [u8] specs
+abbrev pub w125f_hsig_base_spec : ℕ → ℕ → Bool
+w125f_hsig_base_spec written cap = leb 5 written && leb written cap
+
+abbrev pub w125f_hsig_par_spec : ℕ → ℕ → Bool
+w125f_hsig_par_spec written cap = leb 40 written && leb written cap
+
+abbrev pub w125f_bearer_ch_spec : ℕ → ℕ → Bool
+w125f_bearer_ch_spec written cap = leb 15 written && leb written cap
+
+abbrev pub w125f_b64_enc_spec : ℕ → ℕ → Bool
+w125f_b64_enc_spec written cap = leb written cap
+
+abbrev pub w125f_b64_dec_spec : ℕ → ℕ → Bool
+w125f_b64_dec_spec written cap = leb written cap

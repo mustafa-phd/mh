@@ -72,6 +72,13 @@ from Rattle.cookie_binary_http_arena_contracts.crate.given use
     w12_arena_inline_slab_push_into-given, w12_arena_field_block_compact_into-given,
     w12_bhttp_trailing_zero_padding_verify_kernel-given
 
+from Rattle.cookie_binary_http_arena_contracts.crate.given use
+    w125f_set_cookie_encode_into-given,
+    w125f_bhttp_known_len_req_encode_into-given,
+    w125f_bhttp_indeterminate_chunk_encode_into-given,
+    w125f_cookie_header_fold_into-given,
+    w125f_arena_slab_pack_into-given
+
 abbrev pub bhttp_validate_zero_padding {𝓁} : bhttp_validate_zero_padding-given {𝓁, _}
 bhttp_validate_zero_padding = record {
   loop-i = λ now.
@@ -647,4 +654,56 @@ w12_arena_header_name_index_lookup_kernel = record {
   w12_ahl_outer-measure = λ now. length now.offsets - now.i;
   w12_ahl_cmp = λ now. now.k ≤ length now.needle.now;
   w12_ahl_cmp-measure = λ now. length now.needle - now.k;
+}
+
+abbrev pub w125f_set_cookie_encode_into {𝓁} : w125f_set_cookie_encode_into-given {𝓁, _}
+w125f_set_cookie_encode_into = record {
+  w125f_sc_nm = λ now. (now.ni ≤ length now.name.now) × (now.pos ≤ length now.out.old);
+  w125f_sc_nm-measure = λ now. length now.name - now.ni;
+  w125f_sc_vl = λ now. (now.vi ≤ length now.value.now) × (now.pos ≤ length now.out.old);
+  w125f_sc_vl-measure = λ now. length now.value - now.vi;
+  w125f_sc_pt = λ now. (now.pi ≤ length now.path.now) × (now.pos ≤ length now.out.old);
+  w125f_sc_pt-measure = λ now. length now.path - now.pi;
+  w125f_sc_sec = λ now. (now.si ≤ 8) × (now.pos ≤ length now.out.old);
+  w125f_sc_sec-measure = λ now. 8 - now.si;
+  w125f_sc_ho = λ now. (now.hi ≤ 10) × (now.pos ≤ length now.out.old);
+  w125f_sc_ho-measure = λ now. 10 - now.hi;
+}
+
+abbrev pub w125f_bhttp_known_len_req_encode_into {𝓁} : w125f_bhttp_known_len_req_encode_into-given {𝓁, _}
+w125f_bhttp_known_len_req_encode_into = record {
+  w125f_bh_m = λ now. (now.mi ≤ length now.method.now) × (now.pos ≤ length now.out.old);
+  w125f_bh_m-measure = λ now. length now.method - now.mi;
+  w125f_bh_s = λ now. (now.si ≤ length now.scheme.now) × (now.pos ≤ length now.out.old);
+  w125f_bh_s-measure = λ now. length now.scheme - now.si;
+  w125f_bh_a = λ now. (now.ai ≤ length now.authority.now) × (now.pos ≤ length now.out.old);
+  w125f_bh_a-measure = λ now. length now.authority - now.ai;
+  w125f_bh_p = λ now. (now.pi ≤ length now.path.now) × (now.pos ≤ length now.out.old);
+  w125f_bh_p-measure = λ now. length now.path - now.pi;
+}
+
+abbrev pub w125f_bhttp_indeterminate_chunk_encode_into {𝓁} : w125f_bhttp_indeterminate_chunk_encode_into-given {𝓁, _}
+w125f_bhttp_indeterminate_chunk_encode_into = record {
+  w125f_bhi_blk = λ now. (now.ip ≤ length now.payload.now) × (now.pos ≤ length now.out.old);
+  w125f_bhi_blk-measure = λ now. length now.payload - now.ip;
+  w125f_bhi_cp = λ now. (now.k ≤ now.clen) × (now.pos ≤ length now.out.old);
+  w125f_bhi_cp-measure = λ now. now.clen - now.k;
+}
+
+abbrev pub w125f_cookie_header_fold_into {𝓁} : w125f_cookie_header_fold_into-given {𝓁, _}
+w125f_cookie_header_fold_into = record {
+  w125f_ckf_lp = λ now. (now.idx ≤ length now.pair_lens.now) × (now.pos ≤ length now.out.old);
+  w125f_ckf_lp-measure = λ now. length now.pair_lens - now.idx;
+  w125f_ckf_cp = λ now. (now.k ≤ now.plen) × (now.pos ≤ length now.out.old);
+  w125f_ckf_cp-measure = λ now. now.plen - now.k;
+}
+
+abbrev pub w125f_arena_slab_pack_into {𝓁} : w125f_arena_slab_pack_into-given {𝓁, _}
+w125f_arena_slab_pack_into = record {
+  w125f_arn_lp = λ now. (now.idx ≤ length now.rec_lens.now) × (now.pos ≤ now.limit_bytes) × (now.pos ≤ length now.out.old);
+  w125f_arn_lp-measure = λ now. length now.rec_lens - now.idx;
+  w125f_arn_cp = λ now. (now.k ≤ now.rlen) × (now.pos ≤ now.limit_bytes) × (now.pos ≤ length now.out.old);
+  w125f_arn_cp-measure = λ now. now.rlen - now.k;
+  w125f_arn_pad = λ now. (now.p ≤ now.pad) × (now.pos ≤ now.limit_bytes) × (now.pos ≤ length now.out.old);
+  w125f_arn_pad-measure = λ now. now.pad - now.p;
 }

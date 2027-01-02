@@ -158,6 +158,12 @@ from Rattle.http3_quic_contracts.crate.given use
     w12_altsvc_header_scan_kernel-given,
     w12_ohttp_key_config_encode_into-given
 
+from Rattle.http3_quic_contracts.crate.given use
+    w125f_h3_settings_frame_encode_into-given,
+    w125f_h3_data_headers_frame_encode_into-given,
+    w125f_quic_stateless_reset_encode_into-given,
+    w125f_quic_initial_pad_to_1200_into-given
+
 abbrev pub validate_goaway_sequence {𝓁} : validate_goaway_sequence-given {𝓁, _}
 validate_goaway_sequence = record {
   loop-i = λ now.
@@ -1273,4 +1279,32 @@ abbrev pub w12_masque_addr_req_capsule_encode_into {𝓁} : w12_masque_addr_req_
 w12_masque_addr_req_capsule_encode_into = record {
   w12_mar_lp = λ now. (now.i ≤ length now.req_ids.now) × (now.pos ≤ length now.out.old);
   w12_mar_lp-measure = λ now. length now.req_ids - now.i;
+}
+
+abbrev pub w125f_h3_settings_frame_encode_into {𝓁} : w125f_h3_settings_frame_encode_into-given {𝓁, _}
+w125f_h3_settings_frame_encode_into = record {
+  w125f_h3s_lp = λ now. (now.i ≤ length now.ids.now) × (now.pos ≤ length now.out.old);
+  w125f_h3s_lp-measure = λ now. length now.ids - now.i;
+}
+
+abbrev pub w125f_h3_data_headers_frame_encode_into {𝓁} : w125f_h3_data_headers_frame_encode_into-given {𝓁, _}
+w125f_h3_data_headers_frame_encode_into = record {
+  w125f_h3dh_cp = λ now. (now.i ≤ length now.payload.now) × (now.pos ≤ length now.out.old);
+  w125f_h3dh_cp-measure = λ now. length now.payload - now.i;
+}
+
+abbrev pub w125f_quic_stateless_reset_encode_into {𝓁} : w125f_quic_stateless_reset_encode_into-given {𝓁, _}
+w125f_quic_stateless_reset_encode_into = record {
+  w125f_qsr_pre = λ now. (now.i ≤ length now.unpredictable_prefix.now) × (now.pos ≤ length now.out.old);
+  w125f_qsr_pre-measure = λ now. length now.unpredictable_prefix - now.i;
+  w125f_qsr_tok = λ now. (now.t ≤ 16) × (now.pos ≤ length now.out.old);
+  w125f_qsr_tok-measure = λ now. 16 - now.t;
+}
+
+abbrev pub w125f_quic_initial_pad_to_1200_into {𝓁} : w125f_quic_initial_pad_to_1200_into-given {𝓁, _}
+w125f_quic_initial_pad_to_1200_into = record {
+  w125f_qin_cp = λ now. (now.i ≤ length now.initial_pkt.now) × (now.pos ≤ length now.out.old);
+  w125f_qin_cp-measure = λ now. length now.initial_pkt - now.i;
+  w125f_qin_pad = λ now. (now.pos ≤ now.target) × (now.pos ≤ length now.out.old);
+  w125f_qin_pad-measure = λ now. now.target - now.pos;
 }

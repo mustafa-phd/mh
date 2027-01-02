@@ -350,3 +350,19 @@ w12_ck_path_spec plen rlen = leb plen rlen
 
 abbrev pub w12_arena_lookup_spec : ℕ → ℕ → Bool
 w12_arena_lookup_spec idx n = leb idx n
+
+-- Wave 125-F: Cookie/Set-Cookie, Binary HTTP, and Arena Slab &mut [u8] specs
+abbrev pub w125f_set_cookie_spec : ℕ → ℕ → Bool
+w125f_set_cookie_spec written cap = leb 2 written && leb written cap
+
+abbrev pub w125f_bhttp_req_spec : ℕ → ℕ → Bool
+w125f_bhttp_req_spec written cap = leb 5 written && leb written cap
+
+abbrev pub w125f_bhttp_ind_spec : ℕ → ℕ → Bool
+w125f_bhttp_ind_spec written cap = leb 2 written && leb written cap
+
+abbrev pub w125f_cookie_fold_spec : ℕ → ℕ → Bool
+w125f_cookie_fold_spec written cap = leb written cap
+
+abbrev pub w125f_arena_pack_spec : ℕ → ℕ → Bool
+w125f_arena_pack_spec written cap = leb written cap

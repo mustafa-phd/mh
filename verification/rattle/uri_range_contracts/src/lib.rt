@@ -5717,3 +5717,373 @@ pub mod w12_mut_slice_kernels {
         (1u64 << 36) | (wrote_port << 32) | ((w as u64) & 4294967295)
     }
 }
+
+/// Wave 125-F: RFC 3986 URI normalization, RFC 9110 Content-Range, RFC 8288 Link,
+/// and RFC 8336 ORIGIN `&mut [u8]` wire-codec kernels.
+pub mod w125f_wire_kernels {
+    /// Models RFC 3986 §6.2.2 percent-encoding normalization (decoding unreserved octets,
+    /// uppercasing hex digits) into `&mut [u8]` (`marbhttp-header-secure/src/uri.rs::is_unres`).
+    #[total]
+    pub fn w125f_uri_percent_normalize_into(src: &[u8], out: &mut [u8]) -> Option<usize>
+        ensures { (w : ℕ) → result ≡ Some w → specs.w125f_uri_pct_spec w (length out.old) ≡ true }
+    {
+        let n = src.len();
+        let cap = out.len();
+        let mut i: usize = 0;
+        let mut pos: usize = 0;
+        'w125f_upct_lp: while i < n {
+            let b = src[i];
+            if b == b'%' {
+                if n - i < 3 {
+                    return None;
+                }
+                let h1 = src[i + 1];
+                let h2 = src[i + 2];
+                let v1: u8 = if h1 >= b'0' && h1 <= b'9' {
+                    h1 - b'0'
+                } else if h1 >= b'a' && h1 <= b'f' {
+                    h1 - b'a' + 10
+                } else if h1 >= b'A' && h1 <= b'F' {
+                    h1 - b'A' + 10
+                } else {
+                    return None;
+                };
+                let v2: u8 = if h2 >= b'0' && h2 <= b'9' {
+                    h2 - b'0'
+                } else if h2 >= b'a' && h2 <= b'f' {
+                    h2 - b'a' + 10
+                } else if h2 >= b'A' && h2 <= b'F' {
+                    h2 - b'A' + 10
+                } else {
+                    return None;
+                };
+                let dec: u8 = (v1 << 4) | v2;
+                let unres = (dec >= b'A' && dec <= b'Z')
+                    || (dec >= b'a' && dec <= b'z')
+                    || (dec >= b'0' && dec <= b'9')
+                    || dec == b'-'
+                    || dec == b'.'
+                    || dec == b'_'
+                    || dec == b'~';
+                if unres {
+                    if pos >= cap {
+                        return None;
+                    }
+                    out[pos] = dec;
+                    pos += 1;
+                } else {
+                    if cap - pos < 3 {
+                        return None;
+                    }
+                    out[pos] = b'%';
+                    out[pos + 1] = if v1 < 10 { b'0' + v1 } else { b'A' + (v1 - 10) };
+                    out[pos + 2] = if v2 < 10 { b'0' + v2 } else { b'A' + (v2 - 10) };
+                    pos += 3;
+                }
+                if n - i < 3 {
+                    return None;
+                }
+                i += 3;
+            } else {
+                if pos >= cap {
+                    return None;
+                }
+                out[pos] = b;
+                pos += 1;
+                i += 1;
+            }
+        }
+        Some(pos)
+    }
+
+    /// Models RFC 3986 §5.2.4 `remove_dot_segments` path normalizer into `&mut [u8]`
+    /// (`marbhttp-header-secure/src/uri.rs::MAX_NORMALIZE_DEPTH`).
+    #[total]
+    pub fn w125f_uri_dot_segment_remove_into(path: &[u8], out: &mut [u8]) -> Option<usize>
+        ensures { (w : ℕ) → result ≡ Some w → specs.w125f_uri_dot_spec w (length out.old) ≡ true }
+    {
+        let n = path.len();
+        let cap = out.len();
+        let mut i: usize = 0;
+        let mut pos: usize = 0;
+        'w125f_udot_lp: while i < n {
+            if path[i] == b'/' {
+                let seg_start = i + 1;
+                let mut seg_end = seg_start;
+                'w125f_udot_seg: while seg_end < n && path[seg_end] != b'/' {
+                    seg_end += 1;
+                }
+                let slen = seg_end - seg_start;
+                if slen == 1 && path[seg_start] == b'.' {
+                    i = seg_end;
+                } else if slen == 2 && path[seg_start] == b'.' && path[seg_start + 1] == b'.' {
+                    'w125f_udot_pop: while pos > 0 {
+                        pos -= 1;
+                        if out[pos] == b'/' {
+                            break;
+                        }
+                    }
+                    i = seg_end;
+                } else {
+                    if cap - pos < 1 || slen > cap - pos - 1 {
+                        return None;
+                    }
+                    out[pos] = b'/';
+                    pos += 1;
+                    let mut k: usize = seg_start;
+                    'w125f_udot_cp: while k < seg_end {
+                        if pos >= cap {
+                            return None;
+                        }
+                        out[pos] = path[k];
+                        pos += 1;
+                        k += 1;
+                    }
+                    i = seg_end;
+                }
+            } else {
+                if pos >= cap {
+                    return None;
+                }
+                out[pos] = path[i];
+                pos += 1;
+                i += 1;
+            }
+        }
+        if pos == 0 {
+            if cap == 0 {
+                return None;
+            }
+            out[0] = b'/';
+            return Some(1);
+        }
+        Some(pos)
+    }
+
+    /// Models RFC 9110 §14.4 `Content-Range: bytes <start>-<end>/<complete>` and unsatisfied
+    /// `bytes */<complete>` encoder into `&mut [u8]` (`marbhttp-header-secure/src/range.rs::ContentRange`,
+    /// `marbhttp-header-secure/src/range.rs::ResolvedByteRange`).
+    #[total]
+    pub fn w125f_content_range_encode_into(
+        satisfied: bool,
+        start: u64,
+        end: u64,
+        complete: u64,
+        out: &mut [u8],
+    ) -> Option<usize>
+        ensures { (w : ℕ) → result ≡ Some w → specs.w125f_crange_enc_spec w (length out.old) ≡ true }
+    {
+        let cap = out.len();
+        if cap < 8 {
+            return None;
+        }
+        if satisfied && (start > end || end >= complete) {
+            return None;
+        }
+        out[0] = b'b';
+        out[1] = b'y';
+        out[2] = b't';
+        out[3] = b'e';
+        out[4] = b's';
+        out[5] = b' ';
+        let mut pos: usize = 6;
+        if !satisfied {
+            if cap - pos < 2 {
+                return None;
+            }
+            out[pos] = b'*';
+            out[pos + 1] = b'/';
+            pos += 2;
+        } else {
+            let mut tmp = [0u8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
+            let mut v = start;
+            let mut d: usize = 0;
+            if v == 0 {
+                tmp[0] = b'0';
+                d = 1;
+            } else {
+                'w125f_cr_s: while v > 0 && d < 20 {
+                    tmp[d] = b'0' + ((v % 10) as u8);
+                    v /= 10;
+                    d += 1;
+                }
+            }
+            if cap - pos < d {
+                return None;
+            }
+            let mut k: usize = d;
+            'w125f_cr_sw: while k > 0 {
+                k -= 1;
+                if pos >= cap {
+                    return None;
+                }
+                out[pos] = tmp[k];
+                pos += 1;
+            }
+            if pos >= cap {
+                return None;
+            }
+            out[pos] = b'-';
+            pos += 1;
+            let mut ve = end;
+            let mut de: usize = 0;
+            if ve == 0 {
+                tmp[0] = b'0';
+                de = 1;
+            } else {
+                'w125f_cr_e: while ve > 0 && de < 20 {
+                    tmp[de] = b'0' + ((ve % 10) as u8);
+                    ve /= 10;
+                    de += 1;
+                }
+            }
+            if cap - pos < de {
+                return None;
+            }
+            let mut ke: usize = de;
+            'w125f_cr_ew: while ke > 0 {
+                ke -= 1;
+                if pos >= cap {
+                    return None;
+                }
+                out[pos] = tmp[ke];
+                pos += 1;
+            }
+            if pos >= cap {
+                return None;
+            }
+            out[pos] = b'/';
+            pos += 1;
+        }
+        let mut tmp2 = [0u8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
+        let mut vc = complete;
+        let mut dc: usize = 0;
+        if vc == 0 {
+            tmp2[0] = b'0';
+            dc = 1;
+        } else {
+            'w125f_cr_c: while vc > 0 && dc < 20 {
+                tmp2[dc] = b'0' + ((vc % 10) as u8);
+                vc /= 10;
+                dc += 1;
+            }
+        }
+        if cap - pos < dc {
+            return None;
+        }
+        let mut kc: usize = dc;
+        'w125f_cr_cw: while kc > 0 {
+            kc -= 1;
+            if pos >= cap {
+                return None;
+            }
+            out[pos] = tmp2[kc];
+            pos += 1;
+        }
+        Some(pos)
+    }
+
+    /// Models RFC 8288 `Link: <target>; rel="<rel>"` serializer with target-byte validation
+    /// into `&mut [u8]` (`marbhttp-header-secure/src/link.rs::is_valid_target_byte`).
+    #[total]
+    pub fn w125f_link_header_encode_into(
+        target: &[u8],
+        rel: &[u8],
+        out: &mut [u8],
+    ) -> Option<usize>
+        ensures { (w : ℕ) → result ≡ Some w → specs.w125f_link_enc_spec w (length out.old) ≡ true }
+    {
+        let tlen = target.len();
+        let rlen = rel.len();
+        let cap = out.len();
+        if tlen == 0 || rlen == 0 || cap < 10 || tlen > cap - 10 || rlen > cap - 10 - tlen {
+            return None;
+        }
+        out[0] = b'<';
+        let mut pos: usize = 1;
+        let mut i: usize = 0;
+        'w125f_lnk_t: while i < tlen {
+            let b = target[i];
+            if b <= 0x20 || b >= 0x7F || b == b'<' || b == b'>' {
+                return None;
+            }
+            if pos >= cap {
+                return None;
+            }
+            out[pos] = b;
+            pos += 1;
+            i += 1;
+        }
+        if cap - pos < 8 {
+            return None;
+        }
+        out[pos] = b'>';
+        out[pos + 1] = b';';
+        out[pos + 2] = b' ';
+        out[pos + 3] = b'r';
+        out[pos + 4] = b'e';
+        out[pos + 5] = b'l';
+        out[pos + 6] = b'=';
+        out[pos + 7] = b'"';
+        pos += 8;
+        let mut j: usize = 0;
+        'w125f_lnk_r: while j < rlen {
+            let b = rel[j];
+            if b < 0x20 || b >= 0x7F || b == b'"' || b == b'\\' {
+                return None;
+            }
+            if pos >= cap {
+                return None;
+            }
+            out[pos] = b;
+            pos += 1;
+            j += 1;
+        }
+        if pos >= cap {
+            return None;
+        }
+        out[pos] = b'"';
+        pos += 1;
+        Some(pos)
+    }
+
+    /// Models RFC 8336 ORIGIN frame payload (2-byte BE length-prefixed ASCII origins) encoder
+    /// into `&mut [u8]` (`marbhttp-header-secure/src/origin.rs::write_payload_into_slice`).
+    #[total]
+    pub fn w125f_origin_set_payload_encode_into(
+        origins_concat: &[u8],
+        origin_lens: &[u16],
+        out: &mut [u8],
+    ) -> Option<usize>
+        ensures { (w : ℕ) → result ≡ Some w → specs.w125f_orig_enc_spec w (length out.old) ≡ true }
+    {
+        let total_src = origins_concat.len();
+        let cnt = origin_lens.len();
+        let cap = out.len();
+        let mut src_pos: usize = 0;
+        let mut pos: usize = 0;
+        let mut idx: usize = 0;
+        'w125f_org_lp: while idx < cnt {
+            let olen = origin_lens[idx] as usize;
+            if olen == 0 || olen > total_src - src_pos || cap - pos < 2 || olen > cap - pos - 2 {
+                return None;
+            }
+            out[pos] = ((olen >> 8) & 0xFF) as u8;
+            out[pos + 1] = (olen & 0xFF) as u8;
+            pos += 2;
+            let mut k: usize = 0;
+            'w125f_org_cp: while k < olen {
+                let b = origins_concat[src_pos];
+                if b <= 0x20 || b >= 0x7F || pos >= cap || src_pos >= total_src {
+                    return None;
+                }
+                out[pos] = b;
+                pos += 1;
+                src_pos += 1;
+                k += 1;
+            }
+            idx += 1;
+        }
+        Some(pos)
+    }
+}

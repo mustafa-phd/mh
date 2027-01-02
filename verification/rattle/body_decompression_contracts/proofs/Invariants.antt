@@ -99,6 +99,16 @@ from Rattle.body_decompression_contracts.crate.given use
     w12_content_encoding_stack_parse_kernel-given, w12_accept_encoding_qvalue_select_kernel-given,
     w12_use_as_dict_sfv_encode_into-given, w12_avail_dict_sfv_encode_into-given
 
+from Rattle.body_decompression_contracts.crate.given use
+    w125f_accept_encoding_negotiate_into-given,
+    w125f_content_encoding_stack_decode_plan_into-given,
+    w125f_decompression_bomb_budget_copy_into-given,
+    w125f_zstd_skippable_strip_copy_into-given,
+    w125f_brotli_window_clamp_copy_into-given,
+    w125f_deflate_stored_blocks_unpack_into-given,
+    w125f_dcz_magic_and_dict_id_strip_into-given,
+    w125f_transcode_header_rewrite_into-given
+
 abbrev pub validate_decompressed_chunk_stream {𝓁} : validate_decompressed_chunk_stream-given {𝓁, _}
 validate_decompressed_chunk_stream = record {
   loop-i = λ now.
@@ -935,4 +945,68 @@ abbrev pub w12_avail_dict_sfv_encode_into {𝓁} : w12_avail_dict_sfv_encode_int
 w12_avail_dict_sfv_encode_into = record {
   w12_avd_cp = λ now. (now.i ≤ length now.b64_hash.now) × (now.pos ≤ length now.out.old);
   w12_avd_cp-measure = λ now. length now.b64_hash - now.i;
+}
+
+abbrev pub w125f_accept_encoding_negotiate_into {𝓁} : w125f_accept_encoding_negotiate_into-given {𝓁, _}
+w125f_accept_encoding_negotiate_into = record {
+  w125f_ae_scan = λ now. now.i ≤ length now.hdr.now;
+  w125f_ae_scan-measure = λ now. length now.hdr - now.i;
+  loop-i = λ now. now.i ≤ length now.hdr.now;
+  loop-i-measure = λ now. length now.hdr - now.i;
+  w125f_ae_tok = λ now. now.i ≤ length now.hdr.now;
+  w125f_ae_tok-measure = λ now. length now.hdr - now.i;
+  w125f_ae_param = λ now. now.i ≤ length now.hdr.now;
+  w125f_ae_param-measure = λ now. length now.hdr - now.i;
+}
+
+abbrev pub w125f_content_encoding_stack_decode_plan_into {𝓁} : w125f_content_encoding_stack_decode_plan_into-given {𝓁, _}
+w125f_content_encoding_stack_decode_plan_into = record {
+  w125f_ce_chk = λ now. now.i ≤ length now.layers.now;
+  w125f_ce_chk-measure = λ now. length now.layers - now.i;
+  w125f_ce_rev = λ now. (now.rev ≤ length now.layers.now) × (now.pos ≤ length now.out.old);
+  w125f_ce_rev-measure = λ now. now.rev;
+}
+
+abbrev pub w125f_decompression_bomb_budget_copy_into {𝓁} : w125f_decompression_bomb_budget_copy_into-given {𝓁, _}
+w125f_decompression_bomb_budget_copy_into = record {
+  w125f_bomb_cp = λ now. (now.i ≤ length now.decoded_chunk.now) × (now.pos ≤ now.limit_bytes) × (now.pos ≤ length now.out.old);
+  w125f_bomb_cp-measure = λ now. length now.decoded_chunk - now.i;
+}
+
+abbrev pub w125f_zstd_skippable_strip_copy_into {𝓁} : w125f_zstd_skippable_strip_copy_into-given {𝓁, _}
+w125f_zstd_skippable_strip_copy_into = record {
+  w125f_zss_skip = λ now. (now.ip ≤ length now.wire.now) × (now.pos ≤ now.limit_bytes);
+  w125f_zss_skip-measure = λ now. length now.wire - now.ip;
+  w125f_zss_cp = λ now. (now.ip ≤ length now.wire.now) × (now.pos ≤ now.limit_bytes) × (now.pos ≤ length now.out.old);
+  w125f_zss_cp-measure = λ now. length now.wire - now.ip;
+}
+
+abbrev pub w125f_brotli_window_clamp_copy_into {𝓁} : w125f_brotli_window_clamp_copy_into-given {𝓁, _}
+w125f_brotli_window_clamp_copy_into = record {
+  w125f_brw_cp = λ now. (now.k ≤ now.copy_len) × (now.pos ≤ now.limit_bytes) × (now.pos ≤ length now.out.old);
+  w125f_brw_cp-measure = λ now. now.copy_len - now.k;
+}
+
+abbrev pub w125f_deflate_stored_blocks_unpack_into {𝓁} : w125f_deflate_stored_blocks_unpack_into-given {𝓁, _}
+w125f_deflate_stored_blocks_unpack_into = record {
+  w125f_dsu_blk = λ now. (now.ip ≤ length now.wire.now) × (now.pos ≤ now.limit_bytes) × (now.pos ≤ length now.out.old);
+  w125f_dsu_blk-measure = λ now. length now.wire - now.ip;
+  w125f_dsu_cp = λ now. (now.k ≤ now.blen) × (now.pos ≤ now.limit_bytes) × (now.pos ≤ length now.out.old);
+  w125f_dsu_cp-measure = λ now. now.blen - now.k;
+}
+
+abbrev pub w125f_dcz_magic_and_dict_id_strip_into {𝓁} : w125f_dcz_magic_and_dict_id_strip_into-given {𝓁, _}
+w125f_dcz_magic_and_dict_id_strip_into = record {
+  w125f_dcz_cmp = λ now. now.h ≤ 32;
+  w125f_dcz_cmp-measure = λ now. 32 - now.h;
+  w125f_dcz_cp = λ now. (now.ip ≤ length now.wire.now) × (now.pos ≤ length now.out.old);
+  w125f_dcz_cp-measure = λ now. length now.wire - now.ip;
+}
+
+abbrev pub w125f_transcode_header_rewrite_into {𝓁} : w125f_transcode_header_rewrite_into-given {𝓁, _}
+w125f_transcode_header_rewrite_into = record {
+  w125f_tc_old = λ now. (now.i ≤ length now.existing_ce.now) × (now.pos ≤ now.limit_bytes) × (now.pos ≤ length now.out.old);
+  w125f_tc_old-measure = λ now. length now.existing_ce - now.i;
+  w125f_tc_new = λ now. (now.j ≤ length now.new_outer.now) × (now.pos ≤ now.limit_bytes) × (now.pos ≤ length now.out.old);
+  w125f_tc_new-measure = λ now. length now.new_outer - now.j;
 }

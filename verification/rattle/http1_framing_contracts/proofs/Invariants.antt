@@ -126,6 +126,14 @@ from Rattle.http1_framing_contracts.crate.given use
     w12_ws_frame_header_encode_into-given,
     w12_ws_payload_mask_xor_in_place-given
 
+from Rattle.http1_framing_contracts.crate.given use
+    w125f_h1_request_line_encode_into-given,
+    w125f_h1_status_line_encode_into-given,
+    w125f_h1_header_block_encode_into-given,
+    w125f_ws_frame_header_encode_into-given,
+    w125f_ws_payload_mask_xor_into-given,
+    w125f_h1_content_length_decimal_encode_into-given
+
 abbrev pub all_content_lengths_equal {𝓁} : all_content_lengths_equal-given {𝓁, _}
 all_content_lengths_equal = record {
   loop-i = λ now.
@@ -1121,4 +1129,52 @@ abbrev pub w12g_h1_link_preload_rel_extract_exec {𝓁} : w12g_h1_link_preload_r
 w12g_h1_link_preload_rel_extract_exec = record {
   w12g_h1_lk = λ now. (now.i ≤ now.n) × (now.links ≤ 65535) × (now.preloads ≤ 65535);
   w12g_h1_lk-measure = λ now. now.n - now.i;
+}
+
+abbrev pub w125f_h1_request_line_encode_into {𝓁} : w125f_h1_request_line_encode_into-given {𝓁, _}
+w125f_h1_request_line_encode_into = record {
+  w125f_h1rl_m = λ now. (now.mi ≤ length now.method.now) × (now.pos ≤ length now.out.old);
+  w125f_h1rl_m-measure = λ now. length now.method - now.mi;
+  w125f_h1rl_t = λ now. (now.ti ≤ length now.target.now) × (now.pos ≤ length now.out.old);
+  w125f_h1rl_t-measure = λ now. length now.target - now.ti;
+  w125f_h1rl_v = λ now. (now.vi ≤ 11) × (now.pos ≤ length now.out.old);
+  w125f_h1rl_v-measure = λ now. 11 - now.vi;
+}
+
+abbrev pub w125f_h1_status_line_encode_into {𝓁} : w125f_h1_status_line_encode_into-given {𝓁, _}
+w125f_h1_status_line_encode_into = record {
+  w125f_h1sl_p = λ now. (now.pi ≤ 9) × (now.pos ≤ length now.out.old);
+  w125f_h1sl_p-measure = λ now. 9 - now.pi;
+  w125f_h1sl_r = λ now. (now.ri ≤ length now.reason.now) × (now.pos ≤ length now.out.old);
+  w125f_h1sl_r-measure = λ now. length now.reason - now.ri;
+}
+
+abbrev pub w125f_h1_header_block_encode_into {𝓁} : w125f_h1_header_block_encode_into-given {𝓁, _}
+w125f_h1_header_block_encode_into = record {
+  w125f_h1hb_n = λ now. (now.ni ≤ length now.name.now) × (now.pos ≤ length now.out.old);
+  w125f_h1hb_n-measure = λ now. length now.name - now.ni;
+  w125f_h1hb_v = λ now. (now.vi ≤ length now.value.now) × (now.pos ≤ length now.out.old);
+  w125f_h1hb_v-measure = λ now. length now.value - now.vi;
+}
+
+abbrev pub w125f_ws_frame_header_encode_into {𝓁} : w125f_ws_frame_header_encode_into-given {𝓁, _}
+w125f_ws_frame_header_encode_into = record {
+  w125f_ws_l64 = λ now. (now.s ≤ 8) × (now.pos ≤ length now.out.old);
+  w125f_ws_l64-measure = λ now. 8 - now.s;
+}
+
+abbrev pub w125f_ws_payload_mask_xor_into {𝓁} : w125f_ws_payload_mask_xor_into-given {𝓁, _}
+w125f_ws_payload_mask_xor_into = record {
+  w125f_wsm_lp = λ now. now.i ≤ length now.payload.now;
+  w125f_wsm_lp-measure = λ now. length now.payload - now.i;
+}
+
+abbrev pub w125f_h1_content_length_decimal_encode_into {𝓁} : w125f_h1_content_length_decimal_encode_into-given {𝓁, _}
+w125f_h1_content_length_decimal_encode_into = record {
+  w125f_cl_pfx = λ now. (now.pi ≤ 16) × (now.pos ≤ length now.out.old);
+  w125f_cl_pfx-measure = λ now. 16 - now.pi;
+  w125f_cl_dig = λ now. now.dn ≤ 20;
+  w125f_cl_dig-measure = λ now. 20 - now.dn;
+  w125f_cl_wr = λ now. (now.k ≤ 20) × (now.pos ≤ length now.out.old);
+  w125f_cl_wr-measure = λ now. now.k;
 }

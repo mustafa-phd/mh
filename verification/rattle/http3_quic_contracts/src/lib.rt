@@ -9539,3 +9539,238 @@ pub mod w12_mut_slice_kernels {
         Some(pos)
     }
 }
+
+/// Wave 125-F: RFC 9114 HTTP/3 framing (SETTINGS, GOAWAY, DATA/HEADERS) and RFC 9000
+/// Stateless Reset / Initial padding `&mut [u8]` wire-codec kernels.
+pub mod w125f_wire_kernels {
+    /// Models RFC 9114 §7.2.4 HTTP/3 SETTINGS frame encoder rejecting H2 reserved IDs `0x02..=0x05`
+    /// into `&mut [u8]` (`marbhttp-h3/src/conn.rs::H3Role`).
+    #[total]
+    pub fn w125f_h3_settings_frame_encode_into(
+        ids: &[u16],
+        vals: &[u16],
+        out: &mut [u8],
+    ) -> Option<usize>
+        ensures { (w : ℕ) → result ≡ Some w → specs.w125f_h3_set_enc_spec w (length out.old) ≡ true }
+    {
+        let n = ids.len();
+        let cap = out.len();
+        if n != vals.len() || n > 15 || cap < 2 {
+            return None;
+        }
+        let mut pos: usize = 2;
+        let mut i: usize = 0;
+        'w125f_h3s_lp: while i < n {
+            let id = ids[i];
+            let val = vals[i];
+            if (id >= 0x02 && id <= 0x05) || id > 16_383 || val > 16_383 {
+                return None;
+            }
+            if id <= 63 {
+                if pos >= cap {
+                    return None;
+                }
+                out[pos] = id as u8;
+                pos += 1;
+            } else {
+                if cap - pos < 2 {
+                    return None;
+                }
+                out[pos] = 0x40 | (((id >> 8) & 0x3F) as u8);
+                out[pos + 1] = (id & 0xFF) as u8;
+                pos += 2;
+            }
+            if val <= 63 {
+                if pos >= cap {
+                    return None;
+                }
+                out[pos] = val as u8;
+                pos += 1;
+            } else {
+                if cap - pos < 2 {
+                    return None;
+                }
+                out[pos] = 0x40 | (((val >> 8) & 0x3F) as u8);
+                out[pos + 1] = (val & 0xFF) as u8;
+                pos += 2;
+            }
+            i += 1;
+        }
+        let payload_len = pos - 2;
+        if payload_len > 63 {
+            return None;
+        }
+        out[0] = 0x04;
+        out[1] = payload_len as u8;
+        Some(pos)
+    }
+
+    /// Models RFC 9114 §7.2.6 GOAWAY (`0x07`) & §7.2.3 CANCEL_PUSH (`0x03`) frame encoder
+    /// enforcing non-increasing GOAWAY IDs into `&mut [u8]`
+    /// (`marbhttp-h3/src/conn.rs::GoAwayStreamDisposition`).
+    #[total]
+    pub fn w125f_h3_goaway_and_cancel_push_encode_into(
+        is_goaway: bool,
+        id_val: u64,
+        prev_goaway_id: u64,
+        out: &mut [u8],
+    ) -> Option<usize>
+        ensures { (w : ℕ) → result ≡ Some w → specs.w125f_h3_goaway_spec w (length out.old) ≡ true }
+    {
+        let cap = out.len();
+        if is_goaway && id_val > prev_goaway_id {
+            return None;
+        }
+        if id_val > 1_073_741_823 {
+            return None;
+        }
+        let ftype: u8 = if is_goaway { 0x07 } else { 0x03 };
+        if id_val <= 63 {
+            if cap < 3 {
+                return None;
+            }
+            out[0] = ftype;
+            out[1] = 1;
+            out[2] = id_val as u8;
+            Some(3)
+        } else if id_val <= 16_383 {
+            if cap < 4 {
+                return None;
+            }
+            out[0] = ftype;
+            out[1] = 2;
+            out[2] = 0x40 | (((id_val >> 8) & 0x3F) as u8);
+            out[3] = (id_val & 0xFF) as u8;
+            Some(4)
+        } else {
+            if cap < 6 {
+                return None;
+            }
+            out[0] = ftype;
+            out[1] = 4;
+            out[2] = 0x80 | (((id_val >> 24) & 0x3F) as u8);
+            out[3] = ((id_val >> 16) & 0xFF) as u8;
+            out[4] = ((id_val >> 8) & 0xFF) as u8;
+            out[5] = (id_val & 0xFF) as u8;
+            Some(6)
+        }
+    }
+
+    /// Models RFC 9114 §7.2.1/§7.2.2 HTTP/3 DATA (`0x00`) & HEADERS (`0x01`) frame encoder
+    /// into `&mut [u8]` (`marbhttp-h3/src/conn.rs::H3Event`).
+    #[total]
+    pub fn w125f_h3_data_headers_frame_encode_into(
+        is_headers: bool,
+        payload: &[u8],
+        out: &mut [u8],
+    ) -> Option<usize>
+        ensures { (w : ℕ) → result ≡ Some w → specs.w125f_h3_dh_enc_spec w (length out.old) ≡ true }
+    {
+        let plen = payload.len();
+        let cap = out.len();
+        if plen > 16_383 {
+            return None;
+        }
+        let ftype: u8 = if is_headers { 0x01 } else { 0x00 };
+        let hdr_len: usize = if plen <= 63 { 2 } else { 3 };
+        if cap < hdr_len || plen > cap - hdr_len {
+            return None;
+        }
+        let mut pos: usize = 0;
+        if plen <= 63 {
+            out[0] = ftype;
+            out[1] = plen as u8;
+            pos = 2;
+        } else {
+            out[0] = ftype;
+            out[1] = 0x40 | (((plen >> 8) & 0x3F) as u8);
+            out[2] = (plen & 0xFF) as u8;
+            pos = 3;
+        }
+        let mut i: usize = 0;
+        'w125f_h3dh_cp: while i < plen {
+            if pos >= cap {
+                return None;
+            }
+            out[pos] = payload[i];
+            pos += 1;
+            i += 1;
+        }
+        Some(pos)
+    }
+
+    /// Models RFC 9000 §10.3 Stateless Reset packet encoder (fixed bit 0x40 + unpredictable
+    /// prefix + 16-byte stateless reset token, total >= 21 bytes) into `&mut [u8]`
+    /// (`marbhttp-h3/src/quic.rs::STATELESS_RESET_TOKEN_LEN`,
+    /// `marbhttp-h3/src/quic.rs::MIN_STATELESS_RESET_LEN`).
+    #[total]
+    pub fn w125f_quic_stateless_reset_encode_into(
+        unpredictable_prefix: &[u8],
+        reset_token: &[u8],
+        out: &mut [u8],
+    ) -> Option<usize>
+        ensures { (w : ℕ) → result ≡ Some w → specs.w125f_qsr_enc_spec w (length out.old) ≡ true }
+    {
+        let plen = unpredictable_prefix.len();
+        let cap = out.len();
+        if plen < 5 || reset_token.len() != 16 || cap < 21 || plen > cap - 16 {
+            return None;
+        }
+        out[0] = (unpredictable_prefix[0] & 0x3F) | 0x40;
+        let mut pos: usize = 1;
+        let mut i: usize = 1;
+        'w125f_qsr_pre: while i < plen {
+            if pos >= cap {
+                return None;
+            }
+            out[pos] = unpredictable_prefix[i];
+            pos += 1;
+            i += 1;
+        }
+        let mut t: usize = 0;
+        'w125f_qsr_tok: while t < 16 {
+            if pos >= cap {
+                return None;
+            }
+            out[pos] = reset_token[t];
+            pos += 1;
+            t += 1;
+        }
+        Some(pos)
+    }
+
+    /// Models RFC 9000 §14.1 QUIC Initial datagram zero-padding up to `MIN_INITIAL_DATAGRAM_LEN`
+    /// (1200 bytes) into `&mut [u8]` (`marbhttp-h3/src/quic.rs::MIN_INITIAL_DATAGRAM_LEN`).
+    #[total]
+    pub fn w125f_quic_initial_pad_to_1200_into(
+        initial_pkt: &[u8],
+        out: &mut [u8],
+    ) -> Option<usize>
+        ensures { (w : ℕ) → result ≡ Some w → specs.w125f_qinit_pad_spec w (length out.old) ≡ true }
+    {
+        let plen = initial_pkt.len();
+        let cap = out.len();
+        let target: usize = if plen > 1200 { plen } else { 1200 };
+        if plen == 0 || target > cap {
+            return None;
+        }
+        let mut pos: usize = 0;
+        let mut i: usize = 0;
+        'w125f_qin_cp: while i < plen {
+            if pos >= cap {
+                return None;
+            }
+            out[pos] = initial_pkt[i];
+            pos += 1;
+            i += 1;
+        }
+        'w125f_qin_pad: while pos < target {
+            if pos >= cap {
+                return None;
+            }
+            out[pos] = 0x00;
+            pos += 1;
+        }
+        Some(pos)
+    }
+}

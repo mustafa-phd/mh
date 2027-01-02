@@ -874,3 +874,25 @@ hc_f9_qpds_bytes_spec used cap = leb used cap
 
 abbrev pub hc_f9_qpds_refs_spec : ℕ → ℕ → Bool
 hc_f9_qpds_refs_spec cnt cap = leb cnt cap
+
+-- Wave 125-F: HPACK/QPACK/Huffman &mut [u8] wire-codec specs
+abbrev pub w125f_hpack_int_enc_spec : ℕ → ℕ → Bool
+w125f_hpack_int_enc_spec written cap = leb 1 written && leb written cap
+
+abbrev pub w125f_hpack_int_dec_spec : ℕ → ℕ → Bool
+w125f_hpack_int_dec_spec written cap = leb written cap
+
+abbrev pub w125f_hpack_lit_enc_spec : ℕ → ℕ → Bool
+w125f_hpack_lit_enc_spec written cap = leb 3 written && leb written cap
+
+abbrev pub w125f_qpack_pfx_spec : ℕ → ℕ → Bool
+w125f_qpack_pfx_spec written cap = leb 2 written && leb written cap
+
+abbrev pub w125f_qpack_ins_spec : ℕ → ℕ → Bool
+w125f_qpack_ins_spec written cap = leb 2 written && leb written cap
+
+abbrev pub w125f_qpack_dec_op_spec : ℕ → ℕ → Bool
+w125f_qpack_dec_op_spec written cap = leb 1 written && leb written cap
+
+abbrev pub w125f_huff_pack_spec : ℕ → ℕ → Bool
+w125f_huff_pack_spec written cap = leb written cap

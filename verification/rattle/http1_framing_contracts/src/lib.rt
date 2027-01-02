@@ -8200,3 +8200,316 @@ pub mod w12_mut_slice_kernels {
         (1u64 << 32) | ((w as u64) & 4294967295)
     }
 }
+
+/// Wave 125-F: RFC 9112 HTTP/1.1 request/status/header serialization and RFC 6455 WebSocket
+/// framing `&mut [u8]` wire-codec kernels.
+pub mod w125f_wire_kernels {
+    /// Models RFC 9112 §3.1 `<METHOD> <TARGET> HTTP/1.1\r\n` request-line serializer
+    /// into `&mut [u8]` (`marbhttp-header-secure/src/http1_encode.rs::http1_req_version_bytes`).
+    #[total]
+    pub fn w125f_h1_request_line_encode_into(
+        method: &[u8],
+        target: &[u8],
+        out: &mut [u8],
+    ) -> Option<usize>
+        ensures { (w : ℕ) → result ≡ Some w → specs.w125f_h1_req_line_spec w (length out.old) ≡ true }
+    {
+        let mlen = method.len();
+        let tlen = target.len();
+        let cap = out.len();
+        // SP (1) + " HTTP/1.1\r\n" (11) = 12B
+        if mlen == 0 || tlen == 0 || cap < 14 || mlen > cap - 12 || tlen > cap - 12 - mlen {
+            return None;
+        }
+        let mut pos: usize = 0;
+        let mut mi: usize = 0;
+        'w125f_h1rl_m: while mi < mlen {
+            let b = method[mi];
+            if b <= 0x20 || b >= 0x7F || pos >= cap {
+                return None;
+            }
+            out[pos] = b;
+            pos += 1;
+            mi += 1;
+        }
+        if pos >= cap {
+            return None;
+        }
+        out[pos] = b' ';
+        pos += 1;
+        let mut ti: usize = 0;
+        'w125f_h1rl_t: while ti < tlen {
+            let b = target[ti];
+            if b <= 0x20 || b >= 0x7F || pos >= cap {
+                return None;
+            }
+            out[pos] = b;
+            pos += 1;
+            ti += 1;
+        }
+        let ver = b" HTTP/1.1\r\n";
+        if cap - pos < 11 {
+            return None;
+        }
+        let mut vi: usize = 0;
+        'w125f_h1rl_v: while vi < 11 {
+            if pos >= cap {
+                return None;
+            }
+            out[pos] = ver[vi];
+            pos += 1;
+            vi += 1;
+        }
+        Some(pos)
+    }
+
+    /// Models RFC 9112 §4 `HTTP/1.1 <3-digit-code> <reason>\r\n` status-line serializer
+    /// into `&mut [u8]` (`marbhttp-header-secure/src/http1_encode.rs::http1_status_prefix`).
+    #[total]
+    pub fn w125f_h1_status_line_encode_into(
+        status: u16,
+        reason: &[u8],
+        out: &mut [u8],
+    ) -> Option<usize>
+        ensures { (w : ℕ) → result ≡ Some w → specs.w125f_h1_stat_line_spec w (length out.old) ≡ true }
+    {
+        let rlen = reason.len();
+        let cap = out.len();
+        if status < 100 || status > 599 || cap < 15 || rlen > cap - 15 {
+            return None;
+        }
+        let pfx = b"HTTP/1.1 ";
+        let mut pos: usize = 0;
+        let mut pi: usize = 0;
+        'w125f_h1sl_p: while pi < 9 {
+            if pos >= cap {
+                return None;
+            }
+            out[pos] = pfx[pi];
+            pos += 1;
+            pi += 1;
+        }
+        if cap - pos < 4 {
+            return None;
+        }
+        out[pos] = b'0' + ((status / 100) as u8);
+        out[pos + 1] = b'0' + (((status / 10) % 10) as u8);
+        out[pos + 2] = b'0' + ((status % 10) as u8);
+        out[pos + 3] = b' ';
+        pos += 4;
+        let mut ri: usize = 0;
+        'w125f_h1sl_r: while ri < rlen {
+            let b = reason[ri];
+            if (b < 0x20 && b != b'\t') || b == 0x7F || pos >= cap {
+                return None;
+            }
+            out[pos] = b;
+            pos += 1;
+            ri += 1;
+        }
+        if cap - pos < 2 {
+            return None;
+        }
+        out[pos] = b'\r';
+        out[pos + 1] = b'\n';
+        pos += 2;
+        Some(pos)
+    }
+
+    /// Models RFC 9112 §5 `Name: Value\r\n` header-line encoder with CRLF/NUL injection guard
+    /// into `&mut [u8]` (`marbhttp-header-secure/src/http1_encode.rs::validate_one_header`).
+    #[total]
+    pub fn w125f_h1_header_block_encode_into(
+        name: &[u8],
+        value: &[u8],
+        out: &mut [u8],
+    ) -> Option<usize>
+        ensures { (w : ℕ) → result ≡ Some w → specs.w125f_h1_hdr_line_spec w (length out.old) ≡ true }
+    {
+        let nlen = name.len();
+        let vlen = value.len();
+        let cap = out.len();
+        if nlen == 0 || cap < 5 || nlen > cap - 4 || vlen > cap - 4 - nlen {
+            return None;
+        }
+        let mut pos: usize = 0;
+        let mut ni: usize = 0;
+        'w125f_h1hb_n: while ni < nlen {
+            let b = name[ni];
+            if b <= 0x20 || b >= 0x7F || b == b':' || pos >= cap {
+                return None;
+            }
+            out[pos] = b;
+            pos += 1;
+            ni += 1;
+        }
+        if cap - pos < 2 {
+            return None;
+        }
+        out[pos] = b':';
+        out[pos + 1] = b' ';
+        pos += 2;
+        let mut vi: usize = 0;
+        'w125f_h1hb_v: while vi < vlen {
+            let b = value[vi];
+            if b == b'\r' || b == b'\n' || b == 0 || pos >= cap {
+                return None;
+            }
+            out[pos] = b;
+            pos += 1;
+            vi += 1;
+        }
+        if cap - pos < 2 {
+            return None;
+        }
+        out[pos] = b'\r';
+        out[pos + 1] = b'\n';
+        pos += 2;
+        Some(pos)
+    }
+
+    /// Models RFC 6455 §5.2 WebSocket frame header (FIN/opcode + 7/16/64-bit length + optional
+    /// 4-byte masking key) encoder into `&mut [u8]` (`marbhttp-header-secure/src/websocket.rs::WS_GUID`).
+    #[total]
+    pub fn w125f_ws_frame_header_encode_into(
+        fin: bool,
+        opcode: u8,
+        payload_len: u64,
+        masked: bool,
+        mask_key: u32,
+        out: &mut [u8],
+    ) -> Option<usize>
+        ensures { (w : ℕ) → result ≡ Some w → specs.w125f_ws_hdr_spec w (length out.old) ≡ true }
+    {
+        let cap = out.len();
+        if opcode > 0x0F || cap < 2 {
+            return None;
+        }
+        if (opcode & 0x08) != 0 && (payload_len > 125 || !fin) {
+            return None;
+        }
+        let b0: u8 = (if fin { 0x80 } else { 0x00 }) | (opcode & 0x0F);
+        let mask_bit: u8 = if masked { 0x80 } else { 0x00 };
+        out[0] = b0;
+        let mut pos: usize = 2;
+        if payload_len <= 125 {
+            out[1] = mask_bit | (payload_len as u8);
+        } else if payload_len <= 65_535 {
+            if cap < 4 {
+                return None;
+            }
+            out[1] = mask_bit | 126;
+            out[2] = ((payload_len >> 8) & 0xFF) as u8;
+            out[3] = (payload_len & 0xFF) as u8;
+            pos = 4;
+        } else {
+            if cap < 10 || (payload_len >> 63) != 0 {
+                return None;
+            }
+            out[1] = mask_bit | 127;
+            let mut s: usize = 0;
+            'w125f_ws_l64: while s < 8 {
+                if pos >= cap {
+                    return None;
+                }
+                let shift = (7 - s) * 8;
+                out[pos] = ((payload_len >> shift) & 0xFF) as u8;
+                pos += 1;
+                s += 1;
+            }
+        }
+        if masked {
+            if cap - pos < 4 {
+                return None;
+            }
+            out[pos] = ((mask_key >> 24) & 0xFF) as u8;
+            out[pos + 1] = ((mask_key >> 16) & 0xFF) as u8;
+            out[pos + 2] = ((mask_key >> 8) & 0xFF) as u8;
+            out[pos + 3] = (mask_key & 0xFF) as u8;
+            pos += 4;
+        }
+        Some(pos)
+    }
+
+    /// Models RFC 6455 §5.3 WebSocket 4-byte XOR masking/unmasking transform into `&mut [u8]`
+    /// (`marbhttp-header-secure/src/websocket.rs::encode_ws_list`).
+    #[total]
+    pub fn w125f_ws_payload_mask_xor_into(
+        payload: &[u8],
+        mask_key: [u8; 4],
+        out: &mut [u8],
+    ) -> Option<usize>
+        ensures { (w : ℕ) → result ≡ Some w → specs.w125f_ws_mask_spec w (length out.old) ≡ true }
+    {
+        let n = payload.len();
+        let cap = out.len();
+        if n > cap {
+            return None;
+        }
+        let mut i: usize = 0;
+        'w125f_wsm_lp: while i < n {
+            out[i] = payload[i] ^ mask_key[i & 3];
+            i += 1;
+        }
+        Some(n)
+    }
+
+    /// Models strict ASCII decimal `Content-Length: <n>\r\n` header encoder into `&mut [u8]`
+    /// (`marbhttp-header-secure/src/http1_encode.rs::hdr_wire_step`).
+    #[total]
+    pub fn w125f_h1_content_length_decimal_encode_into(
+        content_len: u64,
+        out: &mut [u8],
+    ) -> Option<usize>
+        ensures { (w : ℕ) → result ≡ Some w → specs.w125f_h1_cl_spec w (length out.old) ≡ true }
+    {
+        let cap = out.len();
+        // "Content-Length: " (16B) + digits + "\r\n" (2B)
+        if cap < 19 {
+            return None;
+        }
+        let pfx = b"Content-Length: ";
+        let mut pos: usize = 0;
+        let mut pi: usize = 0;
+        'w125f_cl_pfx: while pi < 16 {
+            if pos >= cap {
+                return None;
+            }
+            out[pos] = pfx[pi];
+            pos += 1;
+            pi += 1;
+        }
+        let mut buf = [0u8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
+        let mut v = content_len;
+        let mut dn: usize = 0;
+        if v == 0 {
+            buf[0] = b'0';
+            dn = 1;
+        } else {
+            'w125f_cl_dig: while v > 0 && dn < 20 {
+                buf[dn] = b'0' + ((v % 10) as u8);
+                v /= 10;
+                dn += 1;
+            }
+        }
+        if cap - pos < 2 || dn > cap - pos - 2 {
+            return None;
+        }
+        let mut k: usize = dn;
+        'w125f_cl_wr: while k > 0 {
+            k -= 1;
+            if pos >= cap {
+                return None;
+            }
+            out[pos] = buf[k];
+            pos += 1;
+        }
+        if cap - pos < 2 {
+            return None;
+        }
+        out[pos] = b'\r';
+        out[pos + 1] = b'\n';
+        pos += 2;
+        Some(pos)
+    }
+}

@@ -356,3 +356,19 @@ w12_uri_pct_decode_path_into_slice_spec a0 a1 out = leb out 18446744073709551615
 
 abbrev pub w12_uri_authority_normalize_into_slice_spec : ℕ → ℕ → ℕ → ℕ → ℕ → Bool
 w12_uri_authority_normalize_into_slice_spec a0 a1 a2 a3 out = leb out 18446744073709551615
+
+-- Wave 125-F: URI normalization, Content-Range, Link, and ORIGIN payload specs
+abbrev pub w125f_uri_pct_spec : ℕ → ℕ → Bool
+w125f_uri_pct_spec written cap = leb written cap
+
+abbrev pub w125f_uri_dot_spec : ℕ → ℕ → Bool
+w125f_uri_dot_spec written cap = leb 1 written && leb written cap
+
+abbrev pub w125f_crange_enc_spec : ℕ → ℕ → Bool
+w125f_crange_enc_spec written cap = leb 8 written && leb written cap
+
+abbrev pub w125f_link_enc_spec : ℕ → ℕ → Bool
+w125f_link_enc_spec written cap = leb 10 written && leb written cap
+
+abbrev pub w125f_orig_enc_spec : ℕ → ℕ → Bool
+w125f_orig_enc_spec written cap = leb written cap

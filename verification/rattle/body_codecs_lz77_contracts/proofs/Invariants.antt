@@ -190,6 +190,18 @@ from Rattle.body_codecs_lz77_contracts.crate.given use
     w12_deflate_stored_block_encode_into-given, w12_gzip_header_trailer_encode_into-given,
     w12_adler32_rolling_update_kernel-given
 
+from Rattle.body_codecs_lz77_contracts.crate.given use
+    w125f_zstd_frame_header_encode_into-given,
+    w125f_zstd_fse_header_pack_into-given,
+    w125f_zstd_huffman_weights_encode_into-given,
+    w125f_zstd_raw_and_rle_block_stream_into-given,
+    w125f_brotli_shared_dict_prefix_encode_into-given,
+    w125f_brotli_meta_header_nibbles_encode_into-given,
+    w125f_deflate_lz77_backref_expand_into-given,
+    w125f_zlib_frame_encode_with_adler_into-given,
+    w125f_gzip_multi_member_pack_into-given,
+    w125f_zstd_dict_header_pack_into-given
+
 abbrev pub find_multipart_dash_dash {𝓁} : find_multipart_dash_dash-given {𝓁, _}
 find_multipart_dash_dash = record {
   loop-i = λ now.
@@ -2361,4 +2373,80 @@ abbrev pub w12_adler32_rolling_update_kernel {𝓁} : w12_adler32_rolling_update
 w12_adler32_rolling_update_kernel = record {
   w12_adl_lp = λ now. (now.i ≤ length now.data.now) × (now.s1 < 65521) × (now.s2 < 65521);
   w12_adl_lp-measure = λ now. length now.data - now.i;
+}
+
+abbrev pub w125f_zstd_frame_header_encode_into {𝓁} : w125f_zstd_frame_header_encode_into-given {𝓁, _}
+w125f_zstd_frame_header_encode_into = record {
+  w125f_zfh_did = λ now. (now.d ≤ now.did_len) × (now.pos ≤ length now.out.old);
+  w125f_zfh_did-measure = λ now. now.did_len - now.d;
+  w125f_zfh_fcs = λ now. (now.f ≤ now.fcs_len) × (now.pos ≤ length now.out.old);
+  w125f_zfh_fcs-measure = λ now. now.fcs_len - now.f;
+}
+
+abbrev pub w125f_zstd_fse_header_pack_into {𝓁} : w125f_zstd_fse_header_pack_into-given {𝓁, _}
+w125f_zstd_fse_header_pack_into = record {
+  w125f_fse_lp = λ now. (now.i ≤ length now.norm_counts.now) × (now.pos ≤ length now.out.old);
+  w125f_fse_lp-measure = λ now. length now.norm_counts - now.i;
+  w125f_fse_fl = λ now. (now.pos ≤ length now.out.old);
+  w125f_fse_fl-measure = λ now. now.bit_cnt;
+}
+
+abbrev pub w125f_zstd_huffman_weights_encode_into {𝓁} : w125f_zstd_huffman_weights_encode_into-given {𝓁, _}
+w125f_zstd_huffman_weights_encode_into = record {
+  w125f_zhw_lp = λ now. (now.i ≤ length now.weights.now) × (now.pos ≤ length now.out.old);
+  w125f_zhw_lp-measure = λ now. length now.weights - now.i;
+}
+
+abbrev pub w125f_zstd_raw_and_rle_block_stream_into {𝓁} : w125f_zstd_raw_and_rle_block_stream_into-given {𝓁, _}
+w125f_zstd_raw_and_rle_block_stream_into = record {
+  w125f_zbs_blk = λ now. (now.src_pos ≤ length now.src.now) × (now.out_pos ≤ length now.out.old);
+  w125f_zbs_blk-measure = λ now. length now.src - now.src_pos;
+  w125f_zbs_rle = λ now. (now.r ≤ now.blen);
+  w125f_zbs_rle-measure = λ now. now.blen - now.r;
+  w125f_zbs_cp = λ now. (now.c ≤ now.blen) × (now.out_pos ≤ length now.out.old);
+  w125f_zbs_cp-measure = λ now. now.blen - now.c;
+}
+
+abbrev pub w125f_brotli_shared_dict_prefix_encode_into {𝓁} : w125f_brotli_shared_dict_prefix_encode_into-given {𝓁, _}
+w125f_brotli_shared_dict_prefix_encode_into = record {
+  w125f_dcb_hash = λ now. (now.hi ≤ 32) × (now.pos ≤ length now.out.old);
+  w125f_dcb_hash-measure = λ now. 32 - now.hi;
+  w125f_dcb_pay = λ now. (now.pi ≤ length now.payload.now) × (now.pos ≤ length now.out.old);
+  w125f_dcb_pay-measure = λ now. length now.payload - now.pi;
+}
+
+abbrev pub w125f_brotli_meta_header_nibbles_encode_into {𝓁} : w125f_brotli_meta_header_nibbles_encode_into-given {𝓁, _}
+w125f_brotli_meta_header_nibbles_encode_into = record {
+  w125f_brmh_cp = λ now. (now.i ≤ length now.meta.now) × (now.pos ≤ length now.out.old);
+  w125f_brmh_cp-measure = λ now. length now.meta - now.i;
+}
+
+abbrev pub w125f_deflate_lz77_backref_expand_into {𝓁} : w125f_deflate_lz77_backref_expand_into-given {𝓁, _}
+w125f_deflate_lz77_backref_expand_into = record {
+  w125f_lz_op = λ now. (now.ip ≤ length now.ops.now) × (now.pos ≤ now.limit_bytes) × (now.pos ≤ length now.out.old);
+  w125f_lz_op-measure = λ now. length now.ops - now.ip;
+  w125f_lz_cp = λ now. (now.k ≤ now.mlen) × (now.pos ≤ now.limit_bytes) × (now.pos ≤ length now.out.old);
+  w125f_lz_cp-measure = λ now. now.mlen - now.k;
+}
+
+abbrev pub w125f_zlib_frame_encode_with_adler_into {𝓁} : w125f_zlib_frame_encode_with_adler_into-given {𝓁, _}
+w125f_zlib_frame_encode_with_adler_into = record {
+  w125f_zl_cp = λ now. (now.i ≤ length now.payload.now) × (now.pos ≤ length now.out.old);
+  w125f_zl_cp-measure = λ now. length now.payload - now.i;
+}
+
+abbrev pub w125f_gzip_multi_member_pack_into {𝓁} : w125f_gzip_multi_member_pack_into-given {𝓁, _}
+w125f_gzip_multi_member_pack_into = record {
+  w125f_gz_ext = λ now. (now.ei ≤ length now.extra.now) × (now.pos ≤ length now.out.old);
+  w125f_gz_ext-measure = λ now. length now.extra - now.ei;
+  w125f_gz_cmt = λ now. (now.ci ≤ length now.comment.now) × (now.pos ≤ length now.out.old);
+  w125f_gz_cmt-measure = λ now. length now.comment - now.ci;
+  w125f_gz_pay = λ now. (now.bi ≤ length now.body.now) × (now.pos ≤ length now.out.old);
+  w125f_gz_pay-measure = λ now. length now.body - now.bi;
+}
+
+abbrev pub w125f_zstd_dict_header_pack_into {𝓁} : w125f_zstd_dict_header_pack_into-given {𝓁, _}
+w125f_zstd_dict_header_pack_into = record {
+  w125f_zd_cp = λ now. (now.i ≤ length now.content.now) × (now.pos ≤ length now.out.old);
+  w125f_zd_cp-measure = λ now. length now.content - now.i;
 }

@@ -6737,3 +6737,406 @@ pub mod w12_mut_slice_kernels {
         Some(pos + 1)
     }
 }
+
+/// Wave 125-F: Decompression budget, transcoding, Content-Encoding stack, and stored-block
+/// `&mut [u8]` wire-codec kernels.
+pub mod w125f_wire_kernels {
+    /// Models RFC 9110 §12.5.3 Accept-Encoding quality parser & winning-codec writer into `&mut [u8]`
+    /// (`marbhttp-body/src/transcode.rs::AcceptEncoding`, `marbhttp-body/src/transcode.rs::explicit_quality`).
+    #[total]
+    pub fn w125f_accept_encoding_negotiate_into(
+        hdr: &[u8],
+        out: &mut [u8],
+    ) -> Option<usize>
+        ensures { (w : ℕ) → result ≡ Some w → specs.w125f_ae_neg_spec w (length out.old) ≡ true }
+    {
+        let n = hdr.len();
+        let cap = out.len();
+        if cap < 8 {
+            return None;
+        }
+        let mut best_code: u8 = 0; // 0=identity, 1=gzip, 2=br, 3=zstd
+        let mut best_q: u16 = 0;
+        let mut i: usize = 0;
+        'w125f_ae_scan: while i < n {
+            while i < n && (hdr[i] == b' ' || hdr[i] == b'\t' || hdr[i] == b',') {
+                i += 1;
+            }
+            if i >= n {
+                break;
+            }
+            let start = i;
+            'w125f_ae_tok: while i < n && hdr[i] != b',' && hdr[i] != b';' && hdr[i] != b' ' {
+                i += 1;
+            }
+            let tlen = i - start;
+            let code: u8 = if tlen == 4 && hdr[start] == b'z' && hdr[start + 1] == b's' {
+                3
+            } else if tlen == 2 && hdr[start] == b'b' && hdr[start + 1] == b'r' {
+                2
+            } else if tlen == 4 && hdr[start] == b'g' && hdr[start + 1] == b'z' {
+                1
+            } else {
+                0
+            };
+            let mut qval: u16 = 1000;
+            'w125f_ae_param: while i < n && hdr[i] != b',' {
+                if hdr[i] == b'q' && n - i >= 3 && hdr[i + 1] == b'=' {
+                    if hdr[i + 2] == b'0' {
+                        qval = 0;
+                    } else if hdr[i + 2] == b'1' {
+                        qval = 1000;
+                    }
+                }
+                i += 1;
+            }
+            if qval > best_q || (qval == best_q && code > best_code) {
+                best_q = qval;
+                best_code = code;
+            }
+        }
+        if best_code == 3 {
+            out[0] = b'z';
+            out[1] = b's';
+            out[2] = b't';
+            out[3] = b'd';
+            Some(4)
+        } else if best_code == 2 {
+            out[0] = b'b';
+            out[1] = b'r';
+            Some(2)
+        } else if best_code == 1 {
+            out[0] = b'g';
+            out[1] = b'z';
+            out[2] = b'i';
+            out[3] = b'p';
+            Some(4)
+        } else {
+            out[0] = b'i';
+            out[1] = b'd';
+            out[2] = b'e';
+            out[3] = b'n';
+            out[4] = b't';
+            out[5] = b'i';
+            out[6] = b't';
+            out[7] = b'y';
+            Some(8)
+        }
+    }
+
+    /// Models layered `Content-Encoding` stack validation & reversed decode-order plan writer
+    /// into `&mut [u8]` (`marbhttp-body/src/codec.rs::DEFAULT_MAX_ENCODING_DEPTH`,
+    /// `marbhttp-body/src/codec.rs::AllowedEncodings`).
+    #[total]
+    pub fn w125f_content_encoding_stack_decode_plan_into(
+        layers: &[u8],
+        allowed_mask: u8,
+        max_depth: usize,
+        out: &mut [u8],
+    ) -> Option<usize>
+        ensures { (w : ℕ) → result ≡ Some w → specs.w125f_ce_plan_spec w (length out.old) ≡ true }
+    {
+        let n = layers.len();
+        let cap = out.len();
+        if n > max_depth || max_depth > 8 || n > cap {
+            return None;
+        }
+        let mut i: usize = 0;
+        'w125f_ce_chk: while i < n {
+            let code = layers[i];
+            if code > 4 {
+                return None;
+            }
+            let bit: u8 = 1u8 << (code as u32);
+            if (allowed_mask & bit) == 0 {
+                return None;
+            }
+            i += 1;
+        }
+        let mut pos: usize = 0;
+        let mut rev: usize = n;
+        'w125f_ce_rev: while rev > 0 {
+            rev -= 1;
+            if pos >= cap {
+                return None;
+            }
+            out[pos] = layers[rev];
+            pos += 1;
+        }
+        Some(pos)
+    }
+
+    /// Models ratio-guarded streaming decompression copy with explicit `limit_bytes` and
+    /// expansion-ratio cap into `&mut [u8]` (`marbhttp-body/src/codec.rs::DEFAULT_MAX_ZSTD_WINDOW_BYTES`).
+    #[total]
+    pub fn w125f_decompression_bomb_budget_copy_into(
+        decoded_chunk: &[u8],
+        wire_in_bytes: usize,
+        already_out: usize,
+        max_ratio: usize,
+        limit_bytes: usize,
+        out: &mut [u8],
+    ) -> Option<usize>
+        ensures { (w : ℕ) → result ≡ Some w → specs.w125f_bomb_copy_spec w (length out.old) ≡ true }
+    {
+        let n = decoded_chunk.len();
+        let cap = out.len();
+        if max_ratio == 0 || already_out > limit_bytes || n > limit_bytes - already_out || n > cap {
+            return None;
+        }
+        let total_out = already_out + n;
+        if wire_in_bytes > 0 {
+            let ratio_floor = total_out / wire_in_bytes;
+            if ratio_floor > max_ratio {
+                return None;
+            }
+        } else if total_out > 0 {
+            return None;
+        }
+        let mut pos: usize = 0;
+        let mut i: usize = 0;
+        'w125f_bomb_cp: while i < n {
+            if pos >= cap || pos >= limit_bytes {
+                return None;
+            }
+            out[pos] = decoded_chunk[i];
+            pos += 1;
+            i += 1;
+        }
+        Some(pos)
+    }
+
+    /// Models RFC 8878 §3.1.2 Zstd skippable frame stripper copying non-skippable frame payload
+    /// into `&mut [u8]` (`marbhttp-body/src/zstd.rs::SKIPPABLE_MAGIC_BASE`).
+    #[total]
+    pub fn w125f_zstd_skippable_strip_copy_into(
+        wire: &[u8],
+        limit_bytes: usize,
+        out: &mut [u8],
+    ) -> Option<usize>
+        ensures { (w : ℕ) → result ≡ Some w → specs.w125f_zskip_strip_spec w (length out.old) ≡ true }
+    {
+        let n = wire.len();
+        let cap = if out.len() < limit_bytes { out.len() } else { limit_bytes };
+        let mut ip: usize = 0;
+        let mut pos: usize = 0;
+        'w125f_zss_skip: while n - ip >= 8 {
+            let m0 = wire[ip] as u32;
+            let m1 = wire[ip + 1] as u32;
+            let m2 = wire[ip + 2] as u32;
+            let m3 = wire[ip + 3] as u32;
+            let magic: u32 = m0 | (m1 << 8) | (m2 << 16) | (m3 << 24);
+            if (magic & 0xFFFF_FFF0) == 0x184D_2A50 {
+                let slen = (wire[ip + 4] as usize)
+                    | ((wire[ip + 5] as usize) << 8)
+                    | ((wire[ip + 6] as usize) << 16)
+                    | ((wire[ip + 7] as usize) << 24);
+                if n - ip < 8 || slen > n - ip - 8 {
+                    return None;
+                }
+                ip += 8 + slen;
+            } else {
+                break;
+            }
+        }
+        let rem = n - ip;
+        if rem > cap {
+            return None;
+        }
+        'w125f_zss_cp: while ip < n {
+            if pos >= cap {
+                return None;
+            }
+            out[pos] = wire[ip];
+            pos += 1;
+            ip += 1;
+        }
+        Some(pos)
+    }
+
+    /// Models RFC 7932 Brotli sliding-window ring copy with `WBITS` 10..24 clamp and `limit_bytes`
+    /// into `&mut [u8]` (`marbhttp-body/src/codec.rs::DEFAULT_MAX_BROTLI_WINDOW_BYTES`).
+    #[total]
+    pub fn w125f_brotli_window_clamp_copy_into(
+        ring: &[u8],
+        wbits: u8,
+        ring_head: usize,
+        copy_len: usize,
+        limit_bytes: usize,
+        out: &mut [u8],
+    ) -> Option<usize>
+        ensures { (w : ℕ) → result ≡ Some w → specs.w125f_br_ring_cp_spec w (length out.old) ≡ true }
+    {
+        let rlen = ring.len();
+        let cap = if out.len() < limit_bytes { out.len() } else { limit_bytes };
+        if wbits < 10 || wbits > 24 || rlen == 0 || ring_head >= rlen || copy_len > cap {
+            return None;
+        }
+        let mut pos: usize = 0;
+        let mut cur: usize = ring_head;
+        let mut k: usize = 0;
+        'w125f_brw_cp: while k < copy_len {
+            if pos >= cap {
+                return None;
+            }
+            out[pos] = ring[cur];
+            pos += 1;
+            if cur < rlen {
+                cur += 1;
+            }
+            if cur >= rlen {
+                cur = 0;
+            }
+            k += 1;
+        }
+        Some(pos)
+    }
+
+    /// Models RFC 1951 §3.2.4 multi-block stored DEFLATE decoder verifying `LEN == !NLEN` and
+    /// writing decoded payload into `&mut [u8]` (`marbhttp-body/src/codec.rs::DEFLATE_BIT`).
+    #[total]
+    pub fn w125f_deflate_stored_blocks_unpack_into(
+        wire: &[u8],
+        limit_bytes: usize,
+        out: &mut [u8],
+    ) -> Option<usize>
+        ensures { (w : ℕ) → result ≡ Some w → specs.w125f_def_unpack_spec w (length out.old) ≡ true }
+    {
+        let n = wire.len();
+        let cap = if out.len() < limit_bytes { out.len() } else { limit_bytes };
+        let mut ip: usize = 0;
+        let mut pos: usize = 0;
+        let mut saw_final = false;
+        'w125f_dsu_blk: while ip < n && !saw_final {
+            if n - ip < 5 {
+                return None;
+            }
+            let hdr = wire[ip];
+            let btype = (hdr >> 1) & 0x03;
+            if btype != 0 {
+                return None;
+            }
+            saw_final = (hdr & 0x01) != 0;
+            let len16: u16 = (wire[ip + 1] as u16) | ((wire[ip + 2] as u16) << 8);
+            let nlen16: u16 = (wire[ip + 3] as u16) | ((wire[ip + 4] as u16) << 8);
+            if (len16 ^ nlen16) != 0xFFFF || n - ip < 5 {
+                return None;
+            }
+            ip += 5;
+            let blen = len16 as usize;
+            if blen > n - ip || blen > cap - pos {
+                return None;
+            }
+            let mut k: usize = 0;
+            'w125f_dsu_cp: while k < blen {
+                if pos >= cap || ip >= n {
+                    return None;
+                }
+                out[pos] = wire[ip];
+                pos += 1;
+                ip += 1;
+                k += 1;
+            }
+        }
+        if !saw_final {
+            return None;
+        }
+        Some(pos)
+    }
+
+    /// Models RFC 9842 `dcz` (`0x5E2A4D18` + 32B SHA-256) frame prefix validator and payload
+    /// copier into `&mut [u8]` (`marbhttp-body/src/zstd.rs::ZSTD_MAGIC`).
+    #[total]
+    pub fn w125f_dcz_magic_and_dict_id_strip_into(
+        wire: &[u8],
+        expected_sha256: &[u8],
+        out: &mut [u8],
+    ) -> Option<usize>
+        ensures { (w : ℕ) → result ≡ Some w → specs.w125f_dcz_strip_spec w (length out.old) ≡ true }
+    {
+        let n = wire.len();
+        let cap = out.len();
+        if expected_sha256.len() != 32 || n < 40 {
+            return None;
+        }
+        if wire[0] != 0x5E || wire[1] != 0x2A || wire[2] != 0x4D || wire[3] != 0x18 {
+            return None;
+        }
+        let mut diff: u8 = 0;
+        let mut h: usize = 0;
+        'w125f_dcz_cmp: while h < 32 {
+            diff |= wire[4 + h] ^ expected_sha256[h];
+            h += 1;
+        }
+        if diff != 0 {
+            return None;
+        }
+        let plen = n - 36;
+        if plen > cap {
+            return None;
+        }
+        let mut pos: usize = 0;
+        let mut ip: usize = 36;
+        'w125f_dcz_cp: while ip < n {
+            if pos >= cap {
+                return None;
+            }
+            out[pos] = wire[ip];
+            pos += 1;
+            ip += 1;
+        }
+        Some(pos)
+    }
+
+    /// Models `Content-Encoding` header value rewrite during streaming transcoding with
+    /// `limit_bytes` bound into `&mut [u8]` (`marbhttp-body/src/transcode.rs::DEFAULT_ENCODING_PREFERENCE`).
+    #[total]
+    pub fn w125f_transcode_header_rewrite_into(
+        existing_ce: &[u8],
+        new_outer: &[u8],
+        limit_bytes: usize,
+        out: &mut [u8],
+    ) -> Option<usize>
+        ensures { (w : ℕ) → result ≡ Some w → specs.w125f_tc_hdr_spec w (length out.old) ≡ true }
+    {
+        let elen = existing_ce.len();
+        let nlen = new_outer.len();
+        let cap = if out.len() < limit_bytes { out.len() } else { limit_bytes };
+        if nlen == 0 || nlen > cap {
+            return None;
+        }
+        let mut pos: usize = 0;
+        if elen > 0 {
+            if elen > cap || cap - elen < 2 || nlen > cap - elen - 2 {
+                return None;
+            }
+            let mut i: usize = 0;
+            'w125f_tc_old: while i < elen {
+                let b = existing_ce[i];
+                if b == b'\r' || b == b'\n' || b == 0 || pos >= cap {
+                    return None;
+                }
+                out[pos] = b;
+                pos += 1;
+                i += 1;
+            }
+            if cap - pos < 2 {
+                return None;
+            }
+            out[pos] = b',';
+            out[pos + 1] = b' ';
+            pos += 2;
+        }
+        let mut j: usize = 0;
+        'w125f_tc_new: while j < nlen {
+            let b = new_outer[j];
+            if b == b'\r' || b == b'\n' || b == 0 || pos >= cap {
+                return None;
+            }
+            out[pos] = b;
+            pos += 1;
+            j += 1;
+        }
+        Some(pos)
+    }
+}

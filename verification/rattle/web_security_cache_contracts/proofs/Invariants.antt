@@ -88,6 +88,12 @@ from Rattle.web_security_cache_contracts.crate.given use
     w12_wsc_cache_revalidation_etag_match_exec-given,
     w12_wsc_cache_expires_parts_epoch_exec-given
 
+from Rattle.web_security_cache_contracts.crate.given use
+    w125f_cache_control_encode_into-given,
+    w125f_proxy_status_encode_into-given,
+    w125f_vary_header_normalize_into-given,
+    w125f_revalidation_headers_encode_into-given
+
 abbrev pub validate_csp_wire_slice {𝓁} : validate_csp_wire_slice-given {𝓁, _}
 validate_csp_wire_slice = record {
   loop-i = λ now.
@@ -770,4 +776,46 @@ w12e_wsc_cache_key_canonical_encode_into_slice = record {
   w12e_wsc_ck_h-measure = λ now. now.hlen - now.j;
   w12e_wsc_ck_p = λ now. (now.k ≤ now.plen) × (now.w ≤ now.olen);
   w12e_wsc_ck_p-measure = λ now. now.plen - now.k;
+}
+
+abbrev pub w125f_cache_control_encode_into {𝓁} : w125f_cache_control_encode_into-given {𝓁, _}
+w125f_cache_control_encode_into = record {
+  w125f_cc_ns = λ now. (now.i ≤ 8) × (now.pos ≤ length now.out.old);
+  w125f_cc_ns-measure = λ now. 8 - now.i;
+  w125f_cc_vis = λ now. (now.vi ≤ now.vlen) × (now.pos ≤ length now.out.old);
+  w125f_cc_vis-measure = λ now. now.vlen - now.vi;
+  w125f_cc_dig = λ now. now.dn ≤ 10;
+  w125f_cc_dig-measure = λ now. 10 - now.dn;
+  w125f_cc_wr = λ now. (now.k ≤ 10) × (now.pos ≤ length now.out.old);
+  w125f_cc_wr-measure = λ now. now.k;
+}
+
+abbrev pub w125f_proxy_status_encode_into {𝓁} : w125f_proxy_status_encode_into-given {𝓁, _}
+w125f_proxy_status_encode_into = record {
+  w125f_ps_nm = λ now. (now.pi ≤ length now.proxy_name.now) × (now.pos ≤ length now.out.old);
+  w125f_ps_nm-measure = λ now. length now.proxy_name - now.pi;
+  w125f_ps_ep = λ now. (now.epi ≤ 8) × (now.pos ≤ length now.out.old);
+  w125f_ps_ep-measure = λ now. 8 - now.epi;
+  w125f_ps_et = λ now. (now.ei ≤ length now.error_type.now) × (now.pos ≤ length now.out.old);
+  w125f_ps_et-measure = λ now. length now.error_type - now.ei;
+}
+
+abbrev pub w125f_vary_header_normalize_into {𝓁} : w125f_vary_header_normalize_into-given {𝓁, _}
+w125f_vary_header_normalize_into = record {
+  w125f_vry_lp = λ now. (now.i ≤ length now.raw_vary.now) × (now.pos ≤ length now.out.old);
+  w125f_vry_lp-measure = λ now. length now.raw_vary - now.i;
+  w125f_vry_ws = λ now. now.i ≤ length now.raw_vary.now;
+  w125f_vry_ws-measure = λ now. length now.raw_vary - now.i;
+  w125f_vry_tok = λ now. now.i ≤ length now.raw_vary.now;
+  w125f_vry_tok-measure = λ now. length now.raw_vary - now.i;
+  w125f_vry_cp = λ now. (now.k ≤ length now.raw_vary.now) × (now.pos ≤ length now.out.old);
+  w125f_vry_cp-measure = λ now. length now.raw_vary - now.k;
+}
+
+abbrev pub w125f_revalidation_headers_encode_into {𝓁} : w125f_revalidation_headers_encode_into-given {𝓁, _}
+w125f_revalidation_headers_encode_into = record {
+  w125f_rv_pfx = λ now. (now.pi ≤ 15) × (now.pos ≤ length now.out.old);
+  w125f_rv_pfx-measure = λ now. 15 - now.pi;
+  w125f_rv_et = λ now. (now.ei ≤ length now.etag.now) × (now.pos ≤ length now.out.old);
+  w125f_rv_et-measure = λ now. length now.etag - now.ei;
 }
